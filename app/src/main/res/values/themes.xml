@@ -1,0 +1,12 @@
+<resources>
+    <style name="Theme.ChatLens" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:statusBarColor">#F5F6FA</item>
+        <item name="android:windowLightStatusBar">true</item>
+    </style>
+
+    <style name="Theme.ChatLens.Translucent" parent="android:Theme.Translucent.NoTitleBar">
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:windowNoTitle">true</item>
+    </style>
+</resources>

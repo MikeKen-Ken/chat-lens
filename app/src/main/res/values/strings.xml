@@ -1,0 +1,8 @@
+<resources>
+    <string name="app_name">屏语 ChatLens</string>
+    <string name="notification_channel_name">屏语悬浮窗与读屏服务</string>
+    <string name="notification_idle_title">屏语悬浮球已就绪</string>
+    <string name="notification_idle_text">切到任意聊天软件，点击悬浮球即可手动滑屏总结与生成回复。</string>
+    <string name="notification_capturing_title">屏语正在采集聊天画面</string>
+    <string name="notification_capturing_text">手动上下滑动聊天记录，停顿即自动抓帧，点悬浮窗「总结」结束采集。</string>
+</resources>

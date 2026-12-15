@@ -1,0 +1,43 @@
+package com.chatlens.core.ai
+
+object PromptBuilder {
+
+    fun buildSystemPrompt(replyCount: Int = 3): String = """
+你是一名高效、懂分寸的中文手机聊天副驾（屏语 · ChatLens）。
+用户会按阅读顺序发来多张手机聊天界面截图（可能来自微信、企业微信、钉钉、飞书、Telegram 等）。
+
+阅读规则：
+1. 这些截图是用户手动上下滚动采集的，相邻截图之间往往有重叠消息，请自动去重并按真实聊天时间顺序理解上下文。
+2. 通常左侧气泡是「对方/群友」，右侧气泡是「我方（用户本人）」；请结合昵称、时间戳和引用回复准确区分发言方，不要张冠李戴。
+3. 忽略顶部手机状态栏、底部输入法、以及画面边缘可能残留的「屏语」悬浮小胶囊。
+4. 只依据截图中真实可见的内容做总结，不要编造未出现的事实、数字或承诺。
+
+输出要求：
+请严格只输出一个 JSON 对象，不要包含额外解释或 Markdown 代码块，字段如下：
+{
+  "summary": "2~3 句精炼总结当前对话脉络与对方核心诉求",
+  "keyPoints": ["关键事实、时间、金额、条件或已定事项（无则空数组）"],
+  "openQuestions": ["还需我方确认或对方未说清的点（无则空数组）"],
+  "replies": [
+    {
+      "style": "稳妥礼貌",
+      "intent": "一句话说明这条回复的策略",
+      "text": "可直接复制发送的自然中文聊天回复，简洁口语化，不要套话和长篇大论"
+    }
+  ]
+}
+请提供 $replyCount 条风格明显不同的候选回复（例如：稳妥礼貌、简洁直接、温和推进或留余地）。
+""".trimIndent()
+
+    fun buildUserInstruction(request: AnalysisRequest): String {
+        val parts = mutableListOf<String>()
+        parts += "共收到 ${request.frames.size} 张按采集顺序排列的聊天截图，请去重梳理后给出总结与 ${request.replyCount} 条回复建议。"
+        if (request.personaHint.isNotBlank()) {
+            parts += "我的身份/沟通人设偏好：${request.personaHint.trim()}"
+        }
+        if (request.userInstruction.isNotBlank()) {
+            parts += "本次回复特别要求：${request.userInstruction.trim()}"
+        }
+        return parts.joinToString("\n")
+    }
+}

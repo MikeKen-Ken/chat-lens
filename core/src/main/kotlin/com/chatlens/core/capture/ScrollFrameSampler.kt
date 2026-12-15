@@ -1,0 +1,166 @@
+package com.chatlens.core.capture
+
+/**
+ * Tuning knobs for manual-scroll adaptive capture.
+ *
+ * Default behavior:
+ * 1. Lightweight probe every 250ms (4 Hz) on a small central grayscale grid.
+ * 2. Skip frames while the user is actively flinging/scrolling (diff > 4%) to avoid motion blur.
+ * 3. Capture once the screen settles for 2 consecutive probes (~300-500ms) AND shows >= 12%
+ *    new content compared to every previously captured frame in this session.
+ * 4. Fallback: if the user slow-scrolls continuously for >= 750ms without pausing and novelty >= 12%,
+ *    capture a frame anyway so continuous scrolling never drops messages.
+ * 5. Hard throttle: at least 600ms between accepted frames, max 12 frames per session.
+ */
+data class ScrollSamplerConfig(
+    val probeIntervalMs: Long = 250L,
+    val motionThreshold: Float = 0.04f,
+    val stableThreshold: Float = 0.015f,
+    val stableProbeCount: Int = 2,
+    val noveltyThreshold: Float = 0.12f,
+    val minCaptureCooldownMs: Long = 600L,
+    val forcedCaptureWhileScrollingMs: Long = 750L,
+    val maxFramesPerSession: Int = 12,
+    val duplicateRowShiftTolerance: Int = 2,
+) {
+    init {
+        require(probeIntervalMs > 0)
+        require(stableThreshold in 0f..motionThreshold)
+        require(stableProbeCount >= 1)
+        require(noveltyThreshold in 0f..1f)
+        require(minCaptureCooldownMs >= 0)
+        require(forcedCaptureWhileScrollingMs >= minCaptureCooldownMs)
+        require(maxFramesPerSession >= 1)
+    }
+}
+
+enum class CaptureReason {
+    FIRST_FRAME,
+    SETTLED_AFTER_SCROLL,
+    CONTINUOUS_SCROLL_FALLBACK,
+    MANUAL_FORCE,
+}
+
+enum class SkipReason {
+    SESSION_FULL,
+    COOLDOWN,
+    IN_MOTION,
+    WAIT_SETTLE,
+    DUPLICATE_CONTENT,
+}
+
+sealed interface SampleDecision {
+    data class Capture(val reason: CaptureReason, val capturedCount: Int) : SampleDecision
+    data class Skip(val reason: SkipReason) : SampleDecision
+}
+
+/**
+ * Stateful, deterministic sampler deciding when a probed screen frame should be encoded
+ * and added to the current conversation capture batch.
+ */
+class ScrollFrameSampler(
+    val config: ScrollSamplerConfig = ScrollSamplerConfig(),
+) {
+    private val capturedFingerprints = mutableListOf<FrameFingerprint>()
+    private var previousProbe: FrameFingerprint? = null
+    private var consecutiveStableProbes = 0
+    private var motionStartMs: Long? = null
+    private var lastCaptureMs: Long = Long.MIN_VALUE
+
+    val capturedCount: Int
+        get() = capturedFingerprints.size
+
+    fun reset() {
+        capturedFingerprints.clear()
+        previousProbe = null
+        consecutiveStableProbes = 0
+        motionStartMs = null
+        lastCaptureMs = Long.MIN_VALUE
+    }
+
+    fun onProbe(fingerprint: FrameFingerprint, timestampMs: Long): SampleDecision {
+        if (capturedFingerprints.size >= config.maxFramesPerSession) {
+            previousProbe = fingerprint
+            return SampleDecision.Skip(SkipReason.SESSION_FULL)
+        }
+
+        if (capturedFingerprints.isEmpty()) {
+            return commitCapture(fingerprint, timestampMs, CaptureReason.FIRST_FRAME)
+        }
+
+        val prev = previousProbe
+        previousProbe = fingerprint
+
+        val stepDiff = prev?.meanAbsDiff(fingerprint) ?: 0f
+        val elapsedSinceLastCapture = timestampMs - lastCaptureMs
+
+        if (stepDiff > config.motionThreshold) {
+            consecutiveStableProbes = 0
+            if (motionStartMs == null) {
+                motionStartMs = timestampMs
+            }
+            val motionDuration = timestampMs - (motionStartMs ?: timestampMs)
+            val canFallback = motionDuration >= config.forcedCaptureWhileScrollingMs &&
+                elapsedSinceLastCapture >= config.minCaptureCooldownMs
+            if (canFallback && isNovel(fingerprint)) {
+                motionStartMs = timestampMs
+                return commitCapture(fingerprint, timestampMs, CaptureReason.CONTINUOUS_SCROLL_FALLBACK)
+            }
+            return SampleDecision.Skip(SkipReason.IN_MOTION)
+        }
+
+        motionStartMs = null
+
+        if (stepDiff <= config.stableThreshold) {
+            consecutiveStableProbes += 1
+        } else {
+            // Mild transition between stable and fast motion; wait one more probe to settle cleanly.
+            consecutiveStableProbes = 0
+            return SampleDecision.Skip(SkipReason.WAIT_SETTLE)
+        }
+
+        if (consecutiveStableProbes < config.stableProbeCount) {
+            return SampleDecision.Skip(SkipReason.WAIT_SETTLE)
+        }
+
+        if (elapsedSinceLastCapture < config.minCaptureCooldownMs) {
+            return SampleDecision.Skip(SkipReason.COOLDOWN)
+        }
+
+        if (!isNovel(fingerprint)) {
+            return SampleDecision.Skip(SkipReason.DUPLICATE_CONTENT)
+        }
+
+        return commitCapture(fingerprint, timestampMs, CaptureReason.SETTLED_AFTER_SCROLL)
+    }
+
+    fun requestManualCapture(fingerprint: FrameFingerprint, timestampMs: Long): SampleDecision {
+        if (capturedFingerprints.size >= config.maxFramesPerSession) {
+            previousProbe = fingerprint
+            return SampleDecision.Skip(SkipReason.SESSION_FULL)
+        }
+        return commitCapture(fingerprint, timestampMs, CaptureReason.MANUAL_FORCE)
+    }
+
+    private fun isNovel(candidate: FrameFingerprint): Boolean {
+        for (existing in capturedFingerprints) {
+            val diff = candidate.minAlignedDiff(existing, config.duplicateRowShiftTolerance)
+            if (diff < config.noveltyThreshold) {
+                return false
+            }
+        }
+        return true
+    }
+
+    private fun commitCapture(
+        fingerprint: FrameFingerprint,
+        timestampMs: Long,
+        reason: CaptureReason,
+    ): SampleDecision.Capture {
+        capturedFingerprints.add(fingerprint)
+        previousProbe = fingerprint
+        consecutiveStableProbes = 0
+        lastCaptureMs = timestampMs
+        return SampleDecision.Capture(reason, capturedFingerprints.size)
+    }
+}

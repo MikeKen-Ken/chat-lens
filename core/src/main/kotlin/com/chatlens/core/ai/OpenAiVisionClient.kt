@@ -45,10 +45,29 @@ class OpenAiVisionClient internal constructor(
         }
 
         try {
-            val payload = buildRequestPayload(config.model, request, config.imageDetailMode)
+            val initialIncludeTemp = supportsCustomTemperature(config.model)
             val httpClient = buildClient(config.timeoutSeconds)
-            val httpRequest = buildHttpRequest(config, payload)
-            val bodyText = executeCancellable(httpClient.newCall(httpRequest))
+            val bodyText = try {
+                val payload = buildRequestPayload(
+                    model = config.model,
+                    request = request,
+                    imageDetailMode = config.imageDetailMode,
+                    includeTemperature = initialIncludeTemp,
+                )
+                executeCancellable(httpClient.newCall(buildHttpRequest(config, payload)))
+            } catch (apiErr: HttpApiException) {
+                if (initialIncludeTemp && isUnsupportedTemperatureError(apiErr.code, apiErr.rawBody, apiErr.message)) {
+                    val fallbackPayload = buildRequestPayload(
+                        model = config.model,
+                        request = request,
+                        imageDetailMode = config.imageDetailMode,
+                        includeTemperature = false,
+                    )
+                    executeCancellable(httpClient.newCall(buildHttpRequest(config, fallbackPayload)))
+                } else {
+                    throw apiErr
+                }
+            }
             val content = extractAssistantContent(bodyText)
             Result.success(ResponseParser.parse(content))
         } catch (ce: CancellationException) {
@@ -61,6 +80,7 @@ class OpenAiVisionClient internal constructor(
     suspend fun fetchModels(
         config: AiProviderConfig,
         recommendedModelIds: List<String> = emptyList(),
+        verifiedVisionModelIds: Set<String> = emptySet(),
     ): Result<ModelListResult> = withContext(Dispatchers.IO) {
         validateConnectionTarget(config)?.let { return@withContext Result.failure(it) }
 
@@ -71,7 +91,11 @@ class OpenAiVisionClient internal constructor(
             val startNs = System.nanoTime()
             val bodyText = executeCancellable(httpClient.newCall(httpRequest), forModelsEndpoint = true)
             val latencyMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
-            val models = ModelCatalogHelper.parseModelsResponse(bodyText, recommendedModelIds)
+            val models = ModelCatalogHelper.parseModelsResponse(
+                responseBody = bodyText,
+                recommendedModelIds = recommendedModelIds,
+                verifiedVisionModelIds = verifiedVisionModelIds,
+            )
             if (models.isEmpty()) {
                 return@withContext Result.failure(
                     IOException("服务未返回可用模型列表，请在下方手动输入模型名或接入点 ID。"),
@@ -242,7 +266,7 @@ class OpenAiVisionClient internal constructor(
                                 forModelsEndpoint = forModelsEndpoint,
                             )
                             if (cont.isActive) {
-                                cont.resumeWithException(IOException(err))
+                                cont.resumeWithException(HttpApiException(res.code, bodyText, err))
                             }
                             return
                         }
@@ -259,6 +283,7 @@ class OpenAiVisionClient internal constructor(
         model: String,
         request: AnalysisRequest,
         imageDetailMode: ImageDetailMode = ImageDetailMode.STANDARD,
+        includeTemperature: Boolean = supportsCustomTemperature(model),
     ): JsonObject {
         val userContent: JsonArray = buildJsonArray {
             add(
@@ -286,7 +311,7 @@ class OpenAiVisionClient internal constructor(
         val trimmedModel = model.trim()
         return buildJsonObject {
             put("model", trimmedModel)
-            if (supportsCustomTemperature(trimmedModel)) {
+            if (includeTemperature) {
                 put("temperature", 0.3)
             }
             put(
@@ -311,11 +336,25 @@ class OpenAiVisionClient internal constructor(
 
     internal fun supportsCustomTemperature(model: String): Boolean {
         val normalized = model.trim().substringAfterLast('/').lowercase()
-        val isFixedTempReasoning = normalized.startsWith("o1") ||
-            normalized.startsWith("o3") ||
-            normalized.startsWith("o4") ||
-            normalized.startsWith("gpt-5")
+        val isFixedTempReasoning = FIXED_TEMPERATURE_MODEL_PATTERNS.any { it.containsMatchIn(normalized) }
         return !isFixedTempReasoning
+    }
+
+    internal fun isUnsupportedTemperatureError(
+        code: Int,
+        rawBody: String,
+        formattedMessage: String?,
+    ): Boolean {
+        if (code != 400 && code != 422) return false
+        val combined = "${rawBody}\n${formattedMessage.orEmpty()}".lowercase()
+        if (!combined.contains("temperature")) return false
+        return combined.contains("unsupported") ||
+            combined.contains("does not support") ||
+            combined.contains("not support") ||
+            combined.contains("only the default") ||
+            combined.contains("not allowed") ||
+            combined.contains("invalid") ||
+            combined.contains("must be")
     }
 
     internal fun formatHttpError(
@@ -396,7 +435,20 @@ class OpenAiVisionClient internal constructor(
         }
     }
 
+    private class HttpApiException(
+        val code: Int,
+        val rawBody: String,
+        message: String,
+    ) : IOException(message)
+
     companion object {
+        private val FIXED_TEMPERATURE_MODEL_PATTERNS = listOf(
+            // o1 / o3 / o4 / o5+ reasoning models (including proxy prefixes/suffixes)
+            Regex("""(^|[^a-z0-9])o[1-9]($|[^a-z0-9])"""),
+            // GPT-5 / GPT-6+ families, both hyphenated (gpt-5.2, gpt-6.2) and compact (GPT6.2SOL)
+            Regex("""(^|[^a-z0-9])gpt[-_.]?([5-9]|\d{2})($|[^a-z0-9]|\d|\.)"""),
+        )
+
         // Minimal valid 32x32 white JFIF JPEG (643 bytes) satisfying >=28px vision model minimum bounds.
         internal const val VISION_PROBE_JPEG_BASE64 =
             "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDABALDA4MChAODQ4SERATGCgaGBYWGDEjJR0oOjM9PDkzODdASFxOQERXRTc4UG1RV19iZ2hnPk1xeXBkeFxlZ2P/2wBDARESEhgVGC8aGi9jQjhCY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2P/wAARCAAgACADASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwD0CiiigAooooAKKKKACiiigD//2Q=="

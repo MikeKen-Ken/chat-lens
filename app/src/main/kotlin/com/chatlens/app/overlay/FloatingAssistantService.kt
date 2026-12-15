@@ -194,10 +194,50 @@ class FloatingAssistantService : Service() {
     }
 
     private fun finishCaptureAndAnalyze(extraInstruction: String = "") {
-        val frames = captureSession?.snapshotFrames().orEmpty().ifEmpty { lastFrames }
-        stopCaptureSession()
-        promoteForeground(capturing = false)
+        val activeSession = captureSession
+        captureSession = null
+        cancelAnalysis()
 
+        if (activeSession == null) {
+            promoteForeground(capturing = false)
+            startAnalysisWithFrames(lastFrames, extraInstruction)
+            return
+        }
+
+        showLoadingPill("正在整理画面…")
+        analyzeJob = serviceScope.launch {
+            val frames = try {
+                withContext(Dispatchers.Default) {
+                    try {
+                        activeSession.finalizeAndSnapshotFrames()
+                    } finally {
+                        activeSession.stop()
+                    }
+                }
+            } catch (ce: CancellationException) {
+                activeSession.stop()
+                promoteForeground(capturing = false)
+                throw ce
+            }
+            promoteForeground(capturing = false)
+            runAnalysisInCurrentJob(frames, extraInstruction)
+        }
+    }
+
+    private fun startAnalysisWithFrames(
+        frames: List<CapturedFrame>,
+        extraInstruction: String = "",
+    ) {
+        cancelAnalysis()
+        analyzeJob = serviceScope.launch {
+            runAnalysisInCurrentJob(frames, extraInstruction)
+        }
+    }
+
+    private suspend fun runAnalysisInCurrentJob(
+        frames: List<CapturedFrame>,
+        extraInstruction: String = "",
+    ) {
         if (frames.isEmpty()) {
             Toast.makeText(this, "还没有采到聊天画面，请滑屏后再点总结", Toast.LENGTH_SHORT).show()
             showIdleBubble()
@@ -213,30 +253,30 @@ class FloatingAssistantService : Service() {
             return
         }
 
-        cancelAnalysis()
         showLoadingPill("正在阅读 ${frames.size} 屏对话…")
-        analyzeJob = serviceScope.launch {
-            try {
-                val result = withContext(Dispatchers.IO) {
-                    aiClient.analyze(
-                        config = settings.toAiProviderConfig(),
-                        request = AnalysisRequest(
-                            frames = frames,
-                            userInstruction = extraInstruction,
-                            personaHint = settings.personaHint,
-                            preferredStyles = ChatPresets.resolveStylePrompts(settings.selectedReplyStyleIds),
-                        ),
-                    )
-                }
-                result.fold(
-                    onSuccess = { analysis -> showResultSheet(analysis, frames.size) },
-                    onFailure = { err ->
-                        showRetryCard(err.message ?: "AI 总结失败，请检查网络或模型配置")
-                    },
+        try {
+            val result = withContext(Dispatchers.IO) {
+                aiClient.analyze(
+                    config = settings.toAiProviderConfig(),
+                    request = AnalysisRequest(
+                        frames = frames,
+                        userInstruction = extraInstruction,
+                        personaHint = settings.personaHint,
+                        preferredStyles = ChatPresets.resolveStylePrompts(settings.selectedReplyStyleIds),
+                    ),
                 )
-            } catch (_: CancellationException) {
-                // User explicitly cancelled the request.
             }
+            result.fold(
+                onSuccess = { analysis ->
+                    settingsStore.markVisionModelVerified(settings.presetId, settings.model)
+                    showResultSheet(analysis, frames.size)
+                },
+                onFailure = { err ->
+                    showRetryCard(err.message ?: "AI 总结失败，请检查网络或模型配置")
+                },
+            )
+        } catch (_: CancellationException) {
+            // User explicitly cancelled the request.
         }
     }
 

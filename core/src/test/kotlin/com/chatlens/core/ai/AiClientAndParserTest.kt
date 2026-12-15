@@ -82,6 +82,85 @@ class AiClientAndParserTest {
 
         val gpt5Payload = client.buildRequestPayload("gpt-5-mini", req, ImageDetailMode.STANDARD)
         assertFalse(gpt5Payload.containsKey("temperature"))
+
+        val compactGpt6Payload = client.buildRequestPayload("GPT6.2SOL", req, ImageDetailMode.STANDARD)
+        assertFalse(compactGpt6Payload.containsKey("temperature"))
+
+        val prefixedGpt6Payload = client.buildRequestPayload("[vip]gpt-6.2-pro", req, ImageDetailMode.STANDARD)
+        assertFalse(prefixedGpt6Payload.containsKey("temperature"))
+
+        val gpt4oPayload = client.buildRequestPayload("gpt-4o", req, ImageDetailMode.STANDARD)
+        assertTrue(gpt4oPayload.containsKey("temperature"))
+    }
+
+    @Test
+    fun retriesWithoutTemperatureWhenUnknownModelRejectsCustomTemperature() = runTest {
+        val server = MockWebServer()
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(400)
+                .setHeader("Content-Type", "application/json")
+                .setBody(
+                    """{"error":{"message":"Unsupported value: 'temperature' does not support 0.3 with this model. Only the default (1) value is supported."}}""",
+                ),
+        )
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "application/json")
+                .setBody(
+                    """{"choices":[{"message":{"content":"{\"summary\":\"重试成功\",\"keyPoints\":[],\"openQuestions\":[],\"replies\":[]}"}}]}""",
+                ),
+        )
+        server.start()
+        try {
+            val client = OpenAiVisionClient()
+            val config = AiProviderConfig(
+                baseUrl = server.url("/v1").toString(),
+                apiKey = "sk-test",
+                model = "custom-sol-alias",
+            )
+            val request = AnalysisRequest(frames = listOf(CapturedFrame(1, 0L, "AAAA", 720, 1280)))
+            val result = client.analyze(config, request)
+            assertTrue(result.isSuccess)
+            assertEquals("重试成功", result.getOrThrow().summary)
+
+            val firstReqBody = server.takeRequest().body.readUtf8()
+            val secondReqBody = server.takeRequest().body.readUtf8()
+            assertTrue(firstReqBody.contains("\"temperature\":0.3"))
+            assertFalse(secondReqBody.contains("\"temperature\""))
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun recognizesCompactNextGenVisionModelsAndUpgradesCachedEntries() {
+        val compactGpt6 = ModelCatalogHelper.classifyModelId("GPT6.2SOL")
+        assertTrue(compactGpt6.isChatCandidate)
+        assertEquals(VisionSupport.LIKELY, compactGpt6.visionSupport)
+        assertTrue(compactGpt6.isVisionCandidate)
+
+        val staleCached = listOf(
+            RemoteModelInfo(id = "GPT6.2SOL", visionSupport = VisionSupport.UNKNOWN, isChatCandidate = true),
+            RemoteModelInfo(id = "my-custom-alias", visionSupport = VisionSupport.UNKNOWN, isChatCandidate = true),
+            RemoteModelInfo(id = "deepseek-chat", visionSupport = VisionSupport.UNLIKELY, isChatCandidate = true),
+        )
+        val upgraded = ModelCatalogHelper.applyVerifiedAndUpdatedRules(
+            models = staleCached,
+            verifiedVisionModelIds = setOf("my-custom-alias"),
+        )
+        val sorted = ModelCatalogHelper.sortModels(
+            models = upgraded,
+            verifiedVisionModelIds = setOf("my-custom-alias"),
+        )
+
+        assertEquals("my-custom-alias", sorted.first().id)
+        assertEquals(VisionSupport.CONFIRMED, sorted.first().visionSupport)
+
+        val upgradedGpt6 = sorted.first { it.id == "GPT6.2SOL" }
+        assertEquals(VisionSupport.LIKELY, upgradedGpt6.visionSupport)
+        assertTrue(upgradedGpt6.isVisionCandidate)
     }
 
     @Test

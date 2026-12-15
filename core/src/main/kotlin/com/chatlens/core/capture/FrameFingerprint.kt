@@ -66,6 +66,104 @@ data class FrameFingerprint(
         return best
     }
 
+    /**
+     * Minimum fraction of cells whose luma changed by at least [cellDiffThreshold],
+     * evaluated at the best full-frame vertical alignment within [-maxRowShift, +maxRowShift].
+     * Much more sensitive to low-contrast light-gray / white-green chat bubbles than raw MAD alone.
+     */
+    fun minAlignedChangedCellRatio(
+        other: FrameFingerprint,
+        maxRowShift: Int = 2,
+        cellDiffThreshold: Int = 14,
+    ): Float {
+        require(width == other.width && height == other.height)
+        val bestShift = findBestVerticalShift(other, maxRowShift)
+        return changedCellRatioAtShift(
+            other = other,
+            regionStartRow = 0,
+            regionEndRow = height,
+            shift = bestShift,
+            cellDiffThreshold = cellDiffThreshold,
+        )
+    }
+
+    /**
+     * Changed-cell ratio inside the bottom [bottomFraction] of the chat area
+     * (where the newest 1-3 chat messages appear), aligned using the full-frame vertical shift.
+     * Prevents missing small bottom updates that get diluted below global full-screen thresholds,
+     * while clamping out-of-bounds rows so brand-new bottom lines are never silently skipped.
+     */
+    fun bottomBandMinAlignedChangedCellRatio(
+        other: FrameFingerprint,
+        bottomFraction: Float = 0.28f,
+        maxRowShift: Int = 2,
+        cellDiffThreshold: Int = 14,
+    ): Float {
+        require(width == other.width && height == other.height)
+        val bestShift = findBestVerticalShift(other, maxRowShift)
+        val bandRows = (height * bottomFraction).toInt().coerceIn(2, height)
+        val startRow = (height - bandRows).coerceAtLeast(0)
+        return changedCellRatioAtShift(
+            other = other,
+            regionStartRow = startRow,
+            regionEndRow = height,
+            shift = bestShift,
+            cellDiffThreshold = cellDiffThreshold,
+        )
+    }
+
+    private fun findBestVerticalShift(other: FrameFingerprint, maxRowShift: Int): Int {
+        val effectiveShift = maxRowShift.coerceAtLeast(0)
+        var bestShift = 0
+        var bestMad = Float.MAX_VALUE
+        for (shift in -effectiveShift..effectiveShift) {
+            var sum = 0L
+            for (y in 0 until height) {
+                val otherY = (y + shift).coerceIn(0, height - 1)
+                val srcOff = y * width
+                val dstOff = otherY * width
+                for (x in 0 until width) {
+                    val a = luma[srcOff + x].toInt() and 0xFF
+                    val b = other.luma[dstOff + x].toInt() and 0xFF
+                    sum += abs(a - b)
+                }
+            }
+            val mad = sum.toFloat() / (height * width * 255f)
+            if (mad < bestMad) {
+                bestMad = mad
+                bestShift = shift
+            }
+        }
+        return bestShift
+    }
+
+    private fun changedCellRatioAtShift(
+        other: FrameFingerprint,
+        regionStartRow: Int,
+        regionEndRow: Int,
+        shift: Int,
+        cellDiffThreshold: Int,
+    ): Float {
+        val regionRows = regionEndRow - regionStartRow
+        if (regionRows <= 0) return 0f
+
+        var changed = 0
+        val total = regionRows * width
+        for (y in regionStartRow until regionEndRow) {
+            val otherY = (y + shift).coerceIn(0, height - 1)
+            val srcOff = y * width
+            val dstOff = otherY * width
+            for (x in 0 until width) {
+                val a = luma[srcOff + x].toInt() and 0xFF
+                val b = other.luma[dstOff + x].toInt() and 0xFF
+                if (abs(a - b) >= cellDiffThreshold) {
+                    changed += 1
+                }
+            }
+        }
+        return changed.toFloat() / total.toFloat()
+    }
+
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
         if (other !is FrameFingerprint) return false

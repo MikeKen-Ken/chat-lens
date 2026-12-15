@@ -266,6 +266,7 @@ private fun ChatLensHomeScreen(store: SettingsStore) {
 
     var cachedModels by remember { mutableStateOf(initialProfile.cachedModels) }
     var modelsFetchedAtMs by remember { mutableLongStateOf(initialProfile.modelsFetchedAtMs) }
+    var verifiedVisionModels by remember { mutableStateOf(initialProfile.verifiedVisionModels) }
 
     var showApiKey by remember { mutableStateOf(false) }
     var showAdvanced by remember { mutableStateOf(false) }
@@ -431,6 +432,7 @@ private fun ChatLensHomeScreen(store: SettingsStore) {
             when (event) {
                 Lifecycle.Event.ON_RESUME -> {
                     hasOverlayPermission = Settings.canDrawOverlays(context)
+                    verifiedVisionModels = store.loadVerifiedVisionModels(presetId)
                     val curDownload = downloadState
                     if (curDownload is ApkDownloadState.NeedsPermission &&
                         ApkUpdateInstaller.canRequestPackageInstalls(context)
@@ -492,6 +494,7 @@ private fun ChatLensHomeScreen(store: SettingsStore) {
             val res = aiClient.fetchModels(
                 config = saved.toAiProviderConfig(),
                 recommendedModelIds = targetPreset.recommendedModels,
+                verifiedVisionModelIds = verifiedVisionModels,
             )
             // Ignore stale responses if the user already switched providers or edited URL/Key.
             if (presetId != targetPresetId ||
@@ -520,6 +523,7 @@ private fun ChatLensHomeScreen(store: SettingsStore) {
                         val best = ModelCatalogHelper.pickBestDefaultModel(
                             models = listResult.models,
                             recommendedModelIds = targetPreset.recommendedModels,
+                            verifiedVisionModelIds = verifiedVisionModels,
                         )
                         if (!best.isNullOrBlank()) {
                             model = best
@@ -575,6 +579,7 @@ private fun ChatLensHomeScreen(store: SettingsStore) {
         apiKey = profile.apiKey
         cachedModels = profile.cachedModels
         modelsFetchedAtMs = profile.modelsFetchedAtMs
+        verifiedVisionModels = profile.verifiedVisionModels
         showAdvanced = false
         lastSyncedSignature = if (profile.cachedModels.isNotEmpty() && profile.apiKey.isNotBlank()) {
             buildTargetSignature(newPreset.id, profile.baseUrl, profile.apiKey)
@@ -585,22 +590,29 @@ private fun ChatLensHomeScreen(store: SettingsStore) {
     }
 
     val activePreset = ProviderPresets.byId(presetId)
-    val effectiveModels = remember(activePreset, cachedModels) {
+    val effectiveModels = remember(activePreset, cachedModels, verifiedVisionModels) {
         if (cachedModels.isNotEmpty()) {
-            ModelCatalogHelper.sortModels(cachedModels, activePreset.recommendedModels)
+            val upgraded = ModelCatalogHelper.applyVerifiedAndUpdatedRules(
+                models = cachedModels,
+                verifiedVisionModelIds = verifiedVisionModels,
+            )
+            ModelCatalogHelper.sortModels(upgraded, activePreset.recommendedModels, verifiedVisionModels)
         } else {
-            activePreset.recommendedModels.map {
-                ModelCatalogHelper.classifyModelId(it, activePreset.recommendedModels)
+            val combinedIds = (verifiedVisionModels + activePreset.recommendedModels)
+                .distinctBy { it.lowercase() }
+            val classified = combinedIds.map {
+                ModelCatalogHelper.classifyModelId(it, activePreset.recommendedModels, verifiedVisionModels)
             }
+            ModelCatalogHelper.sortModels(classified, activePreset.recommendedModels, verifiedVisionModels)
         }
     }
-    val currentModelInfo = remember(model, effectiveModels, activePreset) {
+    val currentModelInfo = remember(model, effectiveModels, activePreset, verifiedVisionModels) {
         val trimmed = model.trim()
         if (trimmed.isBlank()) {
             null
         } else {
             effectiveModels.firstOrNull { it.id.equals(trimmed, ignoreCase = true) }
-                ?: ModelCatalogHelper.classifyModelId(trimmed, activePreset.recommendedModels)
+                ?: ModelCatalogHelper.classifyModelId(trimmed, activePreset.recommendedModels, verifiedVisionModels)
         }
     }
 
@@ -945,6 +957,9 @@ private fun ChatLensHomeScreen(store: SettingsStore) {
                                 if (currentSig != testSig) return@launch
                                 checkState = res.fold(
                                     onSuccess = {
+                                        if (it.visionVerified) {
+                                            verifiedVisionModels = store.markVisionModelVerified(presetId, saved.model)
+                                        }
                                         ConnectionCheckState.Success(
                                             "视觉识图可用 · ${it.latencyMs}ms · ${it.modelEcho}",
                                         )
@@ -2209,7 +2224,7 @@ private fun CaptureAndPersonaSection(
                     steps = 15,
                 )
                 Text(
-                    text = "手动滑屏停顿约 0.4 秒自动抓帧并轻震提示，回滑已读画面自动去重。",
+                    text = "每屏即一张去重后的有效截图，无需滑满即可点「总结」；停顿约 0.4 秒自动抓帧，底部新消息与点「总结」时自动补抓尾屏。",
                     style = MaterialTheme.typography.bodySmall,
                     color = colors.onSurfaceVariant,
                 )

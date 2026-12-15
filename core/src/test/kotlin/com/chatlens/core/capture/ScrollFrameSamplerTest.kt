@@ -104,4 +104,77 @@ class ScrollFrameSamplerTest {
             sampler.onProbe(patternedFrame(3), 1000L),
         )
     }
+
+    private fun lightChatFrame(
+        width: Int = 24,
+        height: Int = 40,
+        bottomBubbleRows: Int = 0,
+    ): FrameFingerprint {
+        // Light gray WeChat-like background (#EDEDED ~= 237)
+        val bytes = ByteArray(width * height) { 237.toByte() }
+        // Existing top message bubble (white 255 with dark text cells 40)
+        for (y in 4..8) {
+            for (x in 3..15) {
+                bytes[y * width + x] = if (y == 6 && x in 5..13) 40.toByte() else 255.toByte()
+            }
+        }
+        // Optional new message near bottom (12% ~= 5 rows on a 40-row grid)
+        if (bottomBubbleRows > 0) {
+            val startY = (height - bottomBubbleRows).coerceAtLeast(0)
+            for (y in startY until height) {
+                for (x in 2..18) {
+                    bytes[y * width + x] = if (y == startY + bottomBubbleRows / 2 && x in 4..16) {
+                        35.toByte()
+                    } else {
+                        255.toByte()
+                    }
+                }
+            }
+        }
+        return FrameFingerprint(width, height, bytes)
+    }
+
+    @Test
+    fun capturesSmallBottomRegionUpdateEvenWhenGlobalMadIsWellBelowTwelvePercent() {
+        val sampler = ScrollFrameSampler()
+        val before = lightChatFrame(bottomBubbleRows = 0)
+        val afterNewBottomMsg = lightChatFrame(bottomBubbleRows = 5) // ~12.5% height at bottom
+
+        // Sanity check: global MAD on light chat UI is far below 0.12 (would previously be missed!)
+        assertTrue(afterNewBottomMsg.minAlignedDiff(before) < 0.05f)
+
+        assertEquals(SampleDecision.Capture(CaptureReason.FIRST_FRAME, 1), sampler.onProbe(before, 0L))
+        // Settle on new bottom message
+        sampler.onProbe(afterNewBottomMsg, 300L)
+        sampler.onProbe(afterNewBottomMsg, 600L)
+        val decision = sampler.onProbe(afterNewBottomMsg, 900L)
+        assertEquals(SampleDecision.Capture(CaptureReason.SETTLED_AFTER_SCROLL, 2), decision)
+    }
+
+    @Test
+    fun requestTailCaptureIfNovelCapturesTinyBottomMessageAndSkipsDuplicates() {
+        val sampler = ScrollFrameSampler()
+        val before = lightChatFrame(bottomBubbleRows = 0)
+        val tinyBottomMsg = lightChatFrame(bottomBubbleRows = 2) // Just 1 short line (~5% height)
+
+        assertEquals(SampleDecision.Capture(CaptureReason.FIRST_FRAME, 1), sampler.onProbe(before, 0L))
+
+        // Identical frame should not be duplicated when tapping Summarize
+        assertEquals(
+            SampleDecision.Skip(SkipReason.DUPLICATE_CONTENT),
+            sampler.requestTailCaptureIfNovel(before, 200L),
+        )
+
+        // Small newest message at bottom should be captured on Summarize
+        assertEquals(
+            SampleDecision.Capture(CaptureReason.TAIL_FINALIZE, 2),
+            sampler.requestTailCaptureIfNovel(tinyBottomMsg, 400L),
+        )
+
+        // Re-finalizing same frame stays deduplicated
+        assertEquals(
+            SampleDecision.Skip(SkipReason.DUPLICATE_CONTENT),
+            sampler.requestTailCaptureIfNovel(tinyBottomMsg, 600L),
+        )
+    }
 }

@@ -18,6 +18,11 @@ data class ScrollSamplerConfig(
     val stableThreshold: Float = 0.015f,
     val stableProbeCount: Int = 2,
     val noveltyThreshold: Float = 0.12f,
+    val noveltyCellDiffThreshold: Int = 14,
+    val noveltyChangedCellRatio: Float = 0.14f,
+    val bottomBandFraction: Float = 0.28f,
+    val bottomBandChangedCellRatio: Float = 0.22f,
+    val tailCaptureChangedCellRatio: Float = 0.08f,
     val minCaptureCooldownMs: Long = 600L,
     val forcedCaptureWhileScrollingMs: Long = 750L,
     val maxFramesPerSession: Int = 12,
@@ -28,6 +33,11 @@ data class ScrollSamplerConfig(
         require(stableThreshold in 0f..motionThreshold)
         require(stableProbeCount >= 1)
         require(noveltyThreshold in 0f..1f)
+        require(noveltyCellDiffThreshold in 1..255)
+        require(noveltyChangedCellRatio in 0f..1f)
+        require(bottomBandFraction in 0.05f..1f)
+        require(bottomBandChangedCellRatio in 0f..1f)
+        require(tailCaptureChangedCellRatio in 0f..1f)
         require(minCaptureCooldownMs >= 0)
         require(forcedCaptureWhileScrollingMs >= minCaptureCooldownMs)
         require(maxFramesPerSession >= 1)
@@ -39,6 +49,7 @@ enum class CaptureReason {
     SETTLED_AFTER_SCROLL,
     CONTINUOUS_SCROLL_FALLBACK,
     MANUAL_FORCE,
+    TAIL_FINALIZE,
 }
 
 enum class SkipReason {
@@ -142,14 +153,75 @@ class ScrollFrameSampler(
         return commitCapture(fingerprint, timestampMs, CaptureReason.MANUAL_FORCE)
     }
 
+    /**
+     * Called right when the user taps "总结" so any small new messages at the bottom of the
+     * current screen (even below normal auto-scroll novelty thresholds) are never missed.
+     */
+    fun requestTailCaptureIfNovel(fingerprint: FrameFingerprint, timestampMs: Long): SampleDecision {
+        if (capturedFingerprints.size >= config.maxFramesPerSession) {
+            previousProbe = fingerprint
+            return SampleDecision.Skip(SkipReason.SESSION_FULL)
+        }
+        if (capturedFingerprints.isEmpty()) {
+            return commitCapture(fingerprint, timestampMs, CaptureReason.FIRST_FRAME)
+        }
+        if (!isNovelForTailFinalize(fingerprint)) {
+            previousProbe = fingerprint
+            return SampleDecision.Skip(SkipReason.DUPLICATE_CONTENT)
+        }
+        return commitCapture(fingerprint, timestampMs, CaptureReason.TAIL_FINALIZE)
+    }
+
     private fun isNovel(candidate: FrameFingerprint): Boolean {
         for (existing in capturedFingerprints) {
-            val diff = candidate.minAlignedDiff(existing, config.duplicateRowShiftTolerance)
-            if (diff < config.noveltyThreshold) {
+            if (!differsMeaningfully(candidate, existing)) {
                 return false
             }
         }
         return true
+    }
+
+    private fun isNovelForTailFinalize(candidate: FrameFingerprint): Boolean {
+        for (existing in capturedFingerprints) {
+            if (differsMeaningfully(candidate, existing)) continue
+            val globalRatio = candidate.minAlignedChangedCellRatio(
+                other = existing,
+                maxRowShift = config.duplicateRowShiftTolerance,
+                cellDiffThreshold = config.noveltyCellDiffThreshold,
+            )
+            val bottomRatio = candidate.bottomBandMinAlignedChangedCellRatio(
+                other = existing,
+                bottomFraction = config.bottomBandFraction,
+                maxRowShift = config.duplicateRowShiftTolerance,
+                cellDiffThreshold = config.noveltyCellDiffThreshold,
+            )
+            if (globalRatio < config.tailCaptureChangedCellRatio &&
+                bottomRatio < config.tailCaptureChangedCellRatio
+            ) {
+                return false
+            }
+        }
+        return true
+    }
+
+    private fun differsMeaningfully(candidate: FrameFingerprint, existing: FrameFingerprint): Boolean {
+        val diff = candidate.minAlignedDiff(existing, config.duplicateRowShiftTolerance)
+        if (diff >= config.noveltyThreshold) return true
+
+        val globalChangedRatio = candidate.minAlignedChangedCellRatio(
+            other = existing,
+            maxRowShift = config.duplicateRowShiftTolerance,
+            cellDiffThreshold = config.noveltyCellDiffThreshold,
+        )
+        if (globalChangedRatio >= config.noveltyChangedCellRatio) return true
+
+        val bottomChangedRatio = candidate.bottomBandMinAlignedChangedCellRatio(
+            other = existing,
+            bottomFraction = config.bottomBandFraction,
+            maxRowShift = config.duplicateRowShiftTolerance,
+            cellDiffThreshold = config.noveltyCellDiffThreshold,
+        )
+        return bottomChangedRatio >= config.bottomBandChangedCellRatio
     }
 
     private fun commitCapture(

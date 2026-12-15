@@ -24,6 +24,7 @@ data class ProviderProfile(
     val apiKey: String,
     val cachedModels: List<RemoteModelInfo> = emptyList(),
     val modelsFetchedAtMs: Long = 0L,
+    val verifiedVisionModels: Set<String> = emptySet(),
 )
 
 data class BubbleAnchor(
@@ -97,6 +98,7 @@ class SettingsStore(context: Context) {
 
         val cachedModels = ModelCatalogHelper.decodeCache(prefs.getString(providerModelsCacheKey(presetId), null))
         val fetchedAtMs = prefs.getLong(providerModelsFetchedAtKey(presetId), 0L)
+        val verifiedVisionModels = loadVerifiedVisionModels(presetId)
 
         return ProviderProfile(
             presetId = presetId,
@@ -105,6 +107,7 @@ class SettingsStore(context: Context) {
             apiKey = decryptedKey,
             cachedModels = cachedModels,
             modelsFetchedAtMs = fetchedAtMs,
+            verifiedVisionModels = verifiedVisionModels,
         )
     }
 
@@ -164,6 +167,28 @@ class SettingsStore(context: Context) {
             .apply()
     }
 
+    fun loadVerifiedVisionModels(presetId: String): Set<String> {
+        val raw = prefs.getStringSet(providerVerifiedVisionKey(presetId), emptySet()).orEmpty()
+        return raw.map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+    }
+
+    fun markVisionModelVerified(presetId: String, modelId: String): Set<String> {
+        val trimmed = modelId.trim()
+        if (trimmed.isEmpty()) return loadVerifiedVisionModels(presetId)
+        val existing = loadVerifiedVisionModels(presetId)
+        val updated = LinkedHashSet<String>()
+        for (item in existing) {
+            if (!item.equals(trimmed, ignoreCase = true)) {
+                updated.add(item)
+            }
+        }
+        updated.add(trimmed)
+        prefs.edit()
+            .putStringSet(providerVerifiedVisionKey(presetId), updated)
+            .apply()
+        return updated
+    }
+
     fun savePersonaHint(personaHint: String) {
         prefs.edit().putString(KEY_PERSONA, personaHint.trim()).apply()
     }
@@ -218,6 +243,7 @@ class SettingsStore(context: Context) {
     private fun providerApiKeyKey(presetId: String) = "${KEY_PROVIDER_API_KEY_ENC_PREFIX}$presetId"
     private fun providerModelsCacheKey(presetId: String) = "${KEY_PROVIDER_MODELS_CACHE_PREFIX}$presetId"
     private fun providerModelsFetchedAtKey(presetId: String) = "${KEY_PROVIDER_MODELS_FETCHED_AT_PREFIX}$presetId"
+    private fun providerVerifiedVisionKey(presetId: String) = "${KEY_PROVIDER_VERIFIED_VISION_PREFIX}$presetId"
 
     private fun getOrCreateKey(): SecretKey {
         val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
@@ -277,6 +303,7 @@ class SettingsStore(context: Context) {
         private const val KEY_PROVIDER_API_KEY_ENC_PREFIX = "provider_api_key_enc_"
         private const val KEY_PROVIDER_MODELS_CACHE_PREFIX = "provider_models_cache_"
         private const val KEY_PROVIDER_MODELS_FETCHED_AT_PREFIX = "provider_models_fetched_at_"
+        private const val KEY_PROVIDER_VERIFIED_VISION_PREFIX = "provider_verified_vision_"
 
         private const val KEY_BUBBLE_SNAP_RIGHT = "bubble_snap_right"
         private const val KEY_BUBBLE_Y_FRACTION = "bubble_y_fraction"

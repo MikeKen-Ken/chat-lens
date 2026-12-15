@@ -55,29 +55,27 @@ object ModelCatalogHelper {
         Regex("""(^|[-_/])vl($|[-_/0-9])"""),
         Regex("""vision"""),
         Regex("""multimodal"""),
-        Regex("""gpt-4o"""),
-        Regex("""gpt-4\.1"""),
-        Regex("""gpt-4\.5"""),
-        Regex("""gpt-5"""),
-        Regex("""(^|/)o[34]($|[-.])"""),
+        Regex("""(chat)?gpt[-_.]?4o"""),
+        Regex("""gpt[-_.]?4\.[15]"""),
+        Regex("""gpt[-_.]?([5-9]|\d{2})"""),
+        Regex("""(^|[^a-z0-9])o[3-9]($|[^a-z0-9])"""),
         Regex("""gemini"""),
-        Regex("""claude-3"""),
-        Regex("""claude-4"""),
-        Regex("""claude-(sonnet|opus|haiku)-4"""),
-        Regex("""glm-4(\.\d+)?v"""),
-        Regex("""doubao.*(vision|seed-1-6|seed-1\.6)"""),
+        Regex("""claude[-_.]?[3-9]"""),
+        Regex("""claude[-_.]?(sonnet|opus|haiku)[-_.]?[3-9]"""),
+        Regex("""glm[-_.]?[4-9](\.\d+)?v"""),
+        Regex("""doubao.*(vision|seed[-_.]?(1[-_.]?[6-9]|[2-9]))"""),
         Regex("""pixtral"""),
         Regex("""internvl"""),
-        Regex("""minicpm-v"""),
-        Regex("""llama-3\.2-(11|90)b"""),
-        Regex("""llama-4"""),
-        Regex("""grok-2-vision"""),
-        Regex("""grok-4"""),
-        Regex("""step-1[vo]"""),
-        Regex("""kimi-latest"""),
-        Regex("""kimi-k2\.5"""),
+        Regex("""minicpm[-_.]?v"""),
+        Regex("""llama[-_.]?3\.2[-_.]?(11|90)b"""),
+        Regex("""llama[-_.]?[4-9]"""),
+        Regex("""grok[-_.]?2[-_.]?vision"""),
+        Regex("""grok[-_.]?[3-9]"""),
+        Regex("""step[-_.]?[1-9][vo]"""),
+        Regex("""kimi[-_.]?latest"""),
+        Regex("""kimi[-_.]?k2\.5"""),
         Regex("""qvq"""),
-        Regex("""qwen[\d.]*-omni"""),
+        Regex("""qwen[\d.]*[-_.]?(omni|vl)"""),
     )
 
     private val unlikelyVisionPatterns = listOf(
@@ -92,6 +90,7 @@ object ModelCatalogHelper {
     fun parseModelsResponse(
         responseBody: String,
         recommendedModelIds: List<String> = emptyList(),
+        verifiedVisionModelIds: Set<String> = emptySet(),
     ): List<RemoteModelInfo> {
         val root = runCatching { json.parseToJsonElement(responseBody) }.getOrNull()
             ?: throw IllegalArgumentException("模型列表响应不是合法 JSON。")
@@ -114,16 +113,20 @@ object ModelCatalogHelper {
                 deduped[parsed.id] = parsed
             }
         }
-        return sortModels(deduped.values.toList(), recommendedModelIds)
+        val enriched = applyVerifiedVisionModels(deduped.values.toList(), verifiedVisionModelIds)
+        return sortModels(enriched, recommendedModelIds, verifiedVisionModelIds)
     }
 
     fun classifyModelId(
         modelId: String,
         recommendedModelIds: List<String> = emptyList(),
+        verifiedVisionModelIds: Set<String> = emptySet(),
     ): RemoteModelInfo {
         val normalizedId = normalizeModelId(modelId)
-        val isChat = isLikelyChatModel(normalizedId)
+        val isVerified = verifiedVisionModelIds.any { it.equals(normalizedId, ignoreCase = true) }
+        val isChat = isVerified || isLikelyChatModel(normalizedId)
         val vision = when {
+            isVerified -> VisionSupport.CONFIRMED
             !isChat -> VisionSupport.UNLIKELY
             recommendedModelIds.any { it.equals(normalizedId, ignoreCase = true) } -> VisionSupport.CONFIRMED
             else -> inferVisionFromId(normalizedId)
@@ -135,16 +138,63 @@ object ModelCatalogHelper {
         )
     }
 
+    /**
+     * Re-evaluates cached models against updated vision heuristics (promoting previously UNKNOWN
+     * entries when newer patterns recognize them) and overlays locally probe-verified models.
+     */
+    fun applyVerifiedAndUpdatedRules(
+        models: List<RemoteModelInfo>,
+        verifiedVisionModelIds: Set<String> = emptySet(),
+    ): List<RemoteModelInfo> {
+        val verifiedSet = verifiedVisionModelIds.map { normalizeModelId(it).lowercase() }.toSet()
+        return models.map { item ->
+            val key = normalizeModelId(item.id).lowercase()
+            when {
+                key in verifiedSet -> item.copy(
+                    visionSupport = VisionSupport.CONFIRMED,
+                    isChatCandidate = true,
+                )
+                item.isChatCandidate && item.visionSupport == VisionSupport.UNKNOWN -> {
+                    val inferred = inferVisionFromId(item.id)
+                    if (inferred != VisionSupport.UNKNOWN) {
+                        item.copy(visionSupport = inferred)
+                    } else {
+                        item
+                    }
+                }
+                else -> item
+            }
+        }
+    }
+
+    fun applyVerifiedVisionModels(
+        models: List<RemoteModelInfo>,
+        verifiedVisionModelIds: Set<String>,
+    ): List<RemoteModelInfo> {
+        if (verifiedVisionModelIds.isEmpty()) return models
+        val verifiedSet = verifiedVisionModelIds.map { normalizeModelId(it).lowercase() }.toSet()
+        return models.map { item ->
+            if (normalizeModelId(item.id).lowercase() in verifiedSet) {
+                item.copy(visionSupport = VisionSupport.CONFIRMED, isChatCandidate = true)
+            } else {
+                item
+            }
+        }
+    }
+
     fun sortModels(
         models: List<RemoteModelInfo>,
         recommendedModelIds: List<String> = emptyList(),
+        verifiedVisionModelIds: Set<String> = emptySet(),
     ): List<RemoteModelInfo> {
         val recIndexMap = recommendedModelIds
             .mapIndexed { idx, id -> id.lowercase() to idx }
             .toMap()
+        val verifiedSet = verifiedVisionModelIds.map { normalizeModelId(it).lowercase() }.toSet()
 
         return models.sortedWith(
             compareBy<RemoteModelInfo>(
+                { normalizeModelId(it.id).lowercase() !in verifiedSet },
                 { recIndexMap[it.id.lowercase()] ?: Int.MAX_VALUE },
                 { !it.isChatCandidate },
                 { it.visionSupport.ordinal },
@@ -156,8 +206,9 @@ object ModelCatalogHelper {
     fun pickBestDefaultModel(
         models: List<RemoteModelInfo>,
         recommendedModelIds: List<String> = emptyList(),
+        verifiedVisionModelIds: Set<String> = emptySet(),
     ): String? {
-        val sorted = sortModels(models, recommendedModelIds)
+        val sorted = sortModels(models, recommendedModelIds, verifiedVisionModelIds)
         return sorted.firstOrNull { it.isChatCandidate && it.isVisionCandidate }?.id
             ?: sorted.firstOrNull { it.isChatCandidate }?.id
             ?: sorted.firstOrNull()?.id

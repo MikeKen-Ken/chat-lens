@@ -152,6 +152,55 @@ class ScreenCaptureSession(
 
     fun snapshotFrames(): List<CapturedFrame> = capturedFrames.toList()
 
+    /**
+     * Pulls the latest screen frame synchronously before stopping the session and appends it
+     * if it contains any uncaptured tail content (e.g. a small newest message at the bottom).
+     */
+    fun finalizeAndSnapshotFrames(): List<CapturedFrame> {
+        synchronized(probeLock) {
+            if (running.get()) {
+                val reader = imageReader
+                if (reader != null) {
+                    val image = runCatching { reader.acquireLatestImage() }.getOrNull()
+                    if (image != null) {
+                        try {
+                            val freshBitmap = image.toTightBitmap()
+                            if (freshBitmap != null) {
+                                lastBitmap?.recycle()
+                                lastBitmap = freshBitmap
+                                lastFingerprint = freshBitmap.toChatFingerprint()
+                            }
+                        } finally {
+                            image.close()
+                        }
+                    }
+                }
+                val activeBitmap = lastBitmap
+                val activeFingerprint = lastFingerprint
+                if (activeBitmap != null && activeFingerprint != null && !activeBitmap.isRecycled) {
+                    val now = SystemClock.elapsedRealtime()
+                    val decision = sampler.requestTailCaptureIfNovel(activeFingerprint, now)
+                    if (decision is SampleDecision.Capture) {
+                        val (b64, size) = activeBitmap.encodeForVisionModel(
+                            maxLongEdge = imageDetailMode.maxLongEdge,
+                            jpegQuality = imageDetailMode.jpegQuality,
+                        )
+                        capturedFrames.add(
+                            CapturedFrame(
+                                index = decision.capturedCount,
+                                timestampMs = now,
+                                jpegBase64 = b64,
+                                width = size.first,
+                                height = size.second,
+                            ),
+                        )
+                    }
+                }
+            }
+        }
+        return capturedFrames.toList()
+    }
+
     fun stop() {
         if (!running.compareAndSet(true, false)) return
         probeJob?.cancel()
@@ -260,6 +309,7 @@ class ScreenCaptureSession(
                         CaptureReason.SETTLED_AFTER_SCROLL -> "停顿已抓第 ${decision.capturedCount} 屏"
                         CaptureReason.CONTINUOUS_SCROLL_FALLBACK -> "连滑兜底第 ${decision.capturedCount} 屏"
                         CaptureReason.MANUAL_FORCE -> "手动补抓第 ${decision.capturedCount} 屏"
+                        CaptureReason.TAIL_FINALIZE -> "补抓尾屏第 ${decision.capturedCount} 屏"
                     }
                     onProgress(CaptureProgress(decision.capturedCount, config.maxFramesPerSession, label, true))
                 }

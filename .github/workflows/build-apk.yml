@@ -106,33 +106,62 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG_NAME: ${{ github.ref_name }}
           APK_SHA256: ${{ steps.verify_apk.outputs.sha256 }}
+          APK_SIZE_BYTES: ${{ steps.verify_apk.outputs.size_bytes }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
         run: |
           OUT_DIR="$RUNNER_TEMP/release-assets"
           mkdir -p "$OUT_DIR"
-          RELEASE_APK="$OUT_DIR/ChatLens-${TAG_NAME}-release.apk"
+          APK_NAME="ChatLens-${TAG_NAME}-release.apk"
+          RELEASE_APK="$OUT_DIR/$APK_NAME"
           cp app/build/outputs/apk/release/app-release.apk "$RELEASE_APK"
-          (cd "$OUT_DIR" && sha256sum "ChatLens-${TAG_NAME}-release.apk" > "ChatLens-${TAG_NAME}-release.apk.sha256")
+          (cd "$OUT_DIR" && sha256sum "$APK_NAME" > "${APK_NAME}.sha256")
 
           NOTES_FILE="$RUNNER_TEMP/release-notes.md"
           cat <<EOF > "$NOTES_FILE"
           ## 屏语 · ChatLens ${TAG_NAME}（正式签名版）
 
-          - Android 悬浮窗手动滑屏读聊助手：停顿自动抓帧、自动去重、多模态视觉大模型总结与 3 条不同风格一键复制回复建议。
+          - Android 悬浮窗手动滑屏读聊助手：支持模型列表动态拉取与搜索、多选回复风格与语气、多模态视觉总结一键复制、以及应用内无 API 限流检查更新与平滑升级。
           - 不注入第三方 App、不依赖无障碍树、不自动发送消息；截屏帧仅驻留内存并在关闭结果卡后清空。
           - 本安装包已启用 R8 压缩瘦身并通过正式签名（V1/V2/V3 签名校验通过）。
 
           ### 校验信息
-          - 文件：\`ChatLens-${TAG_NAME}-release.apk\`
+          - 文件：\`${APK_NAME}\`
           - SHA-256：\`${APK_SHA256}\`
           EOF
 
+          UPDATE_MANIFEST="$OUT_DIR/update.json"
+          python3 - "$NOTES_FILE" "$UPDATE_MANIFEST" <<'PY'
+          import datetime, json, os, sys
+          notes_path, out_path = sys.argv[1], sys.argv[2]
+          tag = os.environ["TAG_NAME"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          apk_name = f"ChatLens-{tag}-release.apk"
+          with open(notes_path, "r", encoding="utf-8") as f:
+              notes = f.read().strip()
+          manifest = {
+              "tagName": tag,
+              "versionName": tag.lstrip("vV"),
+              "title": f"ChatLens {tag}",
+              "releaseNotes": notes,
+              "htmlUrl": f"https://github.com/{repo}/releases/tag/{tag}",
+              "publishedAt": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "apkName": apk_name,
+              "apkDownloadUrl": f"https://github.com/{repo}/releases/download/{tag}/{apk_name}",
+              "apkSizeBytes": int(os.environ["APK_SIZE_BYTES"]),
+              "expectedSha256": os.environ["APK_SHA256"],
+          }
+          with open(out_path, "w", encoding="utf-8") as f:
+              json.dump(manifest, f, ensure_ascii=False, indent=2)
+          PY
+
           if gh release view "$TAG_NAME" >/dev/null 2>&1; then
-            gh release upload "$TAG_NAME" "$RELEASE_APK" "$OUT_DIR/ChatLens-${TAG_NAME}-release.apk.sha256" --clobber
+            gh release upload "$TAG_NAME" "$RELEASE_APK" "$OUT_DIR/${APK_NAME}.sha256" "$UPDATE_MANIFEST" --clobber
             gh release edit "$TAG_NAME" --notes-file "$NOTES_FILE"
           else
             gh release create "$TAG_NAME" \
               "$RELEASE_APK" \
-              "$OUT_DIR/ChatLens-${TAG_NAME}-release.apk.sha256" \
+              "$OUT_DIR/${APK_NAME}.sha256" \
+              "$UPDATE_MANIFEST" \
               --title "ChatLens ${TAG_NAME}" \
               --notes-file "$NOTES_FILE"
           fi

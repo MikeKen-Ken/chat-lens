@@ -7,7 +7,6 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
@@ -51,12 +50,15 @@ data class DownloadProgress(
 }
 
 /**
- * Pure JVM updater built on GitHub Releases API:
- * checks latest published release, compares SemVer, and downloads/verifies APK assets.
+ * Pure JVM updater that never hits rate-limited `api.github.com`:
+ * 1. Primary: fetches static `releases/latest/download/update.json` from GitHub Releases CDN.
+ * 2. Fallback: resolves `releases/latest` HTTP 302 Location (`/releases/tag/<tag>`) and optional `.sha256` asset.
  */
 class AppUpdateChecker internal constructor(
     private val baseClient: OkHttpClient,
-    private val latestReleaseApiUrl: String,
+    private val manifestUrl: String,
+    private val latestWebReleaseUrl: String,
+    private val releaseBaseUrl: String,
 ) {
     constructor(
         repoOwner: String = DEFAULT_REPO_OWNER,
@@ -66,26 +68,18 @@ class AppUpdateChecker internal constructor(
             .followRedirects(true)
             .followSslRedirects(true)
             .build(),
-        latestReleaseApiUrl = "https://api.github.com/repos/$repoOwner/$repoName/releases/latest",
+        manifestUrl = "https://github.com/$repoOwner/$repoName/releases/latest/download/update.json",
+        latestWebReleaseUrl = "https://github.com/$repoOwner/$repoName/releases/latest",
+        releaseBaseUrl = "https://github.com/$repoOwner/$repoName/releases",
     )
 
     private val json = Json { ignoreUnknownKeys = true }
 
     suspend fun checkForUpdate(currentVersionName: String): Result<UpdateCheckOutcome> = withContext(Dispatchers.IO) {
         try {
-            val client = baseClient.newBuilder()
-                .connectTimeout(15, TimeUnit.SECONDS)
-                .readTimeout(20, TimeUnit.SECONDS)
-                .build()
-            val req = Request.Builder()
-                .url(latestReleaseApiUrl)
-                .header("Accept", "application/vnd.github+json")
-                .header("User-Agent", "ChatLens-Android/${normalizeVersion(currentVersionName)}")
-                .get()
-                .build()
+            val release = fetchFromStaticManifest(currentVersionName)
+                ?: fetchFromLatestRedirect(currentVersionName)
 
-            val body = executeForString(client.newCall(req))
-            val release = parseReleaseJson(body)
             if (isNewerVersion(currentVersion = currentVersionName, candidateVersion = release.versionName)) {
                 Result.success(UpdateCheckOutcome.UpdateAvailable(release))
             } else {
@@ -200,36 +194,182 @@ class AppUpdateChecker internal constructor(
         }
     }
 
-    internal fun parseReleaseJson(bodyText: String): AppReleaseInfo {
-        val root = runCatching { json.parseToJsonElement(bodyText) as? JsonObject }.getOrNull()
-            ?: throw IOException("更新服务返回了无法解析的响应格式。")
+    private suspend fun fetchFromStaticManifest(currentVersionName: String): AppReleaseInfo? {
+        val client = baseClient.newBuilder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(20, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .build()
+        val req = Request.Builder()
+            .url(manifestUrl)
+            .header("Accept", "application/json")
+            .header("Cache-Control", "no-cache")
+            .header("User-Agent", "ChatLens-Android/${normalizeVersion(currentVersionName)}")
+            .get()
+            .build()
 
-        val tagName = (root["tag_name"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
-        if (tagName.isBlank()) {
-            throw IOException("未找到有效版本号（tag_name）。")
-        }
-        val versionName = normalizeVersion(tagName)
-        val title = (root["name"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty().ifBlank { tagName }
-        val notes = (root["body"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
-        val htmlUrl = (root["html_url"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
-        val publishedAt = (root["published_at"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
-
-        val assets = root["assets"] as? JsonArray
-        val apkAssets = assets.orEmpty()
-            .mapNotNull { it as? JsonObject }
-            .mapNotNull { asset ->
-                val name = (asset["name"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
-                val url = (asset["browser_download_url"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
-                val size = (asset["size"] as? JsonPrimitive)?.longOrNull ?: 0L
-                if (name.endsWith(".apk", ignoreCase = true) && url.isNotBlank()) {
-                    Triple(name, url, size)
-                } else {
-                    null
-                }
+        val response = runCatching { executeForResponse(client.newCall(req)) }.getOrNull() ?: return null
+        return response.use { res ->
+            if (!res.isSuccessful) {
+                return@use null
             }
+            val bodyText = runCatching { res.body?.string().orEmpty() }.getOrDefault("")
+            runCatching { parseManifestJson(bodyText) }.getOrNull()
+        }
+    }
 
-        val chosenApk = apkAssets.firstOrNull { it.first.contains("release", ignoreCase = true) }
-            ?: apkAssets.firstOrNull()
+    private suspend fun fetchFromLatestRedirect(currentVersionName: String): AppReleaseInfo {
+        val noRedirectClient = baseClient.newBuilder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(20, TimeUnit.SECONDS)
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .build()
+        val req = Request.Builder()
+            .url(latestWebReleaseUrl)
+            .header("Accept", "text/html,application/json")
+            .header("Cache-Control", "no-cache")
+            .header("User-Agent", "ChatLens-Android/${normalizeVersion(currentVersionName)}")
+            .get()
+            .build()
+
+        val tagName = executeForResponse(noRedirectClient.newCall(req)).use { res ->
+            if (res.code in 300..399) {
+                val location = res.header("Location").orEmpty()
+                extractTagFromLocation(location)
+                    ?: throw IOException("未能从最新发布页解析版本号。")
+            } else if (res.isSuccessful) {
+                val bodyText = runCatching { res.body?.string().orEmpty() }.getOrDefault("")
+                val fromJson = runCatching {
+                    val obj = json.parseToJsonElement(bodyText) as? JsonObject
+                    (obj?.get("tag_name") as? JsonPrimitive)?.contentOrNull?.trim()
+                }.getOrNull()
+                fromJson?.takeIf { it.isNotBlank() }
+                    ?: throw IOException("尚未发布正式 Release 版本。")
+            } else if (res.code == 404) {
+                throw IOException("尚未发布正式 Release 版本。")
+            } else {
+                throw IOException("检查更新失败 (HTTP ${res.code})")
+            }
+        }
+
+        val versionName = normalizeVersion(tagName)
+        val base = releaseBaseUrl.trimEnd('/')
+        val apkName = "ChatLens-$tagName-release.apk"
+        val apkDownloadUrl = "$base/download/$tagName/$apkName"
+        val htmlUrl = "$base/tag/$tagName"
+
+        // Avoid extra network calls when already up to date.
+        if (!isNewerVersion(currentVersion = currentVersionName, candidateVersion = versionName)) {
+            return AppReleaseInfo(
+                tagName = tagName,
+                versionName = versionName,
+                title = "ChatLens $tagName",
+                releaseNotes = "",
+                htmlUrl = htmlUrl,
+                publishedAt = "",
+                apkName = apkName,
+                apkDownloadUrl = apkDownloadUrl,
+                apkSizeBytes = 0L,
+                expectedSha256 = null,
+            )
+        }
+
+        val shaUrl = "$apkDownloadUrl.sha256"
+        val expectedSha = fetchOptionalSha256(shaUrl)
+        val apkSize = fetchOptionalContentLength(apkDownloadUrl)
+
+        return AppReleaseInfo(
+            tagName = tagName,
+            versionName = versionName,
+            title = "ChatLens $tagName",
+            releaseNotes = "检测到正式签名版本 $tagName，支持应用内直接下载并平滑覆盖升级。",
+            htmlUrl = htmlUrl,
+            publishedAt = "",
+            apkName = apkName,
+            apkDownloadUrl = apkDownloadUrl,
+            apkSizeBytes = apkSize,
+            expectedSha256 = expectedSha,
+        )
+    }
+
+    private suspend fun fetchOptionalSha256(shaUrl: String): String? {
+        val client = baseClient.newBuilder()
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(10, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .build()
+        val req = Request.Builder()
+            .url(shaUrl)
+            .header("User-Agent", "ChatLens-Android")
+            .get()
+            .build()
+        return runCatching {
+            executeForResponse(client.newCall(req)).use { res ->
+                if (!res.isSuccessful) return@use null
+                extractSha256FromText(res.body?.string().orEmpty())
+            }
+        }.getOrNull()
+    }
+
+    private suspend fun fetchOptionalContentLength(url: String): Long {
+        val client = baseClient.newBuilder()
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(10, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .build()
+        val req = Request.Builder()
+            .url(url)
+            .header("User-Agent", "ChatLens-Android")
+            .head()
+            .build()
+        return runCatching {
+            executeForResponse(client.newCall(req)).use { res ->
+                if (!res.isSuccessful) return@use 0L
+                res.header("Content-Length")?.toLongOrNull() ?: 0L
+            }
+        }.getOrDefault(0L)
+    }
+
+    internal fun parseManifestJson(bodyText: String): AppReleaseInfo {
+        val root = runCatching { json.parseToJsonElement(bodyText) as? JsonObject }.getOrNull()
+            ?: throw IOException("更新清单不是合法 JSON。")
+
+        val tagName = (root["tagName"] as? JsonPrimitive)?.contentOrNull?.trim()
+            ?: (root["tag_name"] as? JsonPrimitive)?.contentOrNull?.trim()
+            ?: ""
+        if (tagName.isBlank()) {
+            throw IOException("更新清单缺少 tagName。")
+        }
+
+        val versionName = (root["versionName"] as? JsonPrimitive)?.contentOrNull?.trim()
+            ?.takeIf { it.isNotBlank() }
+            ?.let(::normalizeVersion)
+            ?: normalizeVersion(tagName)
+        val title = (root["title"] as? JsonPrimitive)?.contentOrNull?.trim()
+            ?.takeIf { it.isNotBlank() }
+            ?: "ChatLens $tagName"
+        val notes = (root["releaseNotes"] as? JsonPrimitive)?.contentOrNull?.trim()
+            ?: (root["body"] as? JsonPrimitive)?.contentOrNull?.trim()
+            ?: ""
+        val base = releaseBaseUrl.trimEnd('/')
+        val htmlUrl = (root["htmlUrl"] as? JsonPrimitive)?.contentOrNull?.trim()
+            ?.takeIf { it.isNotBlank() }
+            ?: "$base/tag/$tagName"
+        val publishedAt = (root["publishedAt"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+        val apkName = (root["apkName"] as? JsonPrimitive)?.contentOrNull?.trim()
+            ?.takeIf { it.isNotBlank() }
+            ?: "ChatLens-$tagName-release.apk"
+        val apkDownloadUrl = (root["apkDownloadUrl"] as? JsonPrimitive)?.contentOrNull?.trim()
+            ?.takeIf { it.isNotBlank() }
+            ?: "$base/download/$tagName/$apkName"
+        val apkSizeBytes = (root["apkSizeBytes"] as? JsonPrimitive)?.longOrNull ?: 0L
+        val expectedSha256 = (root["expectedSha256"] as? JsonPrimitive)?.contentOrNull
+            ?.let(::extractSha256FromText)
+            ?: extractSha256FromText(notes)
 
         return AppReleaseInfo(
             tagName = tagName,
@@ -238,27 +378,11 @@ class AppUpdateChecker internal constructor(
             releaseNotes = notes,
             htmlUrl = htmlUrl,
             publishedAt = publishedAt,
-            apkName = chosenApk?.first.orEmpty(),
-            apkDownloadUrl = chosenApk?.second.orEmpty(),
-            apkSizeBytes = chosenApk?.third ?: 0L,
-            expectedSha256 = extractSha256FromNotes(notes),
+            apkName = apkName,
+            apkDownloadUrl = apkDownloadUrl,
+            apkSizeBytes = apkSizeBytes,
+            expectedSha256 = expectedSha256,
         )
-    }
-
-    private suspend fun executeForString(call: Call): String {
-        val response = executeForResponse(call)
-        response.use { res ->
-            val bodyText = runCatching { res.body?.string().orEmpty() }.getOrDefault("")
-            if (!res.isSuccessful) {
-                val hint = when (res.code) {
-                    403 -> "GitHub 请求频率受限，请稍后再试或点「浏览器查看」"
-                    404 -> "尚未发布正式 Release 版本"
-                    else -> "检查更新失败 (HTTP ${res.code})"
-                }
-                throw IOException(hint)
-            }
-            return bodyText
-        }
     }
 
     private suspend fun executeForResponse(call: Call): Response = suspendCancellableCoroutine { cont ->
@@ -300,8 +424,20 @@ class AppUpdateChecker internal constructor(
         fun normalizeVersion(raw: String): String =
             raw.trim().removePrefix("v").removePrefix("V")
 
-        fun extractSha256FromNotes(notes: String): String? =
-            SHA256_REGEX.find(notes)?.groupValues?.getOrNull(1)?.lowercase()
+        fun extractSha256FromText(text: String): String? =
+            SHA256_REGEX.find(text)?.groupValues?.getOrNull(1)?.lowercase()
+
+        internal fun extractTagFromLocation(location: String): String? {
+            val marker = "/releases/tag/"
+            val idx = location.indexOf(marker, ignoreCase = true)
+            if (idx < 0) return null
+            val tail = location.substring(idx + marker.length)
+                .substringBefore('?')
+                .substringBefore('#')
+                .trimEnd('/')
+                .trim()
+            return tail.takeIf { it.isNotBlank() }
+        }
 
         /**
          * Returns true iff [candidateVersion] is strictly newer than [currentVersion].

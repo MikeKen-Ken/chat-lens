@@ -37,8 +37,8 @@ object ApkUpdateInstaller {
             @Suppress("DEPRECATION")
             context.packageManager.getPackageInfo(context.packageName, 0)
         }
-        pkgInfo.versionName?.trim().orEmpty().ifBlank { "0.3.0" }
-    }.getOrDefault("0.3.0")
+        pkgInfo.versionName?.trim().orEmpty().ifBlank { "0.3.1" }
+    }.getOrDefault("0.3.1")
 
     fun resolveTargetApkFile(context: Context, release: AppReleaseInfo): File {
         val dir = File(context.cacheDir, UPDATES_DIR)

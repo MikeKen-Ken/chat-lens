@@ -55,6 +55,7 @@ import com.chatlens.core.ai.ChatPresets
 import com.chatlens.core.ai.OpenAiVisionClient
 import com.chatlens.core.capture.AutoStep
 import com.chatlens.core.capture.CaptureMode
+import com.chatlens.core.capture.ScrollDirection
 import com.chatlens.core.capture.ScrollSamplerConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -181,7 +182,7 @@ class FloatingAssistantService : Service() {
             } else {
                 Toast.makeText(
                     this,
-                    "未开启无障碍，本次使用手动模式（可在设置中开启自动长截图）",
+                    "无障碍未开启（划掉后台或一键清理会被系统关闭），请到屏语首页重新开启；本次使用手动模式",
                     Toast.LENGTH_LONG,
                 ).show()
                 CaptureMode.MANUAL
@@ -229,12 +230,17 @@ class FloatingAssistantService : Service() {
         val session = captureSession ?: return
         val service = ChatLensAccessibilityService.instance
         if (service == null) {
-            Toast.makeText(this, "请先在屏语设置中开启无障碍（自动长截图）", Toast.LENGTH_SHORT).show()
+            Toast.makeText(
+                this,
+                "无障碍未开启（划掉后台或一键清理会被系统关闭），请到屏语首页重新开启",
+                Toast.LENGTH_SHORT,
+            ).show()
             sessionMode = CaptureMode.MANUAL
             refreshPillModeUi()
             return
         }
         val settings = settingsStore.load()
+        val direction = settings.autoScrollDirection
         val (screenW, screenH) = resolveScreenSize()
         autoJob = serviceScope.launch {
             delay(600L)
@@ -245,6 +251,7 @@ class FloatingAssistantService : Service() {
                 screenW = screenW,
                 screenH = screenH,
                 maxFrames = settings.maxFrames,
+                direction = direction,
                 avoidRect = { resolveCurrentOverlayRect() },
                 onStatus = { status ->
                     serviceScope.launch {
@@ -257,8 +264,9 @@ class FloatingAssistantService : Service() {
             val outcome = runner.run()
             if (captureSession === session && pillHintView != null) {
                 val count = session.currentCapturedCount
+                val reachedLabel = if (direction == ScrollDirection.DOWN) "已翻到底" else "已翻到顶"
                 pillHintView?.text = when (outcome) {
-                    AutoStep.FINISH_REACHED_END -> "已翻到顶，共 $count 屏，点「总结」"
+                    AutoStep.FINISH_REACHED_END -> "$reachedLabel，共 $count 屏，点「总结」"
                     AutoStep.FINISH_FULL -> "已达 $count 屏上限，点「总结」"
                     else -> "自动采屏已停止，共 $count 屏，点「总结」"
                 }
@@ -284,7 +292,11 @@ class FloatingAssistantService : Service() {
             }
         } else {
             if (!ChatLensAccessibilityService.isConnected()) {
-                Toast.makeText(this, "请先在屏语设置中开启无障碍（自动长截图）", Toast.LENGTH_SHORT).show()
+                Toast.makeText(
+                    this,
+                    "无障碍未开启（划掉后台或一键清理会被系统关闭），请到屏语首页重新开启",
+                    Toast.LENGTH_SHORT,
+                ).show()
                 return
             }
             sessionMode = CaptureMode.AUTO_SCROLL

@@ -52,4 +52,12 @@ class AutoScrollPlannerTest {
         assertEquals(CaptureMode.AUTO_SCROLL, CaptureMode.byId("unknown"))
         assertEquals(CaptureMode.AUTO_SCROLL, CaptureMode.byId(null))
     }
+
+    @Test
+    fun scrollDirectionByIdFallsBackToDown() {
+        assertEquals(ScrollDirection.DOWN, ScrollDirection.byId("down"))
+        assertEquals(ScrollDirection.UP, ScrollDirection.byId("up"))
+        assertEquals(ScrollDirection.DOWN, ScrollDirection.byId("x"))
+        assertEquals(ScrollDirection.DOWN, ScrollDirection.byId(null))
+    }
 }

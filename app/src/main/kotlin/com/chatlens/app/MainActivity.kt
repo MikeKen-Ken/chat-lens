@@ -118,6 +118,7 @@ import com.chatlens.core.ai.ProviderPresets
 import com.chatlens.core.ai.RemoteModelInfo
 import com.chatlens.core.ai.VisionSupport
 import com.chatlens.core.capture.CaptureMode
+import com.chatlens.core.capture.ScrollDirection
 import com.chatlens.core.update.AppReleaseInfo
 import com.chatlens.core.update.AppUpdateChecker
 import com.chatlens.core.update.DownloadProgress
@@ -265,6 +266,7 @@ private fun ChatLensHomeScreen(store: SettingsStore) {
     var maxFrames by remember { mutableIntStateOf(initial.maxFrames) }
     var imageDetailMode by remember { mutableStateOf(initial.imageDetailMode) }
     var captureMode by remember { mutableStateOf(initial.captureMode) }
+    var autoScrollDirection by remember { mutableStateOf(initial.autoScrollDirection) }
     var timeoutSeconds by remember { mutableLongStateOf(initial.timeoutSeconds) }
 
     var cachedModels by remember { mutableStateOf(initialProfile.cachedModels) }
@@ -318,6 +320,7 @@ private fun ChatLensHomeScreen(store: SettingsStore) {
         maxFrames = maxFrames,
         imageDetailMode = imageDetailMode,
         captureMode = captureMode,
+        autoScrollDirection = autoScrollDirection,
         timeoutSeconds = timeoutSeconds,
     )
 
@@ -739,7 +742,11 @@ private fun ChatLensHomeScreen(store: SettingsStore) {
             // 2. Hero Launch Card
             FlatCard {
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    val modeText = if (captureMode == CaptureMode.AUTO_SCROLL) "自动长截图" else "手动滑动"
+                    val modeText = if (captureMode == CaptureMode.AUTO_SCROLL) {
+                        if (autoScrollDirection == ScrollDirection.DOWN) "自动长截图·下翻" else "自动长截图·上翻"
+                    } else {
+                        "手动滑动"
+                    }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -802,6 +809,17 @@ private fun ChatLensHomeScreen(store: SettingsStore) {
                                 context.startActivity(intent)
                             }.onFailure {
                                 Toast.makeText(context, "无法打开应用信息", Toast.LENGTH_SHORT).show()
+                            }
+                        },
+                        onOpenBatterySettings = {
+                            runCatching {
+                                context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                            }.onFailure {
+                                Toast.makeText(
+                                    context,
+                                    "无法打开电池设置，请在系统设置中手动调整",
+                                    Toast.LENGTH_SHORT,
+                                ).show()
                             }
                         },
                     )
@@ -1009,6 +1027,7 @@ private fun ChatLensHomeScreen(store: SettingsStore) {
                         selectedReplyStyleIds = selectedReplyStyleIds,
                         personaHint = personaHint,
                         captureMode = captureMode,
+                        autoScrollDirection = autoScrollDirection,
                         imageDetailMode = imageDetailMode,
                         maxFrames = maxFrames,
                         onToggleReplyStyle = { styleId ->
@@ -1041,6 +1060,10 @@ private fun ChatLensHomeScreen(store: SettingsStore) {
                         onCaptureModeChange = {
                             captureMode = it
                             store.saveCaptureMode(it)
+                        },
+                        onAutoScrollDirectionChange = {
+                            autoScrollDirection = it
+                            store.saveAutoScrollDirection(it)
                         },
                         onDetailModeChange = {
                             imageDetailMode = it
@@ -2064,12 +2087,14 @@ private fun CaptureAndPersonaSection(
     selectedReplyStyleIds: List<String>,
     personaHint: String,
     captureMode: CaptureMode,
+    autoScrollDirection: ScrollDirection,
     imageDetailMode: ImageDetailMode,
     maxFrames: Int,
     onToggleReplyStyle: (String) -> Unit,
     onResetReplyStyles: () -> Unit,
     onPersonaChange: (String) -> Unit,
     onCaptureModeChange: (CaptureMode) -> Unit,
+    onAutoScrollDirectionChange: (ScrollDirection) -> Unit,
     onDetailModeChange: (ImageDetailMode) -> Unit,
     onMaxFramesChange: (Int) -> Unit,
     onMaxFramesFinished: () -> Unit,
@@ -2199,7 +2224,7 @@ private fun CaptureAndPersonaSection(
                         Triple(
                             CaptureMode.AUTO_SCROLL,
                             "自动长截图",
-                            "无障碍自动上翻聊天记录，到顶或满屏停止",
+                            "无障碍自动滑动聊天记录，到边界或满屏停止",
                         ),
                         Triple(
                             CaptureMode.MANUAL,
@@ -2236,6 +2261,63 @@ private fun CaptureAndPersonaSection(
                                     style = MaterialTheme.typography.bodySmall,
                                     color = colors.onSurfaceVariant,
                                 )
+                            }
+                        }
+                    }
+                }
+
+                if (captureMode == CaptureMode.AUTO_SCROLL) {
+                    Text(
+                        text = "自动滚动方向",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        val directionOptions = listOf(
+                            Triple(
+                                ScrollDirection.DOWN,
+                                "从上往下（默认）",
+                                "先把聊天停在要开始的位置，自动往下截到最新消息",
+                            ),
+                            Triple(
+                                ScrollDirection.UP,
+                                "从下往上",
+                                "从当前位置往上翻历史，发送前自动整理为从旧到新",
+                            ),
+                        )
+                        for ((dirOption, dirLabel, dirSub) in directionOptions) {
+                            val selected = autoScrollDirection == dirOption
+                            Surface(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .clickable { onAutoScrollDirectionChange(dirOption) },
+                                color = if (selected) colors.primaryContainer else colors.surfaceVariant.copy(alpha = 0.5f),
+                                border = BorderStroke(
+                                    width = if (selected) 1.5.dp else 1.dp,
+                                    color = if (selected) colors.primary else colors.outline,
+                                ),
+                                shape = RoundedCornerShape(12.dp),
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(3.dp),
+                                ) {
+                                    Text(
+                                        text = dirLabel,
+                                        style = MaterialTheme.typography.labelLarge,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = if (selected) colors.onPrimaryContainer else colors.onSurface,
+                                    )
+                                    Text(
+                                        text = dirSub,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = colors.onSurfaceVariant,
+                                    )
+                                }
                             }
                         }
                     }
@@ -2542,11 +2624,13 @@ private fun RegionChip(tag: String) {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun AccessibilityAutoCaptureCard(
     enabled: Boolean,
     onOpenAccessibilitySettings: () -> Unit,
     onOpenAppDetails: () -> Unit,
+    onOpenBatterySettings: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
     val accent = if (enabled) Color(0xFF18A974) else Color(0xFFD97706)
@@ -2587,13 +2671,14 @@ private fun AccessibilityAutoCaptureCard(
                 }
             }
             Text(
-                text = "仅模拟滑动，不读取文字。Android 13 及以上如果开关是灰色的，先到「应用信息 → 右上角 ⋮ → 允许受限设置」。",
+                text = "仅模拟滑动，不读取文字。注意：部分手机划掉后台或一键清理会强行停止屏语，系统会随之自动关闭无障碍，请在最近任务里给屏语加锁，并把电池设为「无限制」。Android 13 及以上如果开关是灰色的，先到「应用信息 → 右上角 ⋮ → 允许受限设置」。",
                 style = MaterialTheme.typography.bodySmall,
                 color = colors.onSurfaceVariant,
             )
-            Row(
+            FlowRow(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 OutlinedButton(
                     onClick = onOpenAccessibilitySettings,
@@ -2613,6 +2698,16 @@ private fun AccessibilityAutoCaptureCard(
                 ) {
                     Text(
                         text = "应用信息",
+                        style = MaterialTheme.typography.labelMedium,
+                    )
+                }
+                OutlinedButton(
+                    onClick = onOpenBatterySettings,
+                    shape = RoundedCornerShape(10.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                ) {
+                    Text(
+                        text = "电池优化",
                         style = MaterialTheme.typography.labelMedium,
                     )
                 }

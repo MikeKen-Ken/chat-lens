@@ -11,6 +11,7 @@ import com.chatlens.core.ai.ModelCatalogHelper
 import com.chatlens.core.ai.ProviderPresets
 import com.chatlens.core.ai.RemoteModelInfo
 import com.chatlens.core.capture.CaptureMode
+import com.chatlens.core.capture.ScrollDirection
 import com.chatlens.core.capture.ScrollSamplerConfig
 import java.security.KeyStore
 import javax.crypto.Cipher
@@ -43,6 +44,7 @@ data class AppSettings(
     val maxFrames: Int = ScrollSamplerConfig().maxFramesPerSession,
     val imageDetailMode: ImageDetailMode = ImageDetailMode.STANDARD,
     val captureMode: CaptureMode = CaptureMode.AUTO_SCROLL,
+    val autoScrollDirection: ScrollDirection = ScrollDirection.DOWN,
     val timeoutSeconds: Long = 90L,
 ) {
     fun toAiProviderConfig(): AiProviderConfig = AiProviderConfig(
@@ -75,6 +77,7 @@ class SettingsStore(context: Context) {
             maxFrames = prefs.getInt(KEY_MAX_FRAMES, 12).coerceIn(4, 20),
             imageDetailMode = ImageDetailMode.byId(prefs.getString(KEY_IMAGE_DETAIL_MODE, null)),
             captureMode = CaptureMode.byId(prefs.getString(KEY_CAPTURE_MODE, null)),
+            autoScrollDirection = ScrollDirection.byId(prefs.getString(KEY_AUTO_SCROLL_DIRECTION, null)),
             timeoutSeconds = prefs.getLong(KEY_TIMEOUT_SECONDS, 90L).coerceIn(30L, 180L),
         )
     }
@@ -140,6 +143,7 @@ class SettingsStore(context: Context) {
             .putInt(KEY_MAX_FRAMES, settings.maxFrames.coerceIn(4, 20))
             .putString(KEY_IMAGE_DETAIL_MODE, settings.imageDetailMode.id)
             .putString(KEY_CAPTURE_MODE, settings.captureMode.id)
+            .putString(KEY_AUTO_SCROLL_DIRECTION, settings.autoScrollDirection.id)
             .putLong(KEY_TIMEOUT_SECONDS, settings.timeoutSeconds.coerceIn(30L, 180L))
 
         if (trimmedKey.isBlank()) {
@@ -230,6 +234,12 @@ class SettingsStore(context: Context) {
             .apply()
     }
 
+    fun saveAutoScrollDirection(direction: ScrollDirection) {
+        prefs.edit()
+            .putString(KEY_AUTO_SCROLL_DIRECTION, direction.id)
+            .apply()
+    }
+
     fun saveTimeoutSeconds(timeoutSeconds: Long) {
         prefs.edit()
             .putLong(KEY_TIMEOUT_SECONDS, timeoutSeconds.coerceIn(30L, 180L))
@@ -306,6 +316,7 @@ class SettingsStore(context: Context) {
         private const val KEY_MAX_FRAMES = "max_frames"
         private const val KEY_IMAGE_DETAIL_MODE = "image_detail_mode"
         private const val KEY_CAPTURE_MODE = "capture_mode"
+        private const val KEY_AUTO_SCROLL_DIRECTION = "auto_scroll_direction"
         private const val KEY_TIMEOUT_SECONDS = "timeout_seconds"
         private const val KEY_LAST_UPDATE_CHECK_AT = "last_update_check_at"
 

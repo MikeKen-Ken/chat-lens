@@ -167,7 +167,7 @@ class ScreenCaptureSession(
         }
     }
 
-    fun endAutoBlock() {
+    fun endAutoBlock(reverse: Boolean) {
         synchronized(probeLock) {
             val start = autoBlockStart
             if (start < 0 || start >= capturedFrames.size) {
@@ -175,7 +175,9 @@ class ScreenCaptureSession(
                 return
             }
             val list = capturedFrames.toMutableList()
-            list.subList(start, list.size).reverse()
+            if (reverse) {
+                list.subList(start, list.size).reverse()
+            }
             val reindexed = list.mapIndexed { idx, frame -> frame.copy(index = idx + 1) }
             capturedFrames.clear()
             capturedFrames.addAll(reindexed)

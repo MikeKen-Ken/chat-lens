@@ -10,6 +10,16 @@ enum class CaptureMode(val id: String) {
     }
 }
 
+enum class ScrollDirection(val id: String) {
+    DOWN("down"), // 从上往下：手指上滑，逐屏截到更新的消息（默认）
+    UP("up"),     // 从下往上：手指下滑，逐屏翻更早的历史
+    ;
+
+    companion object {
+        fun byId(id: String?): ScrollDirection = entries.firstOrNull { it.id == id } ?: DOWN
+    }
+}
+
 data class AutoScrollConfig(
     val maxFrames: Int = 12,
     val noMovementMad: Float = 0.012f,

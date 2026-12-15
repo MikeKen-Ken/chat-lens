@@ -5,6 +5,7 @@ import com.chatlens.app.accessibility.ChatLensAccessibilityService
 import com.chatlens.core.capture.AutoScrollConfig
 import com.chatlens.core.capture.AutoScrollPlanner
 import com.chatlens.core.capture.AutoStep
+import com.chatlens.core.capture.ScrollDirection
 import kotlinx.coroutines.delay
 import kotlin.math.roundToInt
 
@@ -18,6 +19,7 @@ class AutoLongCaptureRunner(
     private val screenW: Int,
     private val screenH: Int,
     private val maxFrames: Int,
+    private val direction: ScrollDirection,
     private val avoidRect: () -> Rect?,
     private val onStatus: (String) -> Unit,
 ) {
@@ -34,12 +36,13 @@ class AutoLongCaptureRunner(
             }
             var last = session.captureForAuto() ?: return AutoStep.FINISH_FULL
 
-            val fromY = screenH * 0.22f
-            val toY = screenH * 0.80f
+            val fromY = if (direction == ScrollDirection.DOWN) screenH * 0.78f else screenH * 0.22f
+            val toY = if (direction == ScrollDirection.DOWN) screenH * 0.22f else screenH * 0.80f
+            val swipingStatus = if (direction == ScrollDirection.DOWN) "正在自动下翻…" else "正在自动上翻…"
 
             while (true) {
                 val swipeX = chooseSafeSwipeX(fromY, toY)
-                onStatus("正在自动上翻…")
+                onStatus(swipingStatus)
                 val swiped = service.swipeVertical(
                     x = swipeX,
                     fromY = fromY,
@@ -66,7 +69,7 @@ class AutoLongCaptureRunner(
                 }
             }
         } finally {
-            session.endAutoBlock()
+            session.endAutoBlock(reverse = direction == ScrollDirection.UP)
             session.autoActive = false
         }
     }

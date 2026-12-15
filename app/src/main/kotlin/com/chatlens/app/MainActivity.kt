@@ -50,6 +50,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -278,6 +279,7 @@ private fun ChatLensHomeScreen(store: SettingsStore) {
     var showProviderSheet by remember { mutableStateOf(false) }
     var showModelPickerSheet by remember { mutableStateOf(false) }
     var showUpdateSheet by remember { mutableStateOf(false) }
+    var showHelpSheet by remember { mutableStateOf(false) }
     var configuredProviders by remember { mutableStateOf(store.configuredProviderIds()) }
     var checkState by remember { mutableStateOf<ConnectionCheckState>(ConnectionCheckState.Idle) }
     var modelFetchState by remember { mutableStateOf<ModelFetchState>(ModelFetchState.Idle) }
@@ -686,6 +688,31 @@ private fun ChatLensHomeScreen(store: SettingsStore) {
                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
                         )
                     }
+                    Surface(
+                        color = colors.surfaceVariant,
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable { showHelpSheet = true },
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(3.dp),
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Info,
+                                contentDescription = "使用说明",
+                                modifier = Modifier.size(14.dp),
+                                tint = colors.onSurfaceVariant,
+                            )
+                            Text(
+                                text = "使用说明",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = colors.onSurfaceVariant,
+                            )
+                        }
+                    }
                 }
 
                 StatusBadge(
@@ -791,38 +818,19 @@ private fun ChatLensHomeScreen(store: SettingsStore) {
                         )
                     }
 
-                    AccessibilityAutoCaptureCard(
-                        enabled = hasAccessibilityEnabled,
-                        onOpenAccessibilitySettings = {
-                            runCatching {
-                                context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-                            }.onFailure {
-                                Toast.makeText(context, "无法打开无障碍设置", Toast.LENGTH_SHORT).show()
-                            }
-                        },
-                        onOpenAppDetails = {
-                            val intent = Intent(
-                                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                                Uri.fromParts("package", context.packageName, null),
-                            )
-                            runCatching {
-                                context.startActivity(intent)
-                            }.onFailure {
-                                Toast.makeText(context, "无法打开应用信息", Toast.LENGTH_SHORT).show()
-                            }
-                        },
-                        onOpenBatterySettings = {
-                            runCatching {
-                                context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
-                            }.onFailure {
-                                Toast.makeText(
-                                    context,
-                                    "无法打开电池设置，请在系统设置中手动调整",
-                                    Toast.LENGTH_SHORT,
-                                ).show()
-                            }
-                        },
-                    )
+                    if (captureMode == CaptureMode.AUTO_SCROLL && !hasAccessibilityEnabled) {
+                        PermissionAlertRow(
+                            text = "自动长截图需开启无障碍（仅模拟滑动），开关灰色或总被关闭请看「使用说明」",
+                            actionLabel = "去开启",
+                            onClick = {
+                                runCatching {
+                                    context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                                }.onFailure {
+                                    Toast.makeText(context, "无法打开无障碍设置", Toast.LENGTH_SHORT).show()
+                                }
+                            },
+                        )
+                    }
 
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !hasNotificationPermission) {
                         PermissionAlertRow(
@@ -1092,13 +1100,47 @@ private fun ChatLensHomeScreen(store: SettingsStore) {
                     }
                 },
             )
+        }
+    }
 
-            // Privacy Footer
-            Text(
-                text = "隐私边界：手动滑屏读聊 · 截屏仅驻留内存并在关闭后清空 · 不注入第三方 App · 不自动发送",
-                style = MaterialTheme.typography.bodySmall,
-                color = colors.onSurfaceVariant,
-                modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
+    if (showHelpSheet) {
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = { showHelpSheet = false },
+            sheetState = sheetState,
+            containerColor = colors.surface,
+        ) {
+            HelpGuideSheetContent(
+                accessibilityEnabled = hasAccessibilityEnabled,
+                onOpenAccessibilitySettings = {
+                    runCatching {
+                        context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                    }.onFailure {
+                        Toast.makeText(context, "无法打开无障碍设置", Toast.LENGTH_SHORT).show()
+                    }
+                },
+                onOpenAppDetails = {
+                    val intent = Intent(
+                        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        Uri.fromParts("package", context.packageName, null),
+                    )
+                    runCatching {
+                        context.startActivity(intent)
+                    }.onFailure {
+                        Toast.makeText(context, "无法打开应用信息", Toast.LENGTH_SHORT).show()
+                    }
+                },
+                onOpenBatterySettings = {
+                    runCatching {
+                        context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                    }.onFailure {
+                        Toast.makeText(
+                            context,
+                            "无法打开电池设置，请在系统设置中手动调整",
+                            Toast.LENGTH_SHORT,
+                        ).show()
+                    }
+                },
             )
         }
     }
@@ -2126,9 +2168,9 @@ private fun CaptureAndPersonaSection(
                 }
                 Text(
                     text = if (selectedReplyStyleIds.isEmpty()) {
-                        "未勾选时默认生成 3 条通用风格；多选后总结会按你选的每种风格/语气各生成 1 条，方便到时候直接挑一条复制。"
+                        "未选时默认生成 3 条通用风格"
                     } else {
-                        "已选 ${selectedReplyStyleIds.size}/5 种风格或语气，总结时将按所选各生成 1 条，到时候挑一条复制即可。"
+                        "已选 ${selectedReplyStyleIds.size}/5 种，每种生成 1 条"
                     },
                     style = MaterialTheme.typography.bodySmall,
                     color = colors.onSurfaceVariant,
@@ -2224,12 +2266,12 @@ private fun CaptureAndPersonaSection(
                         Triple(
                             CaptureMode.AUTO_SCROLL,
                             "自动长截图",
-                            "无障碍自动滑动聊天记录，到边界或满屏停止",
+                            "无障碍自动滑屏截图",
                         ),
                         Triple(
                             CaptureMode.MANUAL,
                             "手动滑动",
-                            "自己滑动并停顿抓帧，或点 +1 补抓",
+                            "自己滑动，停顿自动抓帧",
                         ),
                     )
                     for ((optionMode, optionLabel, optionSub) in modeOptions) {
@@ -2280,12 +2322,12 @@ private fun CaptureAndPersonaSection(
                             Triple(
                                 ScrollDirection.DOWN,
                                 "从上往下（默认）",
-                                "先把聊天停在要开始的位置，自动往下截到最新消息",
+                                "从当前位置往下截到最新",
                             ),
                             Triple(
                                 ScrollDirection.UP,
                                 "从下往上",
-                                "从当前位置往上翻历史，发送前自动整理为从旧到新",
+                                "从当前位置往上翻历史",
                             ),
                         )
                         for ((dirOption, dirLabel, dirSub) in directionOptions) {
@@ -2399,11 +2441,6 @@ private fun CaptureAndPersonaSection(
                     onValueChangeFinished = onMaxFramesFinished,
                     valueRange = 4f..20f,
                     steps = 15,
-                )
-                Text(
-                    text = "每屏即一张去重后的有效截图，无需滑满即可点「总结」；停顿约 0.4 秒自动抓帧，底部新消息与点「总结」时自动补抓尾屏。",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = colors.onSurfaceVariant,
                 )
             }
         }
@@ -2621,98 +2658,6 @@ private fun RegionChip(tag: String) {
             color = tint,
             modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
         )
-    }
-}
-
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun AccessibilityAutoCaptureCard(
-    enabled: Boolean,
-    onOpenAccessibilitySettings: () -> Unit,
-    onOpenAppDetails: () -> Unit,
-    onOpenBatterySettings: () -> Unit,
-) {
-    val colors = MaterialTheme.colorScheme
-    val accent = if (enabled) Color(0xFF18A974) else Color(0xFFD97706)
-    Surface(
-        color = colors.surfaceVariant.copy(alpha = 0.55f),
-        border = BorderStroke(1.dp, if (enabled) accent.copy(alpha = 0.35f) else colors.outline),
-        shape = RoundedCornerShape(12.dp),
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = "自动长截图（无障碍）",
-                    style = MaterialTheme.typography.labelLarge,
-                    fontWeight = FontWeight.SemiBold,
-                    color = colors.onSurface,
-                )
-                Surface(
-                    color = accent.copy(alpha = 0.14f),
-                    shape = RoundedCornerShape(6.dp),
-                ) {
-                    Text(
-                        text = if (enabled) "已开启" else "未开启",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = accent,
-                        fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                    )
-                }
-            }
-            Text(
-                text = "仅模拟滑动，不读取文字。注意：部分手机划掉后台或一键清理会强行停止屏语，系统会随之自动关闭无障碍，请在最近任务里给屏语加锁，并把电池设为「无限制」。Android 13 及以上如果开关是灰色的，先到「应用信息 → 右上角 ⋮ → 允许受限设置」。",
-                style = MaterialTheme.typography.bodySmall,
-                color = colors.onSurfaceVariant,
-            )
-            FlowRow(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                OutlinedButton(
-                    onClick = onOpenAccessibilitySettings,
-                    shape = RoundedCornerShape(10.dp),
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                ) {
-                    Text(
-                        text = if (enabled) "无障碍设置" else "去开启",
-                        style = MaterialTheme.typography.labelMedium,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                }
-                OutlinedButton(
-                    onClick = onOpenAppDetails,
-                    shape = RoundedCornerShape(10.dp),
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                ) {
-                    Text(
-                        text = "应用信息",
-                        style = MaterialTheme.typography.labelMedium,
-                    )
-                }
-                OutlinedButton(
-                    onClick = onOpenBatterySettings,
-                    shape = RoundedCornerShape(10.dp),
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                ) {
-                    Text(
-                        text = "电池优化",
-                        style = MaterialTheme.typography.labelMedium,
-                    )
-                }
-            }
-        }
     }
 }
 

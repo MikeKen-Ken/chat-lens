@@ -2,9 +2,9 @@
     <string name="app_name">屏语 ChatLens</string>
     <string name="notification_channel_name">屏语悬浮窗与读屏服务</string>
     <string name="notification_idle_title">屏语悬浮球已就绪</string>
-    <string name="notification_idle_text">切到任意聊天软件，点击悬浮球即可手动滑屏总结与生成回复。</string>
+    <string name="notification_idle_text">切到任意聊天软件，点击悬浮球即可采集聊天并生成总结与回复。</string>
     <string name="notification_capturing_title">屏语正在采集聊天画面</string>
-    <string name="notification_capturing_text">手动上下滑动聊天记录，停顿即自动抓帧，点悬浮窗「总结」结束采集。</string>
+    <string name="notification_capturing_text">正在采集聊天画面，点悬浮窗「总结」结束采集。</string>
     <string name="accessibility_service_label">屏语 · 自动长截图</string>
     <string name="accessibility_service_description">仅在你点击「自动长截图」时模拟上下滑动聊天页面。不读取任何界面文字，不点击、不发送消息。</string>
 </resources>

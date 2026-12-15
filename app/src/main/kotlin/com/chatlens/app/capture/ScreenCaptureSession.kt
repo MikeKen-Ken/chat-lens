@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.PixelFormat
+import android.graphics.Rect
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.media.Image
@@ -19,20 +20,30 @@ import android.view.Display
 import android.view.WindowManager
 import com.chatlens.core.ai.CapturedFrame
 import com.chatlens.core.ai.ImageDetailMode
+import com.chatlens.core.ai.RecognitionMode
 import com.chatlens.core.capture.CaptureReason
 import com.chatlens.core.capture.FrameFingerprint
 import com.chatlens.core.capture.SampleDecision
 import com.chatlens.core.capture.ScrollFrameSampler
 import com.chatlens.core.capture.ScrollSamplerConfig
 import com.chatlens.core.capture.SkipReason
+import com.chatlens.core.ocr.FrameOcrResult
+import com.chatlens.core.ocr.OcrTranscriptMerger
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 data class CaptureProgress(
     val capturedCount: Int,
@@ -41,25 +52,41 @@ data class CaptureProgress(
     val justCaptured: Boolean,
 )
 
+data class FinalizedCaptureBatch(
+    val frames: List<CapturedFrame>,
+    val ocrTranscript: String,
+)
+
 /**
- * Owns a single MediaProjection + VirtualDisplay + ImageReader session and drives
- * [ScrollFrameSampler] on a lightweight 250ms probe cadence while the user scrolls manually.
+ * Owns a single MediaProjection + VirtualDisplay + ImageReader session, drives [ScrollFrameSampler]
+ * in manual mode or supports [AutoLongCaptureRunner] in auto mode, and runs pipelined offline OCR.
  */
 class ScreenCaptureSession(
     private val context: Context,
     private val scope: CoroutineScope,
     private val config: ScrollSamplerConfig = ScrollSamplerConfig(),
     private val imageDetailMode: ImageDetailMode = ImageDetailMode.STANDARD,
+    private val recognitionMode: RecognitionMode = RecognitionMode.OCR_AND_VISION,
+    private val ocrEngine: LocalChatOcrEngine? = null,
+    private val excludeOverlayRect: () -> Rect? = { null },
     private val onProgress: (CaptureProgress) -> Unit,
     private val onStoppedUnexpectedly: (String) -> Unit,
 ) {
     private val sampler = ScrollFrameSampler(config)
     private val capturedFrames = CopyOnWriteArrayList<CapturedFrame>()
+    private val capturedFrameIds = CopyOnWriteArrayList<Long>()
+    private val ocrJobs = ConcurrentHashMap<Long, Deferred<FrameOcrResult?>>()
+    private val ocrSemaphore = Semaphore(1)
+    private val nextFrameId = AtomicLong(0L)
     private val running = AtomicBoolean(false)
     private val probeLock = Any()
 
     @Volatile
     var autoActive: Boolean = false
+
+    @Volatile
+    var autoReachedEnd: Boolean = false
+
     private var autoBlockStart: Int = -1
 
     private var projection: MediaProjection? = null
@@ -68,13 +95,16 @@ class ScreenCaptureSession(
     private var handlerThread: HandlerThread? = null
     private var probeJob: Job? = null
 
-    // Retain only the latest decoded screen frame in memory so static ticks
-    // (when SurfaceFlinger emits no new frame and acquireLatestImage() returns null)
-    // still advance the settle detector and support manual +1 capture.
     private var lastBitmap: Bitmap? = null
     private var lastFingerprint: FrameFingerprint? = null
+    private var lastCapturedFp: FrameFingerprint? = null
+    private var frameVersion: Long = 0L
 
-    fun start(resultCode: Int, data: Intent): Boolean {
+    fun start(
+        resultCode: Int,
+        data: Intent,
+        startInAutoMode: Boolean = false,
+    ): Boolean {
         if (!running.compareAndSet(false, true)) return false
 
         val (captureWidth, captureHeight) = resolvePhysicalScreenSize()
@@ -134,12 +164,16 @@ class ScreenCaptureSession(
 
         sampler.reset()
         capturedFrames.clear()
+        capturedFrameIds.clear()
+        cancelOcrJobs()
         clearCachedFrame()
-        autoActive = false
+        lastCapturedFp = null
+        frameVersion = 0L
+        autoActive = startInAutoMode
+        autoReachedEnd = false
         autoBlockStart = -1
 
         probeJob = scope.launch(Dispatchers.Default) {
-            // Brief warm-up so the system consent dialog fully dismisses before frame 1.
             delay(350L)
             while (isActive && running.get()) {
                 probeOnce(manualForce = false)
@@ -159,11 +193,20 @@ class ScreenCaptureSession(
     val currentCapturedCount: Int
         get() = capturedFrames.size
 
+    fun lastCapturedFingerprint(): FrameFingerprint? = synchronized(probeLock) {
+        lastCapturedFp
+    }
+
+    fun markAutoReachedEnd() {
+        autoReachedEnd = true
+    }
+
     fun snapshotFrames(): List<CapturedFrame> = capturedFrames.toList()
 
     fun beginAutoBlock() {
         synchronized(probeLock) {
             autoBlockStart = capturedFrames.size
+            autoReachedEnd = false
         }
     }
 
@@ -175,39 +218,56 @@ class ScreenCaptureSession(
                 return
             }
             val list = capturedFrames.toMutableList()
+            val idList = capturedFrameIds.toMutableList()
             if (reverse) {
                 list.subList(start, list.size).reverse()
+                idList.subList(start, idList.size).reverse()
             }
             val reindexed = list.mapIndexed { idx, frame -> frame.copy(index = idx + 1) }
             capturedFrames.clear()
             capturedFrames.addAll(reindexed)
+            capturedFrameIds.clear()
+            capturedFrameIds.addAll(idList)
             autoBlockStart = -1
         }
     }
 
     suspend fun awaitSettledFingerprint(
-        timeoutMs: Long = 1800L,
-        intervalMs: Long = 120L,
+        timeoutMs: Long = 2000L,
+        intervalMs: Long = 140L,
     ): FrameFingerprint? {
         val deadline = SystemClock.elapsedRealtime() + timeoutMs
         var previous: FrameFingerprint? = null
+        var previousVersion = -1L
         var stableCount = 0
         var latest: FrameFingerprint? = null
 
         while (running.get()) {
+            var curVersion: Long
             latest = synchronized(probeLock) {
                 refreshLatestFrameLocked()
+                curVersion = frameVersion
                 lastFingerprint
             }
-            if (latest != null && previous != null && latest.meanAbsDiff(previous) <= config.stableThreshold) {
-                stableCount += 1
-                if (stableCount >= 2) {
-                    return latest
+
+            if (latest != null && previous != null) {
+                val versionUnchanged = curVersion == previousVersion
+                val tinyMad = latest.meanAbsDiff(previous) <= 0.008f
+                val tinyCells = latest.minAlignedChangedCellRatio(previous, maxRowShift = 0) <= 0.025f
+                if (versionUnchanged || (tinyMad && tinyCells)) {
+                    stableCount += 1
+                    if (stableCount >= 2) {
+                        return latest
+                    }
+                } else {
+                    stableCount = 0
                 }
             } else {
                 stableCount = 0
             }
+
             previous = latest
+            previousVersion = curVersion
             if (SystemClock.elapsedRealtime() >= deadline) {
                 return latest
             }
@@ -227,18 +287,11 @@ class ScreenCaptureSession(
             val now = SystemClock.elapsedRealtime()
             val decision = sampler.requestAutoCapture(activeFingerprint, now)
             if (decision is SampleDecision.Capture) {
-                val (b64, size) = activeBitmap.encodeForVisionModel(
-                    maxLongEdge = imageDetailMode.maxLongEdge,
-                    jpegQuality = imageDetailMode.jpegQuality,
-                )
-                capturedFrames.add(
-                    CapturedFrame(
-                        index = decision.capturedCount,
-                        timestampMs = now,
-                        jpegBase64 = b64,
-                        width = size.first,
-                        height = size.second,
-                    ),
+                commitCapturedFrameLocked(
+                    activeBitmap = activeBitmap,
+                    activeFingerprint = activeFingerprint,
+                    capturedCount = decision.capturedCount,
+                    timestampMs = now,
                 )
                 onProgress(
                     CaptureProgress(
@@ -254,32 +307,28 @@ class ScreenCaptureSession(
         }
     }
 
-    /**
-     * Pulls the latest screen frame synchronously before stopping the session and appends it
-     * if it contains any uncaptured tail content (e.g. a small newest message at the bottom).
-     */
     fun finalizeAndSnapshotFrames(): List<CapturedFrame> {
         synchronized(probeLock) {
             if (running.get()) {
                 refreshLatestFrameLocked()
                 val activeBitmap = lastBitmap
                 val activeFingerprint = lastFingerprint
-                if (activeBitmap != null && activeFingerprint != null && !activeBitmap.isRecycled) {
+                val lastFp = lastCapturedFp
+                val redundantAtAutoEnd = autoReachedEnd &&
+                    activeFingerprint != null &&
+                    lastFp != null &&
+                    activeFingerprint.minAlignedDiff(lastFp, 1) <= 0.025f &&
+                    activeFingerprint.minAlignedChangedCellRatio(lastFp, maxRowShift = 1) <= 0.08f
+
+                if (!redundantAtAutoEnd && activeBitmap != null && activeFingerprint != null && !activeBitmap.isRecycled) {
                     val now = SystemClock.elapsedRealtime()
                     val decision = sampler.requestTailCaptureIfNovel(activeFingerprint, now)
                     if (decision is SampleDecision.Capture) {
-                        val (b64, size) = activeBitmap.encodeForVisionModel(
-                            maxLongEdge = imageDetailMode.maxLongEdge,
-                            jpegQuality = imageDetailMode.jpegQuality,
-                        )
-                        capturedFrames.add(
-                            CapturedFrame(
-                                index = decision.capturedCount,
-                                timestampMs = now,
-                                jpegBase64 = b64,
-                                width = size.first,
-                                height = size.second,
-                            ),
+                        commitCapturedFrameLocked(
+                            activeBitmap = activeBitmap,
+                            activeFingerprint = activeFingerprint,
+                            capturedCount = decision.capturedCount,
+                            timestampMs = now,
                         )
                     }
                 }
@@ -288,10 +337,35 @@ class ScreenCaptureSession(
         return capturedFrames.toList()
     }
 
+    suspend fun finalizeAndCollectBatch(): FinalizedCaptureBatch {
+        val frames = finalizeAndSnapshotFrames()
+        if (!recognitionMode.usesLocalOcr || ocrEngine == null || frames.isEmpty()) {
+            return FinalizedCaptureBatch(frames = frames, ocrTranscript = "")
+        }
+
+        val ids = synchronized(probeLock) { capturedFrameIds.toList() }
+        val ocrResults = mutableListOf<FrameOcrResult>()
+        withTimeoutOrNull(6500L) {
+            for ((idx, frameId) in ids.withIndex()) {
+                val job = ocrJobs[frameId] ?: continue
+                val res = runCatching { job.await() }.getOrNull()
+                if (res != null) {
+                    ocrResults.add(res.copy(frameIndex = idx + 1))
+                }
+            }
+        }
+        val merged = OcrTranscriptMerger.merge(ocrResults)
+        return FinalizedCaptureBatch(
+            frames = frames,
+            ocrTranscript = merged.formattedText,
+        )
+    }
+
     fun stop() {
         if (!running.compareAndSet(true, false)) return
         probeJob?.cancel()
         probeJob = null
+        cancelOcrJobs()
         synchronized(probeLock) {
             runCatching { virtualDisplay?.release() }
             runCatching { imageReader?.close() }
@@ -304,6 +378,7 @@ class ScreenCaptureSession(
             lastBitmap?.recycle()
             lastBitmap = null
             lastFingerprint = null
+            lastCapturedFp = null
         }
     }
 
@@ -313,6 +388,57 @@ class ScreenCaptureSession(
             lastBitmap = null
             lastFingerprint = null
         }
+    }
+
+    private fun cancelOcrJobs() {
+        for (job in ocrJobs.values) {
+            job.cancel()
+        }
+        ocrJobs.clear()
+    }
+
+    private fun commitCapturedFrameLocked(
+        activeBitmap: Bitmap,
+        activeFingerprint: FrameFingerprint,
+        capturedCount: Int,
+        timestampMs: Long,
+    ) {
+        val frameId = nextFrameId.incrementAndGet()
+        val (b64, size) = activeBitmap.encodeForVisionModel(
+            maxLongEdge = imageDetailMode.maxLongEdge,
+            jpegQuality = imageDetailMode.jpegQuality,
+        )
+        capturedFrames.add(
+            CapturedFrame(
+                index = capturedCount,
+                timestampMs = timestampMs,
+                jpegBase64 = b64,
+                width = size.first,
+                height = size.second,
+            ),
+        )
+        capturedFrameIds.add(frameId)
+        lastCapturedFp = activeFingerprint
+        enqueueOcrForBitmapLocked(frameId, activeBitmap)
+    }
+
+    private fun enqueueOcrForBitmapLocked(frameId: Long, bitmap: Bitmap) {
+        val engine = ocrEngine ?: return
+        if (!recognitionMode.usesLocalOcr || bitmap.isRecycled) return
+        val copy = runCatching { bitmap.copy(Bitmap.Config.ARGB_8888, false) }.getOrNull() ?: return
+        val excludeRect = excludeOverlayRect()
+        val deferred = scope.async(Dispatchers.Default) {
+            try {
+                ocrSemaphore.withPermit {
+                    engine.recognize(copy, frameIndex = 0, excludeRect = excludeRect)
+                }
+            } finally {
+                if (!copy.isRecycled) {
+                    copy.recycle()
+                }
+            }
+        }
+        ocrJobs[frameId] = deferred
     }
 
     private fun resolvePhysicalScreenSize(): Pair<Int, Int> {
@@ -354,7 +480,8 @@ class ScreenCaptureSession(
             if (freshBitmap != null) {
                 lastBitmap?.recycle()
                 lastBitmap = freshBitmap
-                lastFingerprint = freshBitmap.toChatFingerprint()
+                lastFingerprint = freshBitmap.toChatFingerprint(excludeRect = excludeOverlayRect())
+                frameVersion += 1L
             }
         } finally {
             image.close()
@@ -380,18 +507,11 @@ class ScreenCaptureSession(
 
             when (decision) {
                 is SampleDecision.Capture -> {
-                    val (b64, size) = activeBitmap.encodeForVisionModel(
-                        maxLongEdge = imageDetailMode.maxLongEdge,
-                        jpegQuality = imageDetailMode.jpegQuality,
-                    )
-                    capturedFrames.add(
-                        CapturedFrame(
-                            index = decision.capturedCount,
-                            timestampMs = now,
-                            jpegBase64 = b64,
-                            width = size.first,
-                            height = size.second,
-                        ),
+                    commitCapturedFrameLocked(
+                        activeBitmap = activeBitmap,
+                        activeFingerprint = activeFingerprint,
+                        capturedCount = decision.capturedCount,
+                        timestampMs = now,
                     )
                     val label = when (decision.reason) {
                         CaptureReason.FIRST_FRAME -> "已采首屏，请上下滑动聊天记录"

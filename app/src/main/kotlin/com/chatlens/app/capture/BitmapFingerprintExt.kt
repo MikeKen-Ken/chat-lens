@@ -1,6 +1,7 @@
 package com.chatlens.app.capture
 
 import android.graphics.Bitmap
+import android.graphics.Rect
 import android.util.Base64
 import com.chatlens.core.capture.FrameFingerprint
 import java.io.ByteArrayOutputStream
@@ -8,35 +9,87 @@ import kotlin.math.max
 import kotlin.math.roundToInt
 
 /**
- * Extracts a compact grayscale fingerprint from the central chat area (12%..85% vertically),
- * ignoring status bar, top header, and bottom input bar / keyboard blink.
+ * Extracts a compact grayscale fingerprint from the central chat area (14%..85% vertically,
+ * 4%..93% horizontally), ignoring status bar, top header, right scrollbar, bottom input bar,
+ * and the floating ChatLens overlay pill if present.
+ * Uses 3-row box averaging per cell to suppress 1-2px elastic bounce & font anti-aliasing jitter.
  */
 fun Bitmap.toChatFingerprint(
     gridWidth: Int = 24,
     gridHeight: Int = 40,
-    topRatio: Float = 0.12f,
+    topRatio: Float = 0.14f,
     bottomRatio: Float = 0.85f,
+    leftRatio: Float = 0.04f,
+    rightRatio: Float = 0.93f,
+    excludeRect: Rect? = null,
 ): FrameFingerprint {
+    val startX = (width * leftRatio).roundToInt().coerceIn(0, width - 1)
+    val endX = (width * rightRatio).roundToInt().coerceIn(startX + 1, width)
     val startY = (height * topRatio).roundToInt().coerceIn(0, height - 1)
     val endY = (height * bottomRatio).roundToInt().coerceIn(startY + 1, height)
+    val regionWidth = endX - startX
     val regionHeight = endY - startY
 
+    val expandedExclude = excludeRect?.let {
+        Rect(
+            (it.left - 32).coerceAtLeast(0),
+            (it.top - 16).coerceAtLeast(0),
+            (it.right + 32).coerceAtMost(width),
+            (it.bottom + 16).coerceAtMost(height),
+        )
+    }
+
     val luma = ByteArray(gridWidth * gridHeight)
-    val stepX = width.toFloat() / gridWidth
+    val stepX = regionWidth.toFloat() / gridWidth
     val stepY = regionHeight.toFloat() / gridHeight
+    val rowBuffer = IntArray(regionWidth)
 
     for (gy in 0 until gridHeight) {
-        val py = (startY + (gy + 0.5f) * stepY).toInt().coerceIn(0, height - 1)
+        val cellTop = startY + (gy * stepY).toInt()
+        val cellBottom = (startY + ((gy + 1) * stepY).toInt()).coerceIn(cellTop + 1, height)
+        val cellMidY = ((cellTop + cellBottom) ushr 1).coerceIn(0, height - 1)
+        val sampleRows = intArrayOf(
+            (cellTop + (cellBottom - cellTop) / 4).coerceIn(0, height - 1),
+            cellMidY,
+            (cellTop + (cellBottom - cellTop) * 3 / 4).coerceIn(0, height - 1),
+        )
         val rowOffset = gy * gridWidth
+
+        val rowLumas = Array(sampleRows.size) { rowIdx ->
+            getPixels(rowBuffer, 0, regionWidth, startX, sampleRows[rowIdx], regionWidth, 1)
+            rowBuffer.copyOf()
+        }
+
         for (gx in 0 until gridWidth) {
-            val px = ((gx + 0.5f) * stepX).toInt().coerceIn(0, width - 1)
-            val argb = getPixel(px, py)
-            val r = (argb ushr 16) and 0xFF
-            val g = (argb ushr 8) and 0xFF
-            val b = argb and 0xFF
-            // ITU-R BT.601 luma
-            val y = ((77 * r + 150 * g + 29 * b) ushr 8).coerceIn(0, 255)
-            luma[rowOffset + gx] = y.toByte()
+            val cellLeftRel = (gx * stepX).toInt().coerceIn(0, regionWidth - 1)
+            val cellRightRel = ((gx + 1) * stepX).toInt().coerceIn(cellLeftRel + 1, regionWidth)
+            val cellCenterX = startX + ((cellLeftRel + cellRightRel) ushr 1)
+
+            if (expandedExclude != null && expandedExclude.contains(cellCenterX, cellMidY)) {
+                luma[rowOffset + gx] = 0
+                continue
+            }
+
+            val sampleXs = intArrayOf(
+                (cellLeftRel + (cellRightRel - cellLeftRel) / 4).coerceIn(0, regionWidth - 1),
+                ((cellLeftRel + cellRightRel) ushr 1).coerceIn(0, regionWidth - 1),
+                (cellLeftRel + (cellRightRel - cellLeftRel) * 3 / 4).coerceIn(0, regionWidth - 1),
+            )
+
+            var lumaSum = 0
+            var count = 0
+            for (rPixels in rowLumas) {
+                for (rx in sampleXs) {
+                    val argb = rPixels[rx]
+                    val r = (argb ushr 16) and 0xFF
+                    val g = (argb ushr 8) and 0xFF
+                    val b = argb and 0xFF
+                    lumaSum += (77 * r + 150 * g + 29 * b) ushr 8
+                    count += 1
+                }
+            }
+            val avg = (lumaSum / count).coerceIn(0, 255)
+            luma[rowOffset + gx] = avg.toByte()
         }
     }
     return FrameFingerprint(gridWidth, gridHeight, luma)
@@ -44,11 +97,11 @@ fun Bitmap.toChatFingerprint(
 
 /**
  * Resizes the screenshot so its longer side is at most [maxLongEdge] px and encodes as JPEG Base64.
- * Keeps Chinese chat text razor-sharp while reducing payload to ~80-140 KB per frame.
+ * Keeps Chinese chat text razor-sharp while keeping payload reasonable.
  */
 fun Bitmap.encodeForVisionModel(
-    maxLongEdge: Int = 1280,
-    jpegQuality: Int = 78,
+    maxLongEdge: Int = 1560,
+    jpegQuality: Int = 82,
 ): Pair<String, Pair<Int, Int>> {
     val longest = max(width, height)
     val scaled = if (longest > maxLongEdge) {

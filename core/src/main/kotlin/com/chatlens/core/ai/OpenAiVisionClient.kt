@@ -40,8 +40,8 @@ class OpenAiVisionClient internal constructor(
         request: AnalysisRequest,
     ): Result<ChatAnalysisResult> = withContext(Dispatchers.IO) {
         validateConfig(config)?.let { return@withContext Result.failure(it) }
-        if (request.frames.isEmpty()) {
-            return@withContext Result.failure(IllegalArgumentException("尚未采集到任何聊天画面。"))
+        if (request.frames.isEmpty() && request.ocrTranscript.isBlank()) {
+            return@withContext Result.failure(IllegalArgumentException("尚未采集到任何聊天画面或文字。"))
         }
 
         try {
@@ -285,28 +285,9 @@ class OpenAiVisionClient internal constructor(
         imageDetailMode: ImageDetailMode = ImageDetailMode.STANDARD,
         includeTemperature: Boolean = supportsCustomTemperature(model),
     ): JsonObject {
-        val userContent: JsonArray = buildJsonArray {
-            add(
-                buildJsonObject {
-                    put("type", "text")
-                    put("text", PromptBuilder.buildUserInstruction(request))
-                },
-            )
-            for (frame in request.frames) {
-                add(
-                    buildJsonObject {
-                        put("type", "image_url")
-                        put(
-                            "image_url",
-                            buildJsonObject {
-                                put("url", "data:image/jpeg;base64,${frame.jpegBase64}")
-                                put("detail", imageDetailMode.apiValue)
-                            },
-                        )
-                    },
-                )
-            }
-        }
+        val hasOcr = request.ocrTranscript.isNotBlank()
+        val attachImages = request.frames.isNotEmpty() && (request.recognitionMode.sendsImages || !hasOcr)
+        val promptText = PromptBuilder.buildUserInstruction(request)
 
         val trimmedModel = model.trim()
         return buildJsonObject {
@@ -320,13 +301,46 @@ class OpenAiVisionClient internal constructor(
                     add(
                         buildJsonObject {
                             put("role", "system")
-                            put("content", PromptBuilder.buildSystemPrompt(request.effectiveReplyCount()))
+                            put(
+                                "content",
+                                PromptBuilder.buildSystemPrompt(
+                                    replyCount = request.effectiveReplyCount(),
+                                    hasOcrTranscript = hasOcr,
+                                    sendsImages = attachImages,
+                                ),
+                            )
                         },
                     )
                     add(
                         buildJsonObject {
                             put("role", "user")
-                            put("content", userContent)
+                            if (!attachImages) {
+                                put("content", promptText)
+                            } else {
+                                val userContent: JsonArray = buildJsonArray {
+                                    add(
+                                        buildJsonObject {
+                                            put("type", "text")
+                                            put("text", promptText)
+                                        },
+                                    )
+                                    for (frame in request.frames) {
+                                        add(
+                                            buildJsonObject {
+                                                put("type", "image_url")
+                                                put(
+                                                    "image_url",
+                                                    buildJsonObject {
+                                                        put("url", "data:image/jpeg;base64,${frame.jpegBase64}")
+                                                        put("detail", imageDetailMode.apiValue)
+                                                    },
+                                                )
+                                            },
+                                        )
+                                    }
+                                }
+                                put("content", userContent)
+                            }
                         },
                     )
                 },

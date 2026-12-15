@@ -1,6 +1,7 @@
 package com.chatlens.app
 
 import android.Manifest
+import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
@@ -92,6 +93,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.chatlens.app.accessibility.ChatLensAccessibilityService
 import com.chatlens.app.overlay.FloatingAssistantService
+import com.chatlens.app.storage.AnalysisArchiveStore
 import com.chatlens.app.storage.AppSettings
 import com.chatlens.app.storage.SettingsStore
 import com.chatlens.app.update.ApkInstallLaunchResult
@@ -102,6 +104,8 @@ import com.chatlens.core.ai.ModelCatalogHelper
 import com.chatlens.core.ai.OpenAiVisionClient
 import com.chatlens.core.ai.ProviderPreset
 import com.chatlens.core.ai.ProviderPresets
+import com.chatlens.core.ai.RecognitionMode
+import com.chatlens.core.archive.AnalysisArchiveRecord
 import com.chatlens.core.capture.CaptureMode
 import com.chatlens.core.capture.ScrollDirection
 import com.chatlens.core.update.AppReleaseInfo
@@ -111,19 +115,26 @@ import com.chatlens.core.update.UpdateCheckOutcome
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 
 private enum class AppScreen {
     HOME,
     SETTINGS,
+    ARCHIVE,
 }
 
 private const val AUTO_UPDATE_CHECK_INTERVAL_MS = 12L * 60L * 60L * 1000L
 
 class MainActivity : ComponentActivity() {
+    private val requestedArchiveIdFlow = MutableStateFlow<String?>(null)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        requestedArchiveIdFlow.value = intent?.getStringExtra(EXTRA_OPEN_ARCHIVE_ID)
         enableEdgeToEdge()
         val store = SettingsStore(this)
         setContent {
@@ -148,9 +159,26 @@ class MainActivity : ComponentActivity() {
             }
 
             ChatLensTheme(darkTheme = darkTheme) {
-                ChatLensHomeScreen(store = store)
+                ChatLensHomeScreen(
+                    store = store,
+                    requestedArchiveIdFlow = requestedArchiveIdFlow,
+                    onConsumeRequestedArchiveId = { requestedArchiveIdFlow.value = null },
+                )
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        val openId = intent.getStringExtra(EXTRA_OPEN_ARCHIVE_ID)
+        if (!openId.isNullOrBlank()) {
+            requestedArchiveIdFlow.value = openId
+        }
+    }
+
+    companion object {
+        const val EXTRA_OPEN_ARCHIVE_ID = "open_archive_id"
     }
 }
 
@@ -193,15 +221,22 @@ private fun ChatLensTheme(
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
-private fun ChatLensHomeScreen(store: SettingsStore) {
+private fun ChatLensHomeScreen(
+    store: SettingsStore,
+    requestedArchiveIdFlow: StateFlow<String?>,
+    onConsumeRequestedArchiveId: () -> Unit,
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val aiClient = remember { OpenAiVisionClient() }
     val updateChecker = remember { AppUpdateChecker() }
+    val archiveStore = remember { AnalysisArchiveStore(context) }
     val appVersionName = remember { ApkUpdateInstaller.resolveAppVersionName(context) }
     val initial = remember { store.load() }
     val initialProfile = remember { store.loadProviderProfile(initial.presetId, allowLegacyFallback = true) }
     val isFloatingRunning by FloatingAssistantService.isRunning.collectAsStateWithLifecycle()
+    val archiveVersion by AnalysisArchiveStore.archiveVersion.collectAsStateWithLifecycle()
+    val requestedArchiveId by requestedArchiveIdFlow.collectAsStateWithLifecycle()
 
     var currentScreen by remember { mutableStateOf(AppScreen.HOME) }
     var presetId by remember { mutableStateOf(initial.presetId) }
@@ -212,9 +247,15 @@ private fun ChatLensHomeScreen(store: SettingsStore) {
     var selectedReplyStyleIds by remember { mutableStateOf(initial.selectedReplyStyleIds) }
     var maxFrames by remember { mutableIntStateOf(initial.maxFrames) }
     var imageDetailMode by remember { mutableStateOf(initial.imageDetailMode) }
+    var recognitionMode by remember { mutableStateOf(initial.recognitionMode) }
+    var autoSaveArchive by remember { mutableStateOf(initial.autoSaveArchive) }
     var captureMode by remember { mutableStateOf(initial.captureMode) }
     var autoScrollDirection by remember { mutableStateOf(initial.autoScrollDirection) }
     var timeoutSeconds by remember { mutableLongStateOf(initial.timeoutSeconds) }
+
+    var archiveRecords by remember { mutableStateOf<List<AnalysisArchiveRecord>>(emptyList()) }
+    var archiveTotalBytes by remember { mutableLongStateOf(0L) }
+    var selectedArchiveRecord by remember { mutableStateOf<AnalysisArchiveRecord?>(null) }
 
     var cachedModels by remember { mutableStateOf(initialProfile.cachedModels) }
     var modelsFetchedAtMs by remember { mutableLongStateOf(initialProfile.modelsFetchedAtMs) }
@@ -241,8 +282,43 @@ private fun ChatLensHomeScreen(store: SettingsStore) {
     var downloadJob by remember { mutableStateOf<Job?>(null) }
     var activeDownloadToken by remember { mutableLongStateOf(0L) }
 
-    BackHandler(enabled = currentScreen == AppScreen.SETTINGS) {
-        currentScreen = AppScreen.HOME
+    BackHandler(enabled = currentScreen != AppScreen.HOME) {
+        if (currentScreen == AppScreen.ARCHIVE && selectedArchiveRecord != null) {
+            selectedArchiveRecord = null
+        } else {
+            currentScreen = AppScreen.HOME
+        }
+    }
+
+    fun reloadArchives() {
+        scope.launch {
+            val loaded = withContext(Dispatchers.IO) {
+                archiveStore.listRecords() to archiveStore.totalStorageBytes()
+            }
+            archiveRecords = loaded.first
+            archiveTotalBytes = loaded.second
+            val currentSelectedId = selectedArchiveRecord?.id
+            if (currentSelectedId != null) {
+                selectedArchiveRecord = loaded.first.firstOrNull { it.id == currentSelectedId }
+            }
+        }
+    }
+
+    LaunchedEffect(archiveVersion) {
+        reloadArchives()
+    }
+
+    LaunchedEffect(requestedArchiveId) {
+        val targetId = requestedArchiveId
+        if (!targetId.isNullOrBlank()) {
+            val loaded = withContext(Dispatchers.IO) {
+                archiveStore.loadRecord(targetId)
+            }
+            reloadArchives()
+            selectedArchiveRecord = loaded
+            currentScreen = AppScreen.ARCHIVE
+            onConsumeRequestedArchiveId()
+        }
     }
 
     fun buildTargetSignature(pId: String, url: String, key: String): String =
@@ -275,6 +351,8 @@ private fun ChatLensHomeScreen(store: SettingsStore) {
         selectedReplyStyleIds = selectedReplyStyleIds,
         maxFrames = maxFrames,
         imageDetailMode = imageDetailMode,
+        recognitionMode = recognitionMode,
+        autoSaveArchive = autoSaveArchive,
         captureMode = captureMode,
         autoScrollDirection = autoScrollDirection,
         timeoutSeconds = timeoutSeconds,
@@ -400,6 +478,7 @@ private fun ChatLensHomeScreen(store: SettingsStore) {
                     hasOverlayPermission = Settings.canDrawOverlays(context)
                     hasAccessibilityEnabled = ChatLensAccessibilityService.isEnabledInSettings(context)
                     verifiedVisionModels = store.loadVerifiedVisionModels(presetId)
+                    reloadArchives()
                     val curDownload = downloadState
                     if (curDownload is ApkDownloadState.NeedsPermission &&
                         ApkUpdateInstaller.canRequestPackageInstalls(context)
@@ -745,6 +824,59 @@ private fun ChatLensHomeScreen(store: SettingsStore) {
                             context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
                         }.onFailure {
                             Toast.makeText(context, "无法打开浏览器", Toast.LENGTH_SHORT).show()
+                        }
+                    },
+                )
+            }
+
+            AppScreen.ARCHIVE -> {
+                ArchiveScreenContent(
+                    modifier = Modifier.padding(innerPadding),
+                    records = archiveRecords,
+                    selectedRecord = selectedArchiveRecord,
+                    totalBytes = archiveTotalBytes,
+                    autoSaveArchive = autoSaveArchive,
+                    resolveFrameFile = { recId, fileName ->
+                        archiveStore.resolveFrameFile(recId, fileName)
+                    },
+                    onToggleAutoSave = { enabled ->
+                        autoSaveArchive = enabled
+                        store.saveAutoSaveArchive(enabled)
+                    },
+                    onSelectRecord = { rec ->
+                        selectedArchiveRecord = rec
+                    },
+                    onDeleteRecord = { recId ->
+                        scope.launch {
+                            withContext(Dispatchers.IO) { archiveStore.deleteRecord(recId) }
+                            reloadArchives()
+                            Toast.makeText(context, "已删除该条记录", Toast.LENGTH_SHORT).show()
+                        }
+                    },
+                    onDeleteRecords = { ids ->
+                        scope.launch {
+                            val deleted = withContext(Dispatchers.IO) { archiveStore.deleteRecords(ids) }
+                            reloadArchives()
+                            Toast.makeText(context, "已删除 $deleted 条记录", Toast.LENGTH_SHORT).show()
+                        }
+                    },
+                    onClearAll = {
+                        scope.launch {
+                            withContext(Dispatchers.IO) { archiveStore.clearAll() }
+                            selectedArchiveRecord = null
+                            reloadArchives()
+                            Toast.makeText(context, "已清空全部留档记录", Toast.LENGTH_SHORT).show()
+                        }
+                    },
+                    onCopyText = { label, content ->
+                        copyTextToClipboard(context, label, content)
+                        Toast.makeText(context, "已复制$label", Toast.LENGTH_SHORT).show()
+                    },
+                    onBack = {
+                        if (selectedArchiveRecord != null) {
+                            selectedArchiveRecord = null
+                        } else {
+                            currentScreen = AppScreen.HOME
                         }
                     },
                 )
@@ -1117,6 +1249,17 @@ private fun ChatLensHomeScreen(store: SettingsStore) {
                                         store.saveCapturePrefs(maxFrames, next)
                                     },
                                 )
+
+                                QuickTogglePill(
+                                    label = "${recognitionMode.shortLabel} ⇄",
+                                    highlighted = recognitionMode != RecognitionMode.VISION_ONLY,
+                                    onClick = {
+                                        val modes = RecognitionMode.entries
+                                        val next = modes[(modes.indexOf(recognitionMode) + 1) % modes.size]
+                                        recognitionMode = next
+                                        store.saveRecognitionMode(next)
+                                    },
+                                )
                             }
                         }
                     }
@@ -1167,6 +1310,60 @@ private fun ChatLensHomeScreen(store: SettingsStore) {
                                 Icon(
                                     imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
                                     contentDescription = "打开 AI 与应用设置",
+                                    tint = colors.onSurfaceVariant,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                        }
+                    }
+
+                    // 8. Compact Analysis Archive Entry Row
+                    FlatCard(contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp)) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable {
+                                    selectedArchiveRecord = null
+                                    currentScreen = AppScreen.ARCHIVE
+                                },
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                Text(
+                                    text = "分析记录",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = colors.onSurface,
+                                )
+                                Text(
+                                    text = if (archiveRecords.isEmpty()) {
+                                        "自动留档发给 AI 的截图、OCR 与返回结果"
+                                    } else {
+                                        val sizeTxt = formatFileSize(archiveTotalBytes).ifBlank { "0 KB" }
+                                        "共 ${archiveRecords.size} 条 · $sizeTxt · 点击查看截图与 AI 返回"
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = colors.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    text = "管理",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = colors.onSurfaceVariant,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                                    contentDescription = "查看分析记录",
                                     tint = colors.onSurfaceVariant,
                                     modifier = Modifier.size(18.dp),
                                 )
@@ -1241,6 +1438,7 @@ private fun ChatLensHomeScreen(store: SettingsStore) {
             CapturePrefsSheetContent(
                 captureMode = captureMode,
                 autoScrollDirection = autoScrollDirection,
+                recognitionMode = recognitionMode,
                 imageDetailMode = imageDetailMode,
                 maxFrames = maxFrames,
                 onCaptureModeChange = {
@@ -1250,6 +1448,10 @@ private fun ChatLensHomeScreen(store: SettingsStore) {
                 onAutoScrollDirectionChange = {
                     autoScrollDirection = it
                     store.saveAutoScrollDirection(it)
+                },
+                onRecognitionModeChange = {
+                    recognitionMode = it
+                    store.saveRecognitionMode(it)
                 },
                 onDetailModeChange = {
                     imageDetailMode = it
@@ -1619,6 +1821,11 @@ private fun readClipboardText(context: Context): String? {
     val clip = clipboard.primaryClip ?: return null
     if (clip.itemCount <= 0) return null
     return clip.getItemAt(0)?.coerceToText(context)?.toString()
+}
+
+private fun copyTextToClipboard(context: Context, label: String, text: String) {
+    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+    clipboard.setPrimaryClip(ClipData.newPlainText(label, text))
 }
 
 private fun splitPersonaParts(current: String): MutableList<String> =

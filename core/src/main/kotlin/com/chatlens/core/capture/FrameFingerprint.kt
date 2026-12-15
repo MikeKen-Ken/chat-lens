@@ -159,6 +159,28 @@ data class FrameFingerprint(
         )
     }
 
+    /**
+     * Changed-cell ratio inside the top [topFraction] of the chat area
+     * (where older messages appear when scrolling up), aligned using the full-frame vertical shift.
+     */
+    fun topBandMinAlignedChangedCellRatio(
+        other: FrameFingerprint,
+        topFraction: Float = 0.28f,
+        maxRowShift: Int = 2,
+        cellDiffThreshold: Int = 14,
+    ): Float {
+        require(width == other.width && height == other.height)
+        val bestShift = findBestVerticalShift(other, maxRowShift)
+        val bandRows = (height * topFraction).toInt().coerceIn(2, height)
+        return changedCellRatioAtShift(
+            other = other,
+            regionStartRow = 0,
+            regionEndRow = bandRows,
+            shift = bestShift,
+            cellDiffThreshold = cellDiffThreshold,
+        )
+    }
+
     private fun findBestVerticalShift(other: FrameFingerprint, maxRowShift: Int): Int {
         val effectiveShift = maxRowShift.coerceAtLeast(0)
         var bestShift = 0

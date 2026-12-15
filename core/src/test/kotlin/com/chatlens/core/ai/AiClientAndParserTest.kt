@@ -517,4 +517,36 @@ class AiClientAndParserTest {
             ChatPresets.formatSelectedStyleSummary(listOf("polite", "concise", "polite", "humorous")),
         )
     }
+
+    @Test
+    fun buildsHybridOcrVisionAndTextOnlyPayloadsProperly() {
+        val client = OpenAiVisionClient()
+        val frames = listOf(CapturedFrame(1, 0L, "AAAA", 1080, 2400))
+
+        // 1. OCR + Vision: sends both OCR transcript and image_url, and forbids mentioning frame count in summary
+        val hybridReq = AnalysisRequest(
+            frames = frames,
+            ocrTranscript = "[右] 有新项目应该会好点吧\n[左] 美术不加不行，东西太多了",
+            recognitionMode = RecognitionMode.OCR_AND_VISION,
+        )
+        val hybridPayload = client.buildRequestPayload("gpt-4.1-mini", hybridReq, ImageDetailMode.STANDARD)
+        val hybridStr = hybridPayload.toString()
+        assertTrue(hybridStr.contains("本机 OCR 去重整理后的聊天记录"))
+        assertTrue(hybridStr.contains("美术不加不行"))
+        assertTrue(hybridStr.contains("data:image/jpeg;base64,AAAA"))
+        assertTrue(hybridStr.contains("严禁在 summary 中提及"))
+
+        // 2. OCR_TEXT_ONLY with transcript: sends pure text user content (no image_url)
+        val ocrOnlyReq = hybridReq.copy(recognitionMode = RecognitionMode.OCR_TEXT_ONLY)
+        val ocrOnlyPayload = client.buildRequestPayload("deepseek-chat", ocrOnlyReq, ImageDetailMode.STANDARD)
+        val ocrOnlyStr = ocrOnlyPayload.toString()
+        assertTrue(ocrOnlyStr.contains("美术不加不行"))
+        assertFalse(ocrOnlyStr.contains("image_url"))
+        assertFalse(ocrOnlyStr.contains("data:image/jpeg"))
+
+        // 3. OCR_TEXT_ONLY with blank OCR falls back to attaching images so analysis still works
+        val emptyOcrFallbackReq = ocrOnlyReq.copy(ocrTranscript = "")
+        val fallbackPayload = client.buildRequestPayload("gpt-4.1-mini", emptyOcrFallbackReq, ImageDetailMode.STANDARD)
+        assertTrue(fallbackPayload.toString().contains("data:image/jpeg;base64,AAAA"))
+    }
 }

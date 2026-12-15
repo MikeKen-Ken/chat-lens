@@ -19,6 +19,7 @@ import android.graphics.drawable.GradientDrawable
 import android.hardware.display.DisplayManager
 import android.os.Build
 import android.os.IBinder
+import android.os.SystemClock
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
@@ -44,8 +45,10 @@ import com.chatlens.app.R
 import com.chatlens.app.accessibility.ChatLensAccessibilityService
 import com.chatlens.app.capture.AutoLongCaptureRunner
 import com.chatlens.app.capture.CaptureProgress
+import com.chatlens.app.capture.LocalChatOcrEngine
 import com.chatlens.app.capture.ProjectionConsentActivity
 import com.chatlens.app.capture.ScreenCaptureSession
+import com.chatlens.app.storage.AnalysisArchiveStore
 import com.chatlens.app.storage.BubbleAnchor
 import com.chatlens.app.storage.SettingsStore
 import com.chatlens.core.ai.AnalysisRequest
@@ -53,6 +56,8 @@ import com.chatlens.core.ai.CapturedFrame
 import com.chatlens.core.ai.ChatAnalysisResult
 import com.chatlens.core.ai.ChatPresets
 import com.chatlens.core.ai.OpenAiVisionClient
+import com.chatlens.core.ai.PromptBuilder
+import com.chatlens.core.ai.ProviderPresets
 import com.chatlens.core.capture.AutoStep
 import com.chatlens.core.capture.CaptureMode
 import com.chatlens.core.capture.ScrollDirection
@@ -82,9 +87,15 @@ class FloatingAssistantService : Service() {
 
     private lateinit var windowManager: WindowManager
     private lateinit var settingsStore: SettingsStore
+    private lateinit var archiveStore: AnalysisArchiveStore
+    private var ocrEngine: LocalChatOcrEngine? = null
 
     private var currentView: View? = null
     private var currentParams: WindowManager.LayoutParams? = null
+
+    @Volatile
+    private var overlayScreenRect: Rect? = null
+
     private var captureSession: ScreenCaptureSession? = null
     private var analyzeJob: Job? = null
     private var autoJob: Job? = null
@@ -92,6 +103,8 @@ class FloatingAssistantService : Service() {
 
     private var sessionMode: CaptureMode = CaptureMode.AUTO_SCROLL
     private var lastFrames: List<CapturedFrame> = emptyList()
+    private var lastOcrTranscript: String = ""
+    private var lastArchiveRecordId: String? = null
     private var lastExtraInstruction: String = ""
 
     private var pillCountView: TextView? = null
@@ -103,8 +116,12 @@ class FloatingAssistantService : Service() {
         super.onCreate()
         windowManager = resolveVisualWindowManager()
         settingsStore = SettingsStore(this)
+        archiveStore = AnalysisArchiveStore(this)
         ensureNotificationChannel()
     }
+
+    private fun getOrCreateOcrEngine(): LocalChatOcrEngine =
+        ocrEngine ?: LocalChatOcrEngine().also { ocrEngine = it }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (!Settings.canDrawOverlays(this)) {
@@ -162,6 +179,8 @@ class FloatingAssistantService : Service() {
         stopCaptureSession()
         removeOverlay()
         clearMemoryFrames()
+        runCatching { ocrEngine?.close() }
+        ocrEngine = null
         serviceScope.cancel()
         super.onDestroy()
     }
@@ -194,11 +213,15 @@ class FloatingAssistantService : Service() {
         showCapturingPill()
 
         val samplerConfig = ScrollSamplerConfig(maxFramesPerSession = settings.maxFrames)
+        val activeOcrEngine = if (settings.recognitionMode.usesLocalOcr) getOrCreateOcrEngine() else null
         val session = ScreenCaptureSession(
             context = this,
             scope = serviceScope,
             config = samplerConfig,
             imageDetailMode = settings.imageDetailMode,
+            recognitionMode = settings.recognitionMode,
+            ocrEngine = activeOcrEngine,
+            excludeOverlayRect = { overlayScreenRect },
             onProgress = { progress ->
                 serviceScope.launch { updateCapturingPill(progress) }
             },
@@ -213,7 +236,7 @@ class FloatingAssistantService : Service() {
             },
         )
         captureSession = session
-        if (!session.start(resultCode, data)) {
+        if (!session.start(resultCode, data, startInAutoMode = (sessionMode == CaptureMode.AUTO_SCROLL))) {
             Toast.makeText(this, "屏幕采集启动失败，请重试", Toast.LENGTH_SHORT).show()
             promoteForeground(capturing = false)
             showIdleBubble()
@@ -252,7 +275,7 @@ class FloatingAssistantService : Service() {
                 screenH = screenH,
                 maxFrames = settings.maxFrames,
                 direction = direction,
-                avoidRect = { resolveCurrentOverlayRect() },
+                avoidRect = { overlayScreenRect },
                 onStatus = { status ->
                     serviceScope.launch {
                         if (captureSession === session) {
@@ -319,12 +342,14 @@ class FloatingAssistantService : Service() {
         manualBtnView?.visibility = if (isAuto) View.GONE else View.VISIBLE
     }
 
-    private fun resolveCurrentOverlayRect(): Rect? {
-        val view = currentView ?: return null
-        if (view.width <= 0 || view.height <= 0) return null
+    private fun refreshOverlayScreenRect(view: View? = currentView) {
+        if (view == null || view.width <= 0 || view.height <= 0) {
+            overlayScreenRect = null
+            return
+        }
         val loc = IntArray(2)
         view.getLocationOnScreen(loc)
-        return Rect(loc[0], loc[1], loc[0] + view.width, loc[1] + view.height)
+        overlayScreenRect = Rect(loc[0], loc[1], loc[0] + view.width, loc[1] + view.height)
     }
 
     private fun finishCaptureAndAnalyze(extraInstruction: String = "") {
@@ -338,17 +363,17 @@ class FloatingAssistantService : Service() {
 
         if (activeSession == null) {
             promoteForeground(capturing = false)
-            startAnalysisWithFrames(lastFrames, extraInstruction)
+            startAnalysisWithFrames(lastFrames, lastOcrTranscript, extraInstruction)
             return
         }
 
-        showLoadingPill("正在整理画面…")
+        showLoadingPill("正在整理画面与本机 OCR…")
         analyzeJob = serviceScope.launch {
-            val frames = try {
+            val batch = try {
                 pendingAuto?.join()
                 withContext(Dispatchers.Default) {
                     try {
-                        activeSession.finalizeAndSnapshotFrames()
+                        activeSession.finalizeAndCollectBatch()
                     } finally {
                         activeSession.stop()
                     }
@@ -359,31 +384,34 @@ class FloatingAssistantService : Service() {
                 throw ce
             }
             promoteForeground(capturing = false)
-            runAnalysisInCurrentJob(frames, extraInstruction)
+            runAnalysisInCurrentJob(batch.frames, batch.ocrTranscript, extraInstruction)
         }
     }
 
     private fun startAnalysisWithFrames(
         frames: List<CapturedFrame>,
+        ocrTranscript: String,
         extraInstruction: String = "",
     ) {
         cancelAnalysis()
         analyzeJob = serviceScope.launch {
-            runAnalysisInCurrentJob(frames, extraInstruction)
+            runAnalysisInCurrentJob(frames, ocrTranscript, extraInstruction)
         }
     }
 
     private suspend fun runAnalysisInCurrentJob(
         frames: List<CapturedFrame>,
+        ocrTranscript: String,
         extraInstruction: String = "",
     ) {
-        if (frames.isEmpty()) {
+        if (frames.isEmpty() && ocrTranscript.isBlank()) {
             Toast.makeText(this, "还没有采到聊天画面，请滑屏后再点总结", Toast.LENGTH_SHORT).show()
             showIdleBubble()
             return
         }
 
         lastFrames = frames
+        lastOcrTranscript = ocrTranscript
         lastExtraInstruction = extraInstruction
 
         val settings = settingsStore.load()
@@ -392,23 +420,73 @@ class FloatingAssistantService : Service() {
             return
         }
 
-        showLoadingPill("正在阅读 ${frames.size} 屏对话…")
+        val loadingText = when {
+            ocrTranscript.isNotBlank() && settings.recognitionMode.sendsImages ->
+                "正在结合 OCR 与 ${frames.size} 屏画面分析…"
+            ocrTranscript.isNotBlank() ->
+                "正在分析本机 OCR 提取的 ${frames.size} 屏对话…"
+            else ->
+                "正在阅读 ${frames.size} 屏对话…"
+        }
+        showLoadingPill(loadingText)
+
+        val request = AnalysisRequest(
+            frames = frames,
+            userInstruction = extraInstruction,
+            personaHint = settings.personaHint,
+            preferredStyles = ChatPresets.resolveStylePrompts(settings.selectedReplyStyleIds),
+            ocrTranscript = ocrTranscript,
+            recognitionMode = settings.recognitionMode,
+        )
+        val hasOcr = ocrTranscript.isNotBlank()
+        val sentImagesCount = if (frames.isNotEmpty() && (settings.recognitionMode.sendsImages || !hasOcr)) {
+            frames.size
+        } else {
+            0
+        }
+        val sentPrompt = PromptBuilder.buildUserInstruction(request)
+        val providerName = ProviderPresets.byId(settings.presetId).shortName
+        val startedAtMs = SystemClock.elapsedRealtime()
+
         try {
             val result = withContext(Dispatchers.IO) {
                 aiClient.analyze(
                     config = settings.toAiProviderConfig(),
-                    request = AnalysisRequest(
-                        frames = frames,
-                        userInstruction = extraInstruction,
-                        personaHint = settings.personaHint,
-                        preferredStyles = ChatPresets.resolveStylePrompts(settings.selectedReplyStyleIds),
-                    ),
+                    request = request,
                 )
             }
+            val latencyMs = (SystemClock.elapsedRealtime() - startedAtMs).coerceAtLeast(1L)
+
+            if (settings.autoSaveArchive) {
+                val savedRecord = withContext(Dispatchers.IO) {
+                    runCatching {
+                        archiveStore.saveRecord(
+                            providerName = providerName,
+                            model = settings.model.trim(),
+                            captureModeId = sessionMode.id,
+                            recognitionModeId = settings.recognitionMode.id,
+                            imageDetailModeId = settings.imageDetailMode.id,
+                            sentImagesCount = sentImagesCount,
+                            frames = frames,
+                            ocrTranscript = ocrTranscript,
+                            sentUserPrompt = sentPrompt,
+                            extraInstruction = extraInstruction,
+                            latencyMs = latencyMs,
+                            succeeded = result.isSuccess,
+                            errorMessage = result.exceptionOrNull()?.message.orEmpty(),
+                            analysis = result.getOrNull(),
+                        )
+                    }.getOrNull()
+                }
+                if (savedRecord != null) {
+                    lastArchiveRecordId = savedRecord.id
+                }
+            }
+
             result.fold(
                 onSuccess = { analysis ->
                     settingsStore.markVisionModelVerified(settings.presetId, settings.model)
-                    showResultSheet(analysis, frames.size)
+                    showResultSheet(analysis, frames.size, usedOcr = hasOcr)
                 },
                 onFailure = { err ->
                     showRetryCard(err.message ?: "AI 总结失败，请检查网络或模型配置")
@@ -433,7 +511,21 @@ class FloatingAssistantService : Service() {
 
     private fun clearMemoryFrames() {
         lastFrames = emptyList()
+        lastOcrTranscript = ""
+        lastArchiveRecordId = null
         lastExtraInstruction = ""
+    }
+
+    private fun openArchiveInApp(recordId: String?) {
+        val intent = Intent(this, MainActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            if (!recordId.isNullOrBlank()) {
+                putExtra(MainActivity.EXTRA_OPEN_ARCHIVE_ID, recordId)
+            }
+        }
+        clearMemoryFrames()
+        showIdleBubble()
+        startActivity(intent)
     }
 
     // region Overlay Views
@@ -661,6 +753,7 @@ class FloatingAssistantService : Service() {
             clearMemoryFrames()
             showIdleBubble()
         }
+        val archiveId = lastArchiveRecordId
         val settingsBtn = makePillButton("去设置", Color.parseColor("#2A3044"), Color.parseColor("#CBD6FF")) {
             val intent = Intent(this, MainActivity::class.java).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
@@ -671,9 +764,17 @@ class FloatingAssistantService : Service() {
             finishCaptureAndAnalyze(extraInstruction = lastExtraInstruction)
         }
         actions.addView(dismissBtn)
-        actions.addView(space(dp(8)))
+        if (!archiveId.isNullOrBlank()) {
+            actions.addView(space(dp(6)))
+            actions.addView(
+                makePillButton("看留档", Color.parseColor("#2A3044"), Color.parseColor("#CBD6FF")) {
+                    openArchiveInApp(archiveId)
+                },
+            )
+        }
+        actions.addView(space(dp(6)))
         actions.addView(settingsBtn)
-        actions.addView(space(dp(8)))
+        actions.addView(space(dp(6)))
         actions.addView(retryBtn)
 
         root.addView(title)
@@ -690,7 +791,7 @@ class FloatingAssistantService : Service() {
         addOverlay(root, params)
     }
 
-    private fun showResultSheet(result: ChatAnalysisResult, frameCount: Int) {
+    private fun showResultSheet(result: ChatAnalysisResult, frameCount: Int, usedOcr: Boolean = false) {
         removeOverlay()
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -705,17 +806,27 @@ class FloatingAssistantService : Service() {
             gravity = Gravity.CENTER_VERTICAL
         }
         val title = TextView(this).apply {
-            text = "屏语总结 · $frameCount 屏"
+            val ocrTag = if (usedOcr) " · OCR" else ""
+            text = "屏语总结 · $frameCount 屏$ocrTag"
             setTextColor(Color.WHITE)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
             typeface = Typeface.DEFAULT_BOLD
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
+        val archiveId = lastArchiveRecordId
         val closeBtn = makePillButton("收起并清空", Color.parseColor("#2A3044"), Color.parseColor("#CBD2E0")) {
             clearMemoryFrames()
             showIdleBubble()
         }
         header.addView(title)
+        if (!archiveId.isNullOrBlank()) {
+            header.addView(
+                makePillButton("留档", Color.parseColor("#262D45"), Color.parseColor("#CBD6FF")) {
+                    openArchiveInApp(archiveId)
+                },
+            )
+            header.addView(space(dp(6)))
+        }
         header.addView(closeBtn)
         root.addView(header)
 
@@ -1025,6 +1136,7 @@ class FloatingAssistantService : Service() {
                         params.x = clampedX
                         params.y = (initialY + dy).coerceIn(minY, maxY)
                         runCatching { windowManager.updateViewLayout(v, params) }
+                        refreshOverlayScreenRect(v)
                     }
                     true
                 }
@@ -1063,6 +1175,11 @@ class FloatingAssistantService : Service() {
         if (added) {
             currentView = view
             currentParams = params
+            view.post {
+                if (currentView === view) {
+                    refreshOverlayScreenRect(view)
+                }
+            }
         } else {
             Toast.makeText(this, "悬浮窗绘制失败，请检查系统悬浮窗权限", Toast.LENGTH_SHORT).show()
             stopSelf()
@@ -1072,6 +1189,7 @@ class FloatingAssistantService : Service() {
     private fun removeOverlay() {
         idleDimJob?.cancel()
         idleDimJob = null
+        overlayScreenRect = null
         currentView?.let { runCatching { windowManager.removeView(it) } }
         currentView = null
         currentParams = null

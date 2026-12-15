@@ -13,23 +13,60 @@ enum class ImageDetailMode(
     STANDARD(
         id = "standard",
         apiValue = "auto",
-        maxLongEdge = 1080,
-        jpegQuality = 74,
+        maxLongEdge = 1560,
+        jpegQuality = 82,
         label = "标准省流",
-        subtitle = "更快更省 Token，常规聊天文字清晰",
+        subtitle = "更快更省 Token，配合本地 OCR 文字清晰",
     ),
     HIGH(
         id = "high",
         apiValue = "high",
-        maxLongEdge = 1280,
-        jpegQuality = 82,
+        maxLongEdge = 1920,
+        jpegQuality = 88,
         label = "高清精读",
-        subtitle = "适合极小字号、长图表格或密集截图",
+        subtitle = "适合极小字号、长图表格或纯图片细节",
     ),
     ;
 
     companion object {
         fun byId(id: String?): ImageDetailMode = entries.firstOrNull { it.id == id } ?: STANDARD
+    }
+}
+
+enum class RecognitionMode(
+    val id: String,
+    val label: String,
+    val shortLabel: String,
+    val subtitle: String,
+) {
+    OCR_AND_VISION(
+        id = "ocr_vision",
+        label = "OCR + 识图",
+        shortLabel = "OCR+识图",
+        subtitle = "本机离线精准提字 + 截图辅助核对头像/表情包（推荐）",
+    ),
+    OCR_TEXT_ONLY(
+        id = "ocr_only",
+        label = "仅本地 OCR",
+        shortLabel = "仅OCR",
+        subtitle = "只发送离线提取的文字记录，极省流量且支持纯文本模型",
+    ),
+    VISION_ONLY(
+        id = "vision_only",
+        label = "仅原图识图",
+        shortLabel = "仅识图",
+        subtitle = "不跑本地 OCR，直接发送高清截图给视觉模型",
+    ),
+    ;
+
+    val usesLocalOcr: Boolean
+        get() = this != VISION_ONLY
+
+    val sendsImages: Boolean
+        get() = this != OCR_TEXT_ONLY
+
+    companion object {
+        fun byId(id: String?): RecognitionMode = entries.firstOrNull { it.id == id } ?: OCR_AND_VISION
     }
 }
 
@@ -346,6 +383,8 @@ data class AnalysisRequest(
     val personaHint: String = "",
     val preferredStyles: List<String> = emptyList(),
     val replyCount: Int = 3,
+    val ocrTranscript: String = "",
+    val recognitionMode: RecognitionMode = RecognitionMode.OCR_AND_VISION,
 ) {
     fun effectiveReplyCount(): Int {
         val nonBlankStyles = preferredStyles.count { it.isNotBlank() }

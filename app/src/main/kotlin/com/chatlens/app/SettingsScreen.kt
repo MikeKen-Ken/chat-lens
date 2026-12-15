@@ -218,7 +218,7 @@ internal fun SettingsScreenContent(
         )
 
         Text(
-            text = "API Key 仅本机 Keystore 加密保存 · 截屏仅驻留内存",
+            text = "API Key 仅本机 Keystore 加密保存 · 分析留档可在记录页管理删除",
             style = MaterialTheme.typography.labelSmall,
             color = colors.onSurfaceVariant,
             modifier = Modifier

@@ -9,6 +9,7 @@ import com.chatlens.core.ai.ChatPresets
 import com.chatlens.core.ai.ImageDetailMode
 import com.chatlens.core.ai.ModelCatalogHelper
 import com.chatlens.core.ai.ProviderPresets
+import com.chatlens.core.ai.RecognitionMode
 import com.chatlens.core.ai.RemoteModelInfo
 import com.chatlens.core.capture.CaptureMode
 import com.chatlens.core.capture.ScrollDirection
@@ -43,6 +44,8 @@ data class AppSettings(
     val selectedReplyStyleIds: List<String> = ChatPresets.defaultReplyStyleIds,
     val maxFrames: Int = ScrollSamplerConfig().maxFramesPerSession,
     val imageDetailMode: ImageDetailMode = ImageDetailMode.STANDARD,
+    val recognitionMode: RecognitionMode = RecognitionMode.OCR_AND_VISION,
+    val autoSaveArchive: Boolean = true,
     val captureMode: CaptureMode = CaptureMode.AUTO_SCROLL,
     val autoScrollDirection: ScrollDirection = ScrollDirection.DOWN,
     val timeoutSeconds: Long = 90L,
@@ -76,6 +79,8 @@ class SettingsStore(context: Context) {
             selectedReplyStyleIds = loadReplyStyleIds(),
             maxFrames = prefs.getInt(KEY_MAX_FRAMES, 12).coerceIn(4, 20),
             imageDetailMode = ImageDetailMode.byId(prefs.getString(KEY_IMAGE_DETAIL_MODE, null)),
+            recognitionMode = RecognitionMode.byId(prefs.getString(KEY_RECOGNITION_MODE, null)),
+            autoSaveArchive = prefs.getBoolean(KEY_AUTO_SAVE_ARCHIVE, true),
             captureMode = CaptureMode.byId(prefs.getString(KEY_CAPTURE_MODE, null)),
             autoScrollDirection = ScrollDirection.byId(prefs.getString(KEY_AUTO_SCROLL_DIRECTION, null)),
             timeoutSeconds = prefs.getLong(KEY_TIMEOUT_SECONDS, 90L).coerceIn(30L, 180L),
@@ -142,6 +147,8 @@ class SettingsStore(context: Context) {
             .putString(KEY_REPLY_STYLE_IDS, settings.selectedReplyStyleIds.distinct().joinToString(","))
             .putInt(KEY_MAX_FRAMES, settings.maxFrames.coerceIn(4, 20))
             .putString(KEY_IMAGE_DETAIL_MODE, settings.imageDetailMode.id)
+            .putString(KEY_RECOGNITION_MODE, settings.recognitionMode.id)
+            .putBoolean(KEY_AUTO_SAVE_ARCHIVE, settings.autoSaveArchive)
             .putString(KEY_CAPTURE_MODE, settings.captureMode.id)
             .putString(KEY_AUTO_SCROLL_DIRECTION, settings.autoScrollDirection.id)
             .putLong(KEY_TIMEOUT_SECONDS, settings.timeoutSeconds.coerceIn(30L, 180L))
@@ -225,6 +232,18 @@ class SettingsStore(context: Context) {
         prefs.edit()
             .putInt(KEY_MAX_FRAMES, maxFrames.coerceIn(4, 20))
             .putString(KEY_IMAGE_DETAIL_MODE, imageDetailMode.id)
+            .apply()
+    }
+
+    fun saveRecognitionMode(mode: RecognitionMode) {
+        prefs.edit()
+            .putString(KEY_RECOGNITION_MODE, mode.id)
+            .apply()
+    }
+
+    fun saveAutoSaveArchive(enabled: Boolean) {
+        prefs.edit()
+            .putBoolean(KEY_AUTO_SAVE_ARCHIVE, enabled)
             .apply()
     }
 
@@ -315,6 +334,8 @@ class SettingsStore(context: Context) {
         private const val KEY_REPLY_STYLE_IDS = "reply_style_ids"
         private const val KEY_MAX_FRAMES = "max_frames"
         private const val KEY_IMAGE_DETAIL_MODE = "image_detail_mode"
+        private const val KEY_RECOGNITION_MODE = "recognition_mode"
+        private const val KEY_AUTO_SAVE_ARCHIVE = "auto_save_archive"
         private const val KEY_CAPTURE_MODE = "capture_mode"
         private const val KEY_AUTO_SCROLL_DIRECTION = "auto_scroll_direction"
         private const val KEY_TIMEOUT_SECONDS = "timeout_seconds"

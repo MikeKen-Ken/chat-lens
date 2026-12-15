@@ -1,0 +1,94 @@
+package com.chatlens.app.capture
+
+import android.graphics.Rect
+import com.chatlens.app.accessibility.ChatLensAccessibilityService
+import com.chatlens.core.capture.AutoScrollConfig
+import com.chatlens.core.capture.AutoScrollPlanner
+import com.chatlens.core.capture.AutoStep
+import kotlinx.coroutines.delay
+import kotlin.math.roundToInt
+
+/**
+ * Drives automatic upward history scrolling via [ChatLensAccessibilityService] while letting
+ * [ScreenCaptureSession] capture each settled screen and restore chronological order at end.
+ */
+class AutoLongCaptureRunner(
+    private val session: ScreenCaptureSession,
+    private val service: ChatLensAccessibilityService,
+    private val screenW: Int,
+    private val screenH: Int,
+    private val maxFrames: Int,
+    private val avoidRect: () -> Rect?,
+    private val onStatus: (String) -> Unit,
+) {
+    private val planner = AutoScrollPlanner(AutoScrollConfig(maxFrames = maxFrames))
+
+    suspend fun run(): AutoStep {
+        session.autoActive = true
+        session.beginAutoBlock()
+        try {
+            onStatus("准备自动长截图…")
+            if (session.awaitSettledFingerprint() == null) {
+                onStatus("未获取到画面，请重试")
+                return AutoStep.FINISH_REACHED_END
+            }
+            var last = session.captureForAuto() ?: return AutoStep.FINISH_FULL
+
+            val fromY = screenH * 0.22f
+            val toY = screenH * 0.80f
+
+            while (true) {
+                val swipeX = chooseSafeSwipeX(fromY, toY)
+                onStatus("正在自动上翻…")
+                val swiped = service.swipeVertical(
+                    x = swipeX,
+                    fromY = fromY,
+                    toY = toY,
+                )
+                if (!swiped) {
+                    onStatus("无障碍手势失败，请检查无障碍开关")
+                    return AutoStep.FINISH_REACHED_END
+                }
+
+                delay(150L)
+                val settled = session.awaitSettledFingerprint()
+                    ?: return AutoStep.FINISH_REACHED_END
+
+                when (planner.afterSwipe(settled, last, session.currentCapturedCount)) {
+                    AutoStep.CAPTURE -> {
+                        last = session.captureForAuto() ?: return AutoStep.FINISH_FULL
+                    }
+                    AutoStep.SWIPE_AGAIN -> {
+                        // Retry swipe once before confirming top/end reached.
+                    }
+                    AutoStep.FINISH_REACHED_END -> return AutoStep.FINISH_REACHED_END
+                    AutoStep.FINISH_FULL -> return AutoStep.FINISH_FULL
+                }
+            }
+        } finally {
+            session.endAutoBlock()
+            session.autoActive = false
+        }
+    }
+
+    private fun chooseSafeSwipeX(fromY: Float, toY: Float): Float {
+        val defaultX = screenW * 0.50f
+        val rect = avoidRect() ?: return defaultX
+        val yMin = minOf(fromY, toY).roundToInt()
+        val yMax = maxOf(fromY, toY).roundToInt()
+        val overlapsVertically = rect.bottom >= yMin && rect.top <= yMax
+        if (!overlapsVertically) return defaultX
+
+        val pad = (screenW * 0.04f).roundToInt()
+        fun intersectsX(x: Float): Boolean {
+            val xi = x.roundToInt()
+            return xi in (rect.left - pad)..(rect.right + pad)
+        }
+        if (!intersectsX(defaultX)) return defaultX
+        val leftX = screenW * 0.25f
+        if (!intersectsX(leftX)) return leftX
+        val rightX = screenW * 0.75f
+        if (!intersectsX(rightX)) return rightX
+        return defaultX
+    }
+}

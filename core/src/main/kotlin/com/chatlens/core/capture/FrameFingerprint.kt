@@ -1,6 +1,12 @@
 package com.chatlens.core.capture
 
 import kotlin.math.abs
+import kotlin.math.ceil
+
+data class ShiftMatch(
+    val shiftRows: Int,
+    val mad: Float,
+)
 
 /**
  * Compact grayscale fingerprint of the central chat area of a screen frame.
@@ -64,6 +70,47 @@ data class FrameFingerprint(
             if (mad < best) best = mad
         }
         return best
+    }
+
+    /**
+     * Searches within [-maxShift, +maxShift] for the vertical row shift with minimum MAD
+     * where overlapping rows >= minOverlapRows. Returns null if no valid shift exists.
+     */
+    fun bestVerticalShift(
+        other: FrameFingerprint,
+        maxShiftFraction: Float = 0.9f,
+        minOverlapFraction: Float = 0.25f,
+    ): ShiftMatch? {
+        require(width == other.width && height == other.height) {
+            "Fingerprint dimensions mismatch: ${width}x$height vs ${other.width}x${other.height}."
+        }
+        val maxShift = (height * maxShiftFraction).toInt().coerceIn(0, height - 1)
+        val minOverlapRows = ceil((height * minOverlapFraction).toDouble()).toInt().coerceAtLeast(1)
+
+        var bestMatch: ShiftMatch? = null
+        for (shift in -maxShift..maxShift) {
+            val startRow = maxOf(0, -shift)
+            val endRow = minOf(height, height - shift)
+            val comparedRows = endRow - startRow
+            if (comparedRows < minOverlapRows) continue
+
+            var sum = 0L
+            for (y in startRow until endRow) {
+                val srcOff = y * width
+                val dstOff = (y + shift) * width
+                for (x in 0 until width) {
+                    val a = luma[srcOff + x].toInt() and 0xFF
+                    val b = other.luma[dstOff + x].toInt() and 0xFF
+                    sum += abs(a - b)
+                }
+            }
+            val mad = sum.toFloat() / (comparedRows * width * 255f)
+            val curBest = bestMatch
+            if (curBest == null || mad < curBest.mad || (mad == curBest.mad && abs(shift) < abs(curBest.shiftRows))) {
+                bestMatch = ShiftMatch(shiftRows = shift, mad = mad)
+            }
+        }
+        return bestMatch
     }
 
     /**

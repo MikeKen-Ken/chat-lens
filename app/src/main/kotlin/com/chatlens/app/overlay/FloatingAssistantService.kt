@@ -41,6 +41,8 @@ import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import com.chatlens.app.MainActivity
 import com.chatlens.app.R
+import com.chatlens.app.accessibility.ChatLensAccessibilityService
+import com.chatlens.app.capture.AutoLongCaptureRunner
 import com.chatlens.app.capture.CaptureProgress
 import com.chatlens.app.capture.ProjectionConsentActivity
 import com.chatlens.app.capture.ScreenCaptureSession
@@ -51,6 +53,8 @@ import com.chatlens.core.ai.CapturedFrame
 import com.chatlens.core.ai.ChatAnalysisResult
 import com.chatlens.core.ai.ChatPresets
 import com.chatlens.core.ai.OpenAiVisionClient
+import com.chatlens.core.capture.AutoStep
+import com.chatlens.core.capture.CaptureMode
 import com.chatlens.core.capture.ScrollSamplerConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -82,13 +86,17 @@ class FloatingAssistantService : Service() {
     private var currentParams: WindowManager.LayoutParams? = null
     private var captureSession: ScreenCaptureSession? = null
     private var analyzeJob: Job? = null
+    private var autoJob: Job? = null
     private var idleDimJob: Job? = null
 
+    private var sessionMode: CaptureMode = CaptureMode.AUTO_SCROLL
     private var lastFrames: List<CapturedFrame> = emptyList()
     private var lastExtraInstruction: String = ""
 
     private var pillCountView: TextView? = null
     private var pillHintView: TextView? = null
+    private var modeChipView: TextView? = null
+    private var manualBtnView: View? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -160,12 +168,30 @@ class FloatingAssistantService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     private fun startManualScrollCapture(resultCode: Int, data: Intent) {
+        autoJob?.cancel()
+        autoJob = null
         cancelAnalysis()
         stopCaptureSession()
         clearMemoryFrames()
-        showCapturingPill()
 
         val settings = settingsStore.load()
+        sessionMode = if (settings.captureMode == CaptureMode.AUTO_SCROLL) {
+            if (ChatLensAccessibilityService.isConnected()) {
+                CaptureMode.AUTO_SCROLL
+            } else {
+                Toast.makeText(
+                    this,
+                    "未开启无障碍，本次使用手动模式（可在设置中开启自动长截图）",
+                    Toast.LENGTH_LONG,
+                ).show()
+                CaptureMode.MANUAL
+            }
+        } else {
+            CaptureMode.MANUAL
+        }
+
+        showCapturingPill()
+
         val samplerConfig = ScrollSamplerConfig(maxFramesPerSession = settings.maxFrames)
         val session = ScreenCaptureSession(
             context = this,
@@ -190,10 +216,110 @@ class FloatingAssistantService : Service() {
             Toast.makeText(this, "屏幕采集启动失败，请重试", Toast.LENGTH_SHORT).show()
             promoteForeground(capturing = false)
             showIdleBubble()
+            return
+        }
+
+        if (sessionMode == CaptureMode.AUTO_SCROLL) {
+            startAutoRun()
         }
     }
 
+    private fun startAutoRun() {
+        autoJob?.cancel()
+        val session = captureSession ?: return
+        val service = ChatLensAccessibilityService.instance
+        if (service == null) {
+            Toast.makeText(this, "请先在屏语设置中开启无障碍（自动长截图）", Toast.LENGTH_SHORT).show()
+            sessionMode = CaptureMode.MANUAL
+            refreshPillModeUi()
+            return
+        }
+        val settings = settingsStore.load()
+        val (screenW, screenH) = resolveScreenSize()
+        autoJob = serviceScope.launch {
+            delay(600L)
+            if (captureSession !== session) return@launch
+            val runner = AutoLongCaptureRunner(
+                session = session,
+                service = service,
+                screenW = screenW,
+                screenH = screenH,
+                maxFrames = settings.maxFrames,
+                avoidRect = { resolveCurrentOverlayRect() },
+                onStatus = { status ->
+                    serviceScope.launch {
+                        if (captureSession === session) {
+                            pillHintView?.text = status
+                        }
+                    }
+                },
+            )
+            val outcome = runner.run()
+            if (captureSession === session && pillHintView != null) {
+                val count = session.currentCapturedCount
+                pillHintView?.text = when (outcome) {
+                    AutoStep.FINISH_REACHED_END -> "已翻到顶，共 $count 屏，点「总结」"
+                    AutoStep.FINISH_FULL -> "已达 $count 屏上限，点「总结」"
+                    else -> "自动采屏已停止，共 $count 屏，点「总结」"
+                }
+                vibrateSubtleTick()
+            }
+        }
+    }
+
+    private fun toggleCaptureMode() {
+        val activeSession = captureSession ?: return
+        if (sessionMode == CaptureMode.AUTO_SCROLL) {
+            sessionMode = CaptureMode.MANUAL
+            refreshPillModeUi()
+            settingsStore.saveCaptureMode(CaptureMode.MANUAL)
+            val pendingAuto = autoJob
+            autoJob = null
+            serviceScope.launch {
+                pendingAuto?.cancel()
+                pendingAuto?.join()
+                if (captureSession === activeSession) {
+                    pillHintView?.text = "已切到手动，请上下滑动聊天记录"
+                }
+            }
+        } else {
+            if (!ChatLensAccessibilityService.isConnected()) {
+                Toast.makeText(this, "请先在屏语设置中开启无障碍（自动长截图）", Toast.LENGTH_SHORT).show()
+                return
+            }
+            sessionMode = CaptureMode.AUTO_SCROLL
+            refreshPillModeUi()
+            settingsStore.saveCaptureMode(CaptureMode.AUTO_SCROLL)
+            startAutoRun()
+        }
+    }
+
+    private fun refreshPillModeUi() {
+        val isAuto = sessionMode == CaptureMode.AUTO_SCROLL
+        modeChipView?.apply {
+            text = if (isAuto) "自动" else "手动"
+            background = roundedBg(
+                if (isAuto) Color.parseColor("#254A42") else Color.parseColor("#2A3044"),
+                dp(14).toFloat(),
+            )
+            setTextColor(if (isAuto) Color.parseColor("#6EE7B7") else Color.parseColor("#CBD2E0"))
+        }
+        manualBtnView?.visibility = if (isAuto) View.GONE else View.VISIBLE
+    }
+
+    private fun resolveCurrentOverlayRect(): Rect? {
+        val view = currentView ?: return null
+        if (view.width <= 0 || view.height <= 0) return null
+        val loc = IntArray(2)
+        view.getLocationOnScreen(loc)
+        return Rect(loc[0], loc[1], loc[0] + view.width, loc[1] + view.height)
+    }
+
     private fun finishCaptureAndAnalyze(extraInstruction: String = "") {
+        val pendingAuto = autoJob
+        autoJob = null
+        pendingAuto?.cancel()
+
         val activeSession = captureSession
         captureSession = null
         cancelAnalysis()
@@ -207,6 +333,7 @@ class FloatingAssistantService : Service() {
         showLoadingPill("正在整理画面…")
         analyzeJob = serviceScope.launch {
             val frames = try {
+                pendingAuto?.join()
                 withContext(Dispatchers.Default) {
                     try {
                         activeSession.finalizeAndSnapshotFrames()
@@ -286,6 +413,8 @@ class FloatingAssistantService : Service() {
     }
 
     private fun stopCaptureSession() {
+        autoJob?.cancel()
+        autoJob = null
         captureSession?.stop()
         captureSession = null
     }
@@ -387,7 +516,7 @@ class FloatingAssistantService : Service() {
             typeface = Typeface.DEFAULT_BOLD
         }
         val hintTv = TextView(this).apply {
-            text = "请上下滑动聊天记录…"
+            text = if (sessionMode == CaptureMode.AUTO_SCROLL) "准备自动长截图…" else "请上下滑动聊天记录…"
             setTextColor(Color.parseColor("#CBD2E0"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
             maxLines = 1
@@ -395,11 +524,21 @@ class FloatingAssistantService : Service() {
         statusCol.addView(countTv)
         statusCol.addView(hintTv)
 
+        val modeChip = makePillButton("自动", Color.parseColor("#254A42"), Color.parseColor("#6EE7B7")) {
+            toggleCaptureMode()
+        }
         val summarizeBtn = makePillButton("总结", Color.parseColor("#4B57D1"), Color.WHITE) {
             finishCaptureAndAnalyze()
         }
         val manualBtn = makePillButton("+1", Color.parseColor("#2A3044"), Color.WHITE) {
             captureSession?.captureManualNow()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                marginStart = dp(6)
+            }
         }
         val cancelBtn = makePillButton("✕", Color.parseColor("#3B2830"), Color.parseColor("#FF8A9A")) {
             stopCaptureSession()
@@ -409,14 +548,18 @@ class FloatingAssistantService : Service() {
         }
 
         container.addView(statusCol)
-        container.addView(summarizeBtn)
+        container.addView(modeChip)
         container.addView(space(dp(6)))
+        container.addView(summarizeBtn)
         container.addView(manualBtn)
         container.addView(space(dp(6)))
         container.addView(cancelBtn)
 
         pillCountView = countTv
         pillHintView = hintTv
+        modeChipView = modeChip
+        manualBtnView = manualBtn
+        refreshPillModeUi()
 
         val safeInsets = resolveSafeInsets()
         val params = baseOverlayParams(focusable = false).apply {
@@ -922,6 +1065,8 @@ class FloatingAssistantService : Service() {
         currentParams = null
         pillCountView = null
         pillHintView = null
+        modeChipView = null
+        manualBtnView = null
     }
 
     private fun copyToClipboard(text: String) {

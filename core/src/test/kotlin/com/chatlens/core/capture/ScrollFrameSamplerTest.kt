@@ -73,12 +73,35 @@ class ScrollFrameSamplerTest {
         assertEquals(2, sampler.capturedCount)
     }
 
+    private fun realScrollFrame(
+        base: FrameFingerprint,
+        upwardShiftRows: Int,
+        newSeed: Int,
+    ): FrameFingerprint {
+        val rng = Random(newSeed * 31337 + 7)
+        val out = ByteArray(base.luma.size)
+        val h = base.height
+        val w = base.width
+        for (y in 0 until h) {
+            val srcY = y + upwardShiftRows
+            for (x in 0 until w) {
+                out[y * w + x] = if (srcY in 0 until h) {
+                    base.luma[srcY * w + x]
+                } else {
+                    rng.nextInt(256).toByte()
+                }
+            }
+        }
+        return FrameFingerprint(w, h, out)
+    }
+
     @Test
     fun continuousSlowScrollFallbackCapturesWithoutPause() {
         val sampler = ScrollFrameSampler(
             ScrollSamplerConfig(
                 forcedCaptureWhileScrollingMs = 750L,
                 minCaptureCooldownMs = 600L,
+                allowCaptureWhileMoving = true,
             ),
         )
         assertTrue(sampler.onProbe(patternedFrame(1), 0L) is SampleDecision.Capture)
@@ -175,6 +198,55 @@ class ScrollFrameSamplerTest {
         assertEquals(
             SampleDecision.Skip(SkipReason.DUPLICATE_CONTENT),
             sampler.requestTailCaptureIfNovel(tinyBottomMsg, 600L),
+        )
+    }
+
+    @Test
+    fun defaultConfigSkipsContinuousMotionBeyondFallbackWindowToPreventGhosting() {
+        val sampler = ScrollFrameSampler()
+        assertTrue(sampler.onProbe(patternedFrame(1), 0L) is SampleDecision.Capture)
+        assertEquals(SampleDecision.Skip(SkipReason.IN_MOTION), sampler.onProbe(patternedFrame(2), 250L))
+        assertEquals(SampleDecision.Skip(SkipReason.IN_MOTION), sampler.onProbe(patternedFrame(3), 500L))
+        assertEquals(SampleDecision.Skip(SkipReason.IN_MOTION), sampler.onProbe(patternedFrame(4), 750L))
+        assertEquals(SampleDecision.Skip(SkipReason.IN_MOTION), sampler.onProbe(patternedFrame(5), 1000L))
+        assertEquals(SampleDecision.Skip(SkipReason.IN_MOTION), sampler.onProbe(patternedFrame(6), 1250L))
+        assertEquals(1, sampler.capturedCount)
+    }
+
+    @Test
+    fun bestVerticalShiftDetectsPositiveAndNegativeRowShifts() {
+        val base = patternedFrame(77)
+        val shiftedUp10 = realScrollFrame(base, upwardShiftRows = 10, newSeed = 88)
+        val shiftedDown10 = realScrollFrame(base, upwardShiftRows = -10, newSeed = 99)
+
+        val upMatch = shiftedUp10.bestVerticalShift(base)
+        assertEquals(10, upMatch?.shiftRows)
+        assertTrue((upMatch?.mad ?: 1f) < 0.001f)
+
+        val downMatch = shiftedDown10.bestVerticalShift(base)
+        assertEquals(-10, downMatch?.shiftRows)
+        assertTrue((downMatch?.mad ?: 1f) < 0.001f)
+    }
+
+    @Test
+    fun skipsSmallScrollBelowMinimumNewContentFractionAndCapturesLargeScroll() {
+        val sampler = ScrollFrameSampler()
+        val page1 = patternedFrame(31)
+        assertEquals(SampleDecision.Capture(CaptureReason.FIRST_FRAME, 1), sampler.onProbe(page1, 0L))
+
+        // 10 / 40 = 25% new content (< 40%) -> settled frame should be skipped as DUPLICATE_CONTENT
+        val smallScroll = realScrollFrame(page1, upwardShiftRows = 10, newSeed = 32)
+        assertEquals(SampleDecision.Skip(SkipReason.IN_MOTION), sampler.onProbe(smallScroll, 250L))
+        assertEquals(SampleDecision.Skip(SkipReason.WAIT_SETTLE), sampler.onProbe(smallScroll, 500L))
+        assertEquals(SampleDecision.Skip(SkipReason.DUPLICATE_CONTENT), sampler.onProbe(smallScroll, 750L))
+
+        // 20 / 40 = 50% new content (>= 40%) -> settled frame should be captured
+        val largeScroll = realScrollFrame(page1, upwardShiftRows = 20, newSeed = 33)
+        assertEquals(SampleDecision.Skip(SkipReason.IN_MOTION), sampler.onProbe(largeScroll, 1000L))
+        assertEquals(SampleDecision.Skip(SkipReason.WAIT_SETTLE), sampler.onProbe(largeScroll, 1250L))
+        assertEquals(
+            SampleDecision.Capture(CaptureReason.SETTLED_AFTER_SCROLL, 2),
+            sampler.onProbe(largeScroll, 1500L),
         )
     }
 }

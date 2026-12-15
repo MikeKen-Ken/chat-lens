@@ -1,15 +1,17 @@
 package com.chatlens.core.capture
 
+import kotlin.math.abs
+
 /**
  * Tuning knobs for manual-scroll adaptive capture.
  *
  * Default behavior:
  * 1. Lightweight probe every 250ms (4 Hz) on a small central grayscale grid.
  * 2. Skip frames while the user is actively flinging/scrolling (diff > 4%) to avoid motion blur.
- * 3. Capture once the screen settles for 2 consecutive probes (~300-500ms) AND shows >= 12%
- *    new content compared to every previously captured frame in this session.
- * 4. Fallback: if the user slow-scrolls continuously for >= 750ms without pausing and novelty >= 12%,
- *    capture a frame anyway so continuous scrolling never drops messages.
+ * 3. Capture once the screen settles for 2 consecutive probes (~300-500ms) AND shows >= 40%
+ *    new vertical scroll content (or >= 12% global/bottom novelty when no clean scroll shift matches).
+ * 4. Optional fallback (disabled by default to avoid motion ghosting): when [allowCaptureWhileMoving]
+ *    is true and the user slow-scrolls continuously for >= 750ms without pausing, capture a frame anyway.
  * 5. Hard throttle: at least 600ms between accepted frames, max 12 frames per session.
  */
 data class ScrollSamplerConfig(
@@ -27,6 +29,9 @@ data class ScrollSamplerConfig(
     val forcedCaptureWhileScrollingMs: Long = 750L,
     val maxFramesPerSession: Int = 12,
     val duplicateRowShiftTolerance: Int = 2,
+    val allowCaptureWhileMoving: Boolean = false,
+    val shiftMatchMaxMad: Float = 0.035f,
+    val minNewContentFraction: Float = 0.40f,
 ) {
     init {
         require(probeIntervalMs > 0)
@@ -41,6 +46,8 @@ data class ScrollSamplerConfig(
         require(minCaptureCooldownMs >= 0)
         require(forcedCaptureWhileScrollingMs >= minCaptureCooldownMs)
         require(maxFramesPerSession >= 1)
+        require(shiftMatchMaxMad in 0f..1f)
+        require(minNewContentFraction in 0f..1f)
     }
 }
 
@@ -50,6 +57,7 @@ enum class CaptureReason {
     CONTINUOUS_SCROLL_FALLBACK,
     MANUAL_FORCE,
     TAIL_FINALIZE,
+    AUTO_SCROLL,
 }
 
 enum class SkipReason {
@@ -110,12 +118,14 @@ class ScrollFrameSampler(
             if (motionStartMs == null) {
                 motionStartMs = timestampMs
             }
-            val motionDuration = timestampMs - (motionStartMs ?: timestampMs)
-            val canFallback = motionDuration >= config.forcedCaptureWhileScrollingMs &&
-                elapsedSinceLastCapture >= config.minCaptureCooldownMs
-            if (canFallback && isNovel(fingerprint)) {
-                motionStartMs = timestampMs
-                return commitCapture(fingerprint, timestampMs, CaptureReason.CONTINUOUS_SCROLL_FALLBACK)
+            if (config.allowCaptureWhileMoving) {
+                val motionDuration = timestampMs - (motionStartMs ?: timestampMs)
+                val canFallback = motionDuration >= config.forcedCaptureWhileScrollingMs &&
+                    elapsedSinceLastCapture >= config.minCaptureCooldownMs
+                if (canFallback && isNovel(fingerprint)) {
+                    motionStartMs = timestampMs
+                    return commitCapture(fingerprint, timestampMs, CaptureReason.CONTINUOUS_SCROLL_FALLBACK)
+                }
             }
             return SampleDecision.Skip(SkipReason.IN_MOTION)
         }
@@ -151,6 +161,14 @@ class ScrollFrameSampler(
             return SampleDecision.Skip(SkipReason.SESSION_FULL)
         }
         return commitCapture(fingerprint, timestampMs, CaptureReason.MANUAL_FORCE)
+    }
+
+    fun requestAutoCapture(fingerprint: FrameFingerprint, timestampMs: Long): SampleDecision {
+        if (capturedFingerprints.size >= config.maxFramesPerSession) {
+            previousProbe = fingerprint
+            return SampleDecision.Skip(SkipReason.SESSION_FULL)
+        }
+        return commitCapture(fingerprint, timestampMs, CaptureReason.AUTO_SCROLL)
     }
 
     /**
@@ -205,6 +223,15 @@ class ScrollFrameSampler(
     }
 
     private fun differsMeaningfully(candidate: FrameFingerprint, existing: FrameFingerprint): Boolean {
+        val shiftMatch = candidate.bestVerticalShift(existing)
+        if (shiftMatch != null &&
+            shiftMatch.mad <= config.shiftMatchMaxMad &&
+            abs(shiftMatch.shiftRows) > config.duplicateRowShiftTolerance &&
+            candidate.meanAbsDiff(existing) > config.shiftMatchMaxMad
+        ) {
+            return abs(shiftMatch.shiftRows).toFloat() / candidate.height.toFloat() >= config.minNewContentFraction
+        }
+
         val diff = candidate.minAlignedDiff(existing, config.duplicateRowShiftTolerance)
         if (diff >= config.noveltyThreshold) return true
 

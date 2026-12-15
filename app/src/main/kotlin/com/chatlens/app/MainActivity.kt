@@ -102,6 +102,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.chatlens.app.accessibility.ChatLensAccessibilityService
 import com.chatlens.app.overlay.FloatingAssistantService
 import com.chatlens.app.storage.AppSettings
 import com.chatlens.app.storage.SettingsStore
@@ -116,6 +117,7 @@ import com.chatlens.core.ai.ProviderPreset
 import com.chatlens.core.ai.ProviderPresets
 import com.chatlens.core.ai.RemoteModelInfo
 import com.chatlens.core.ai.VisionSupport
+import com.chatlens.core.capture.CaptureMode
 import com.chatlens.core.update.AppReleaseInfo
 import com.chatlens.core.update.AppUpdateChecker
 import com.chatlens.core.update.DownloadProgress
@@ -262,6 +264,7 @@ private fun ChatLensHomeScreen(store: SettingsStore) {
     var selectedReplyStyleIds by remember { mutableStateOf(initial.selectedReplyStyleIds) }
     var maxFrames by remember { mutableIntStateOf(initial.maxFrames) }
     var imageDetailMode by remember { mutableStateOf(initial.imageDetailMode) }
+    var captureMode by remember { mutableStateOf(initial.captureMode) }
     var timeoutSeconds by remember { mutableLongStateOf(initial.timeoutSeconds) }
 
     var cachedModels by remember { mutableStateOf(initialProfile.cachedModels) }
@@ -300,6 +303,9 @@ private fun ChatLensHomeScreen(store: SettingsStore) {
     }
 
     var hasOverlayPermission by remember { mutableStateOf(Settings.canDrawOverlays(context)) }
+    var hasAccessibilityEnabled by remember {
+        mutableStateOf(ChatLensAccessibilityService.isEnabledInSettings(context))
+    }
     val lifecycleOwner = LocalLifecycleOwner.current
 
     fun currentSettings(): AppSettings = AppSettings(
@@ -311,6 +317,7 @@ private fun ChatLensHomeScreen(store: SettingsStore) {
         selectedReplyStyleIds = selectedReplyStyleIds,
         maxFrames = maxFrames,
         imageDetailMode = imageDetailMode,
+        captureMode = captureMode,
         timeoutSeconds = timeoutSeconds,
     )
 
@@ -432,6 +439,7 @@ private fun ChatLensHomeScreen(store: SettingsStore) {
             when (event) {
                 Lifecycle.Event.ON_RESUME -> {
                     hasOverlayPermission = Settings.canDrawOverlays(context)
+                    hasAccessibilityEnabled = ChatLensAccessibilityService.isEnabledInSettings(context)
                     verifiedVisionModels = store.loadVerifiedVisionModels(presetId)
                     val curDownload = downloadState
                     if (curDownload is ApkDownloadState.NeedsPermission &&
@@ -731,13 +739,14 @@ private fun ChatLensHomeScreen(store: SettingsStore) {
             // 2. Hero Launch Card
             FlatCard {
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    val modeText = if (captureMode == CaptureMode.AUTO_SCROLL) "自动长截图" else "手动滑动"
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
-                            text = "${activePreset.shortName} · ${model.ifBlank { "未设模型" }} · 最多 $maxFrames 屏",
+                            text = "${activePreset.shortName} · ${model.ifBlank { "未设模型" }} · $modeText · 最多 $maxFrames 屏",
                             style = MaterialTheme.typography.bodySmall,
                             color = colors.onSurfaceVariant,
                             maxLines = 1,
@@ -774,6 +783,28 @@ private fun ChatLensHomeScreen(store: SettingsStore) {
                             },
                         )
                     }
+
+                    AccessibilityAutoCaptureCard(
+                        enabled = hasAccessibilityEnabled,
+                        onOpenAccessibilitySettings = {
+                            runCatching {
+                                context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                            }.onFailure {
+                                Toast.makeText(context, "无法打开无障碍设置", Toast.LENGTH_SHORT).show()
+                            }
+                        },
+                        onOpenAppDetails = {
+                            val intent = Intent(
+                                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                Uri.fromParts("package", context.packageName, null),
+                            )
+                            runCatching {
+                                context.startActivity(intent)
+                            }.onFailure {
+                                Toast.makeText(context, "无法打开应用信息", Toast.LENGTH_SHORT).show()
+                            }
+                        },
+                    )
 
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !hasNotificationPermission) {
                         PermissionAlertRow(
@@ -977,6 +1008,7 @@ private fun ChatLensHomeScreen(store: SettingsStore) {
                     CaptureAndPersonaSection(
                         selectedReplyStyleIds = selectedReplyStyleIds,
                         personaHint = personaHint,
+                        captureMode = captureMode,
                         imageDetailMode = imageDetailMode,
                         maxFrames = maxFrames,
                         onToggleReplyStyle = { styleId ->
@@ -1005,6 +1037,10 @@ private fun ChatLensHomeScreen(store: SettingsStore) {
                         onPersonaChange = {
                             personaHint = it
                             store.savePersonaHint(it)
+                        },
+                        onCaptureModeChange = {
+                            captureMode = it
+                            store.saveCaptureMode(it)
                         },
                         onDetailModeChange = {
                             imageDetailMode = it
@@ -2027,11 +2063,13 @@ private fun VisionSupportBadge(
 private fun CaptureAndPersonaSection(
     selectedReplyStyleIds: List<String>,
     personaHint: String,
+    captureMode: CaptureMode,
     imageDetailMode: ImageDetailMode,
     maxFrames: Int,
     onToggleReplyStyle: (String) -> Unit,
     onResetReplyStyles: () -> Unit,
     onPersonaChange: (String) -> Unit,
+    onCaptureModeChange: (CaptureMode) -> Unit,
     onDetailModeChange: (ImageDetailMode) -> Unit,
     onMaxFramesChange: (Int) -> Unit,
     onMaxFramesFinished: () -> Unit,
@@ -2145,9 +2183,66 @@ private fun CaptureAndPersonaSection(
             }
         }
 
-        // Image Quality & Max Frames Card
+        // Capture Mode, Image Quality & Max Frames Card
         FlatCard {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text(
+                    text = "采集模式",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    val modeOptions = listOf(
+                        Triple(
+                            CaptureMode.AUTO_SCROLL,
+                            "自动长截图",
+                            "无障碍自动上翻聊天记录，到顶或满屏停止",
+                        ),
+                        Triple(
+                            CaptureMode.MANUAL,
+                            "手动滑动",
+                            "自己滑动并停顿抓帧，或点 +1 补抓",
+                        ),
+                    )
+                    for ((optionMode, optionLabel, optionSub) in modeOptions) {
+                        val selected = captureMode == optionMode
+                        Surface(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable { onCaptureModeChange(optionMode) },
+                            color = if (selected) colors.primaryContainer else colors.surfaceVariant.copy(alpha = 0.5f),
+                            border = BorderStroke(
+                                width = if (selected) 1.5.dp else 1.dp,
+                                color = if (selected) colors.primary else colors.outline,
+                            ),
+                            shape = RoundedCornerShape(12.dp),
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalArrangement = Arrangement.spacedBy(3.dp),
+                            ) {
+                                Text(
+                                    text = optionLabel,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (selected) colors.onPrimaryContainer else colors.onSurface,
+                                )
+                                Text(
+                                    text = optionSub,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = colors.onSurfaceVariant,
+                                )
+                            }
+                        }
+                    }
+                }
+
+                HorizontalDivider(color = colors.outline.copy(alpha = 0.6f))
+
                 Text(
                     text = "识图清晰度",
                     style = MaterialTheme.typography.titleSmall,
@@ -2444,6 +2539,85 @@ private fun RegionChip(tag: String) {
             color = tint,
             modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
         )
+    }
+}
+
+@Composable
+private fun AccessibilityAutoCaptureCard(
+    enabled: Boolean,
+    onOpenAccessibilitySettings: () -> Unit,
+    onOpenAppDetails: () -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    val accent = if (enabled) Color(0xFF18A974) else Color(0xFFD97706)
+    Surface(
+        color = colors.surfaceVariant.copy(alpha = 0.55f),
+        border = BorderStroke(1.dp, if (enabled) accent.copy(alpha = 0.35f) else colors.outline),
+        shape = RoundedCornerShape(12.dp),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "自动长截图（无障碍）",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    color = colors.onSurface,
+                )
+                Surface(
+                    color = accent.copy(alpha = 0.14f),
+                    shape = RoundedCornerShape(6.dp),
+                ) {
+                    Text(
+                        text = if (enabled) "已开启" else "未开启",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = accent,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                    )
+                }
+            }
+            Text(
+                text = "仅模拟滑动，不读取文字。Android 13 及以上如果开关是灰色的，先到「应用信息 → 右上角 ⋮ → 允许受限设置」。",
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.onSurfaceVariant,
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                OutlinedButton(
+                    onClick = onOpenAccessibilitySettings,
+                    shape = RoundedCornerShape(10.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                ) {
+                    Text(
+                        text = if (enabled) "无障碍设置" else "去开启",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+                OutlinedButton(
+                    onClick = onOpenAppDetails,
+                    shape = RoundedCornerShape(10.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                ) {
+                    Text(
+                        text = "应用信息",
+                        style = MaterialTheme.typography.labelMedium,
+                    )
+                }
+            }
+        }
     }
 }
 

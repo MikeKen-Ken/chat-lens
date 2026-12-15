@@ -58,6 +58,10 @@ class ScreenCaptureSession(
     private val running = AtomicBoolean(false)
     private val probeLock = Any()
 
+    @Volatile
+    var autoActive: Boolean = false
+    private var autoBlockStart: Int = -1
+
     private var projection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
     private var imageReader: ImageReader? = null
@@ -131,6 +135,8 @@ class ScreenCaptureSession(
         sampler.reset()
         capturedFrames.clear()
         clearCachedFrame()
+        autoActive = false
+        autoBlockStart = -1
 
         probeJob = scope.launch(Dispatchers.Default) {
             // Brief warm-up so the system consent dialog fully dismisses before frame 1.
@@ -150,7 +156,101 @@ class ScreenCaptureSession(
         }
     }
 
+    val currentCapturedCount: Int
+        get() = capturedFrames.size
+
     fun snapshotFrames(): List<CapturedFrame> = capturedFrames.toList()
+
+    fun beginAutoBlock() {
+        synchronized(probeLock) {
+            autoBlockStart = capturedFrames.size
+        }
+    }
+
+    fun endAutoBlock() {
+        synchronized(probeLock) {
+            val start = autoBlockStart
+            if (start < 0 || start >= capturedFrames.size) {
+                autoBlockStart = -1
+                return
+            }
+            val list = capturedFrames.toMutableList()
+            list.subList(start, list.size).reverse()
+            val reindexed = list.mapIndexed { idx, frame -> frame.copy(index = idx + 1) }
+            capturedFrames.clear()
+            capturedFrames.addAll(reindexed)
+            autoBlockStart = -1
+        }
+    }
+
+    suspend fun awaitSettledFingerprint(
+        timeoutMs: Long = 1800L,
+        intervalMs: Long = 120L,
+    ): FrameFingerprint? {
+        val deadline = SystemClock.elapsedRealtime() + timeoutMs
+        var previous: FrameFingerprint? = null
+        var stableCount = 0
+        var latest: FrameFingerprint? = null
+
+        while (running.get()) {
+            latest = synchronized(probeLock) {
+                refreshLatestFrameLocked()
+                lastFingerprint
+            }
+            if (latest != null && previous != null && latest.meanAbsDiff(previous) <= config.stableThreshold) {
+                stableCount += 1
+                if (stableCount >= 2) {
+                    return latest
+                }
+            } else {
+                stableCount = 0
+            }
+            previous = latest
+            if (SystemClock.elapsedRealtime() >= deadline) {
+                return latest
+            }
+            delay(intervalMs)
+        }
+        return latest
+    }
+
+    fun captureForAuto(): FrameFingerprint? {
+        synchronized(probeLock) {
+            if (!running.get()) return null
+            refreshLatestFrameLocked()
+            val activeBitmap = lastBitmap ?: return null
+            val activeFingerprint = lastFingerprint ?: return null
+            if (activeBitmap.isRecycled) return null
+
+            val now = SystemClock.elapsedRealtime()
+            val decision = sampler.requestAutoCapture(activeFingerprint, now)
+            if (decision is SampleDecision.Capture) {
+                val (b64, size) = activeBitmap.encodeForVisionModel(
+                    maxLongEdge = imageDetailMode.maxLongEdge,
+                    jpegQuality = imageDetailMode.jpegQuality,
+                )
+                capturedFrames.add(
+                    CapturedFrame(
+                        index = decision.capturedCount,
+                        timestampMs = now,
+                        jpegBase64 = b64,
+                        width = size.first,
+                        height = size.second,
+                    ),
+                )
+                onProgress(
+                    CaptureProgress(
+                        capturedCount = decision.capturedCount,
+                        maxFrames = config.maxFramesPerSession,
+                        statusText = "自动截第 ${decision.capturedCount} 屏",
+                        justCaptured = true,
+                    ),
+                )
+                return activeFingerprint
+            }
+            return null
+        }
+    }
 
     /**
      * Pulls the latest screen frame synchronously before stopping the session and appends it
@@ -159,22 +259,7 @@ class ScreenCaptureSession(
     fun finalizeAndSnapshotFrames(): List<CapturedFrame> {
         synchronized(probeLock) {
             if (running.get()) {
-                val reader = imageReader
-                if (reader != null) {
-                    val image = runCatching { reader.acquireLatestImage() }.getOrNull()
-                    if (image != null) {
-                        try {
-                            val freshBitmap = image.toTightBitmap()
-                            if (freshBitmap != null) {
-                                lastBitmap?.recycle()
-                                lastBitmap = freshBitmap
-                                lastFingerprint = freshBitmap.toChatFingerprint()
-                            }
-                        } finally {
-                            image.close()
-                        }
-                    }
-                }
+                refreshLatestFrameLocked()
                 val activeBitmap = lastBitmap
                 val activeFingerprint = lastFingerprint
                 if (activeBitmap != null && activeFingerprint != null && !activeBitmap.isRecycled) {
@@ -259,24 +344,26 @@ class ScreenCaptureSession(
         return realMetrics.widthPixels.coerceAtLeast(360) to realMetrics.heightPixels.coerceAtLeast(640)
     }
 
+    private fun refreshLatestFrameLocked() {
+        val reader = imageReader ?: return
+        val image = runCatching { reader.acquireLatestImage() }.getOrNull() ?: return
+        try {
+            val freshBitmap = image.toTightBitmap()
+            if (freshBitmap != null) {
+                lastBitmap?.recycle()
+                lastBitmap = freshBitmap
+                lastFingerprint = freshBitmap.toChatFingerprint()
+            }
+        } finally {
+            image.close()
+        }
+    }
+
     private fun probeOnce(manualForce: Boolean) {
         synchronized(probeLock) {
             if (!running.get()) return
-            val reader = imageReader ?: return
-
-            val image = runCatching { reader.acquireLatestImage() }.getOrNull()
-            if (image != null) {
-                try {
-                    val freshBitmap = image.toTightBitmap()
-                    if (freshBitmap != null) {
-                        lastBitmap?.recycle()
-                        lastBitmap = freshBitmap
-                        lastFingerprint = freshBitmap.toChatFingerprint()
-                    }
-                } finally {
-                    image.close()
-                }
-            }
+            refreshLatestFrameLocked()
+            if (!manualForce && autoActive) return
 
             val activeBitmap = lastBitmap ?: return
             val activeFingerprint = lastFingerprint ?: return
@@ -310,6 +397,7 @@ class ScreenCaptureSession(
                         CaptureReason.CONTINUOUS_SCROLL_FALLBACK -> "连滑兜底第 ${decision.capturedCount} 屏"
                         CaptureReason.MANUAL_FORCE -> "手动补抓第 ${decision.capturedCount} 屏"
                         CaptureReason.TAIL_FINALIZE -> "补抓尾屏第 ${decision.capturedCount} 屏"
+                        CaptureReason.AUTO_SCROLL -> "自动截第 ${decision.capturedCount} 屏"
                     }
                     onProgress(CaptureProgress(decision.capturedCount, config.maxFramesPerSession, label, true))
                 }

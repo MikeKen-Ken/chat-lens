@@ -10,11 +10,17 @@ import android.media.Image
 import android.media.ImageReader
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
+import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.SystemClock
+import android.util.DisplayMetrics
+import android.view.Display
+import android.view.WindowManager
 import com.chatlens.core.ai.CapturedFrame
+import com.chatlens.core.ai.ImageDetailMode
 import com.chatlens.core.capture.CaptureReason
+import com.chatlens.core.capture.FrameFingerprint
 import com.chatlens.core.capture.SampleDecision
 import com.chatlens.core.capture.ScrollFrameSampler
 import com.chatlens.core.capture.ScrollSamplerConfig
@@ -43,6 +49,7 @@ class ScreenCaptureSession(
     private val context: Context,
     private val scope: CoroutineScope,
     private val config: ScrollSamplerConfig = ScrollSamplerConfig(),
+    private val imageDetailMode: ImageDetailMode = ImageDetailMode.STANDARD,
     private val onProgress: (CaptureProgress) -> Unit,
     private val onStoppedUnexpectedly: (String) -> Unit,
 ) {
@@ -57,46 +64,64 @@ class ScreenCaptureSession(
     private var handlerThread: HandlerThread? = null
     private var probeJob: Job? = null
 
+    // Retain only the latest decoded screen frame in memory so static ticks
+    // (when SurfaceFlinger emits no new frame and acquireLatestImage() returns null)
+    // still advance the settle detector and support manual +1 capture.
+    private var lastBitmap: Bitmap? = null
+    private var lastFingerprint: FrameFingerprint? = null
+
     fun start(resultCode: Int, data: Intent): Boolean {
         if (!running.compareAndSet(false, true)) return false
 
-        val metrics = context.resources.displayMetrics
-        val captureWidth = metrics.widthPixels.coerceAtLeast(360)
-        val captureHeight = metrics.heightPixels.coerceAtLeast(640)
-        val densityDpi = metrics.densityDpi
+        val (captureWidth, captureHeight) = resolvePhysicalScreenSize()
+        val densityDpi = context.resources.displayMetrics.densityDpi
 
         val manager = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-        val mp = manager.getMediaProjection(resultCode, data) ?: run {
+        var mp: MediaProjection? = null
+        var thread: HandlerThread? = null
+        var reader: ImageReader? = null
+        var display: VirtualDisplay? = null
+
+        try {
+            mp = manager.getMediaProjection(resultCode, data) ?: run {
+                running.set(false)
+                return false
+            }
+
+            thread = HandlerThread("ChatLensCapture").apply { start() }
+            val handler = Handler(thread.looper)
+
+            mp.registerCallback(
+                object : MediaProjection.Callback() {
+                    override fun onStop() {
+                        if (running.get()) {
+                            stop()
+                            onStoppedUnexpectedly("系统已结束录屏授权。")
+                        }
+                    }
+                },
+                handler,
+            )
+
+            reader = ImageReader.newInstance(captureWidth, captureHeight, PixelFormat.RGBA_8888, 2)
+            display = mp.createVirtualDisplay(
+                "ChatLensScrollCapture",
+                captureWidth,
+                captureHeight,
+                densityDpi,
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                reader.surface,
+                null,
+                handler,
+            )
+        } catch (_: Throwable) {
+            runCatching { display?.release() }
+            runCatching { reader?.close() }
+            runCatching { mp?.stop() }
+            runCatching { thread?.quitSafely() }
             running.set(false)
             return false
         }
-
-        val thread = HandlerThread("ChatLensCapture").apply { start() }
-        val handler = Handler(thread.looper)
-
-        mp.registerCallback(
-            object : MediaProjection.Callback() {
-                override fun onStop() {
-                    if (running.get()) {
-                        stop()
-                        onStoppedUnexpectedly("系统已结束录屏授权。")
-                    }
-                }
-            },
-            handler,
-        )
-
-        val reader = ImageReader.newInstance(captureWidth, captureHeight, PixelFormat.RGBA_8888, 2)
-        val display = mp.createVirtualDisplay(
-            "ChatLensScrollCapture",
-            captureWidth,
-            captureHeight,
-            densityDpi,
-            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-            reader.surface,
-            null,
-            handler,
-        )
 
         projection = mp
         imageReader = reader
@@ -105,6 +130,7 @@ class ScreenCaptureSession(
 
         sampler.reset()
         capturedFrames.clear()
+        clearCachedFrame()
 
         probeJob = scope.launch(Dispatchers.Default) {
             // Brief warm-up so the system consent dialog fully dismisses before frame 1.
@@ -130,35 +156,96 @@ class ScreenCaptureSession(
         if (!running.compareAndSet(true, false)) return
         probeJob?.cancel()
         probeJob = null
-        runCatching { virtualDisplay?.release() }
-        runCatching { imageReader?.close() }
-        runCatching { projection?.stop() }
-        runCatching { handlerThread?.quitSafely() }
-        virtualDisplay = null
-        imageReader = null
-        projection = null
-        handlerThread = null
+        synchronized(probeLock) {
+            runCatching { virtualDisplay?.release() }
+            runCatching { imageReader?.close() }
+            runCatching { projection?.stop() }
+            runCatching { handlerThread?.quitSafely() }
+            virtualDisplay = null
+            imageReader = null
+            projection = null
+            handlerThread = null
+            lastBitmap?.recycle()
+            lastBitmap = null
+            lastFingerprint = null
+        }
+    }
+
+    private fun clearCachedFrame() {
+        synchronized(probeLock) {
+            lastBitmap?.recycle()
+            lastBitmap = null
+            lastFingerprint = null
+        }
+    }
+
+    private fun resolvePhysicalScreenSize(): Pair<Int, Int> {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val dm = context.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
+            val defaultDisplay = dm.getDisplay(Display.DEFAULT_DISPLAY)
+            val wm = if (defaultDisplay != null) {
+                val windowCtx = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    context.createWindowContext(
+                        defaultDisplay,
+                        WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                        null,
+                    )
+                } else {
+                    context.createDisplayContext(defaultDisplay)
+                        .createWindowContext(WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY, null)
+                }
+                windowCtx.getSystemService(WindowManager::class.java)
+            } else {
+                context.getSystemService(WindowManager::class.java)
+            }
+            if (wm != null) {
+                val bounds = wm.maximumWindowMetrics.bounds
+                return bounds.width().coerceAtLeast(360) to bounds.height().coerceAtLeast(640)
+            }
+        }
+        val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        val realMetrics = DisplayMetrics()
+        @Suppress("DEPRECATION")
+        wm.defaultDisplay.getRealMetrics(realMetrics)
+        return realMetrics.widthPixels.coerceAtLeast(360) to realMetrics.heightPixels.coerceAtLeast(640)
     }
 
     private fun probeOnce(manualForce: Boolean) {
         synchronized(probeLock) {
             if (!running.get()) return
             val reader = imageReader ?: return
-        val image = runCatching { reader.acquireLatestImage() }.getOrNull() ?: return
-        var bitmap: Bitmap? = null
-        try {
-            bitmap = image.toTightBitmap() ?: return
-            val fingerprint = bitmap.toChatFingerprint()
+
+            val image = runCatching { reader.acquireLatestImage() }.getOrNull()
+            if (image != null) {
+                try {
+                    val freshBitmap = image.toTightBitmap()
+                    if (freshBitmap != null) {
+                        lastBitmap?.recycle()
+                        lastBitmap = freshBitmap
+                        lastFingerprint = freshBitmap.toChatFingerprint()
+                    }
+                } finally {
+                    image.close()
+                }
+            }
+
+            val activeBitmap = lastBitmap ?: return
+            val activeFingerprint = lastFingerprint ?: return
+            if (activeBitmap.isRecycled) return
+
             val now = SystemClock.elapsedRealtime()
             val decision = if (manualForce) {
-                sampler.requestManualCapture(fingerprint, now)
+                sampler.requestManualCapture(activeFingerprint, now)
             } else {
-                sampler.onProbe(fingerprint, now)
+                sampler.onProbe(activeFingerprint, now)
             }
 
             when (decision) {
                 is SampleDecision.Capture -> {
-                    val (b64, size) = bitmap.encodeForVisionModel()
+                    val (b64, size) = activeBitmap.encodeForVisionModel(
+                        maxLongEdge = imageDetailMode.maxLongEdge,
+                        jpegQuality = imageDetailMode.jpegQuality,
+                    )
                     capturedFrames.add(
                         CapturedFrame(
                             index = decision.capturedCount,
@@ -170,8 +257,8 @@ class ScreenCaptureSession(
                     )
                     val label = when (decision.reason) {
                         CaptureReason.FIRST_FRAME -> "已采首屏，请上下滑动聊天记录"
-                        CaptureReason.SETTLED_AFTER_SCROLL -> "滑停已抓第 ${decision.capturedCount} 屏"
-                        CaptureReason.CONTINUOUS_SCROLL_FALLBACK -> "连滑兜底已抓第 ${decision.capturedCount} 屏"
+                        CaptureReason.SETTLED_AFTER_SCROLL -> "停顿已抓第 ${decision.capturedCount} 屏"
+                        CaptureReason.CONTINUOUS_SCROLL_FALLBACK -> "连滑兜底第 ${decision.capturedCount} 屏"
                         CaptureReason.MANUAL_FORCE -> "手动补抓第 ${decision.capturedCount} 屏"
                     }
                     onProgress(CaptureProgress(decision.capturedCount, config.maxFramesPerSession, label, true))
@@ -182,7 +269,7 @@ class ScreenCaptureSession(
                         SkipReason.IN_MOTION -> "滑动中，停顿即自动抓帧…"
                         SkipReason.WAIT_SETTLE -> "等待画面稳定…"
                         SkipReason.DUPLICATE_CONTENT -> "已读过该屏，继续滑动即可"
-                        SkipReason.SESSION_FULL -> "已达 ${config.maxFramesPerSession} 屏上限，点击「总结」"
+                        SkipReason.SESSION_FULL -> "已达 ${config.maxFramesPerSession} 屏上限，点「总结」"
                         SkipReason.COOLDOWN -> null
                     }
                     if (hint != null) {
@@ -190,10 +277,6 @@ class ScreenCaptureSession(
                     }
                 }
             }
-        } finally {
-            bitmap?.recycle()
-            image.close()
-        }
         }
     }
 

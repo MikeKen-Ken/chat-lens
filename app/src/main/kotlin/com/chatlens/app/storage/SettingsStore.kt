@@ -5,6 +5,7 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
 import com.chatlens.core.ai.AiProviderConfig
+import com.chatlens.core.ai.ImageDetailMode
 import com.chatlens.core.ai.ProviderPresets
 import com.chatlens.core.capture.ScrollSamplerConfig
 import java.security.KeyStore
@@ -13,6 +14,18 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
+data class ProviderProfile(
+    val presetId: String,
+    val baseUrl: String,
+    val model: String,
+    val apiKey: String,
+)
+
+data class BubbleAnchor(
+    val snapRight: Boolean = false,
+    val yFraction: Float = 0.28f,
+)
+
 data class AppSettings(
     val presetId: String = ProviderPresets.all.first().id,
     val baseUrl: String = ProviderPresets.all.first().baseUrl,
@@ -20,50 +33,128 @@ data class AppSettings(
     val model: String = ProviderPresets.all.first().defaultModel,
     val personaHint: String = "",
     val maxFrames: Int = ScrollSamplerConfig().maxFramesPerSession,
+    val imageDetailMode: ImageDetailMode = ImageDetailMode.STANDARD,
 ) {
     fun toAiProviderConfig(): AiProviderConfig = AiProviderConfig(
         baseUrl = baseUrl,
         apiKey = apiKey,
         model = model,
+        imageDetailMode = imageDetailMode,
     )
 }
 
 /**
- * Local settings store. API keys are encrypted with an Android Keystore AES-GCM key
- * before persisting into private SharedPreferences.
+ * Local settings store. API keys are encrypted with an Android Keystore AES-256-GCM key
+ * before persisting into private SharedPreferences, isolated per provider preset.
  */
 class SettingsStore(context: Context) {
     private val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
     fun load(): AppSettings {
         val defaultPreset = ProviderPresets.all.first()
-        val encryptedKey = prefs.getString(KEY_API_KEY_ENC, null)
-        val decryptedKey = encryptedKey?.let { decrypt(it) }.orEmpty()
+        val activePresetId = prefs.getString(KEY_PRESET_ID, defaultPreset.id) ?: defaultPreset.id
+        val profile = loadProviderProfile(activePresetId, allowLegacyFallback = true)
         return AppSettings(
-            presetId = prefs.getString(KEY_PRESET_ID, defaultPreset.id) ?: defaultPreset.id,
-            baseUrl = prefs.getString(KEY_BASE_URL, defaultPreset.baseUrl) ?: defaultPreset.baseUrl,
-            apiKey = decryptedKey,
-            model = prefs.getString(KEY_MODEL, defaultPreset.defaultModel) ?: defaultPreset.defaultModel,
+            presetId = activePresetId,
+            baseUrl = profile.baseUrl,
+            apiKey = profile.apiKey,
+            model = profile.model,
             personaHint = prefs.getString(KEY_PERSONA, "").orEmpty(),
             maxFrames = prefs.getInt(KEY_MAX_FRAMES, 12).coerceIn(4, 20),
+            imageDetailMode = ImageDetailMode.byId(prefs.getString(KEY_IMAGE_DETAIL_MODE, null)),
         )
     }
 
+    fun loadProviderProfile(
+        presetId: String,
+        allowLegacyFallback: Boolean = false,
+    ): ProviderProfile {
+        val preset = ProviderPresets.byId(presetId)
+        val savedPresetId = prefs.getString(KEY_PRESET_ID, null)
+        val canUseLegacy = allowLegacyFallback || savedPresetId == presetId
+
+        val baseUrl = prefs.getString(providerBaseUrlKey(presetId), null)
+            ?: (if (canUseLegacy) prefs.getString(KEY_BASE_URL, null) else null)
+            ?: preset.baseUrl
+
+        val model = prefs.getString(providerModelKey(presetId), null)
+            ?: (if (canUseLegacy) prefs.getString(KEY_MODEL, null) else null)
+            ?: preset.defaultModel
+
+        val encryptedKey = prefs.getString(providerApiKeyKey(presetId), null)
+            ?: (if (canUseLegacy) prefs.getString(KEY_API_KEY_ENC, null) else null)
+        val decryptedKey = encryptedKey?.let { decrypt(it) }.orEmpty()
+
+        return ProviderProfile(
+            presetId = presetId,
+            baseUrl = baseUrl,
+            model = model,
+            apiKey = decryptedKey,
+        )
+    }
+
+    fun configuredProviderIds(): Set<String> {
+        val savedActiveId = prefs.getString(KEY_PRESET_ID, null)
+        val hasLegacyKey = !prefs.getString(KEY_API_KEY_ENC, null).isNullOrBlank()
+        return ProviderPresets.all.mapNotNull { preset ->
+            val hasPerProvider = !prefs.getString(providerApiKeyKey(preset.id), null).isNullOrBlank()
+            val hasLegacyForThis = hasLegacyKey && savedActiveId == preset.id
+            if (hasPerProvider || hasLegacyForThis) preset.id else null
+        }.toSet()
+    }
+
     fun save(settings: AppSettings) {
+        val trimmedBaseUrl = settings.baseUrl.trim()
+        val trimmedModel = settings.model.trim()
+        val trimmedKey = settings.apiKey.trim()
+
         val editor = prefs.edit()
             .putString(KEY_PRESET_ID, settings.presetId)
-            .putString(KEY_BASE_URL, settings.baseUrl.trim())
-            .putString(KEY_MODEL, settings.model.trim())
+            .putString(KEY_BASE_URL, trimmedBaseUrl)
+            .putString(KEY_MODEL, trimmedModel)
+            .putString(providerBaseUrlKey(settings.presetId), trimmedBaseUrl)
+            .putString(providerModelKey(settings.presetId), trimmedModel)
             .putString(KEY_PERSONA, settings.personaHint.trim())
             .putInt(KEY_MAX_FRAMES, settings.maxFrames.coerceIn(4, 20))
+            .putString(KEY_IMAGE_DETAIL_MODE, settings.imageDetailMode.id)
 
-        if (settings.apiKey.isBlank()) {
+        if (trimmedKey.isBlank()) {
             editor.remove(KEY_API_KEY_ENC)
+            editor.remove(providerApiKeyKey(settings.presetId))
         } else {
-            editor.putString(KEY_API_KEY_ENC, encrypt(settings.apiKey.trim()))
+            val encrypted = encrypt(trimmedKey)
+            editor.putString(KEY_API_KEY_ENC, encrypted)
+            editor.putString(providerApiKeyKey(settings.presetId), encrypted)
         }
         editor.apply()
     }
+
+    fun savePersonaHint(personaHint: String) {
+        prefs.edit().putString(KEY_PERSONA, personaHint.trim()).apply()
+    }
+
+    fun saveCapturePrefs(maxFrames: Int, imageDetailMode: ImageDetailMode) {
+        prefs.edit()
+            .putInt(KEY_MAX_FRAMES, maxFrames.coerceIn(4, 20))
+            .putString(KEY_IMAGE_DETAIL_MODE, imageDetailMode.id)
+            .apply()
+    }
+
+    fun loadBubbleAnchor(): BubbleAnchor = BubbleAnchor(
+        snapRight = prefs.getBoolean(KEY_BUBBLE_SNAP_RIGHT, false),
+        yFraction = prefs.getFloat(KEY_BUBBLE_Y_FRACTION, 0.28f).coerceIn(0.05f, 0.85f),
+    )
+
+    fun saveBubbleAnchor(anchor: BubbleAnchor) {
+        prefs.edit()
+            .putBoolean(KEY_BUBBLE_SNAP_RIGHT, anchor.snapRight)
+            .putFloat(KEY_BUBBLE_Y_FRACTION, anchor.yFraction.coerceIn(0.05f, 0.85f))
+            .apply()
+    }
+
+    private fun providerBaseUrlKey(presetId: String) = "${KEY_PROVIDER_BASE_URL_PREFIX}$presetId"
+    private fun providerModelKey(presetId: String) = "${KEY_PROVIDER_MODEL_PREFIX}$presetId"
+    private fun providerApiKeyKey(presetId: String) = "${KEY_PROVIDER_API_KEY_ENC_PREFIX}$presetId"
 
     private fun getOrCreateKey(): SecretKey {
         val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
@@ -113,6 +204,14 @@ class SettingsStore(context: Context) {
         private const val KEY_MODEL = "model"
         private const val KEY_PERSONA = "persona_hint"
         private const val KEY_MAX_FRAMES = "max_frames"
+        private const val KEY_IMAGE_DETAIL_MODE = "image_detail_mode"
+
+        private const val KEY_PROVIDER_BASE_URL_PREFIX = "provider_base_url_"
+        private const val KEY_PROVIDER_MODEL_PREFIX = "provider_model_"
+        private const val KEY_PROVIDER_API_KEY_ENC_PREFIX = "provider_api_key_enc_"
+
+        private const val KEY_BUBBLE_SNAP_RIGHT = "bubble_snap_right"
+        private const val KEY_BUBBLE_Y_FRACTION = "bubble_y_fraction"
 
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"
         private const val KEY_ALIAS = "chatlens_api_key_aes"

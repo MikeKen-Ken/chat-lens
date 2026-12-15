@@ -4,6 +4,7 @@ import kotlinx.coroutines.test.runTest
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 
@@ -49,6 +50,41 @@ class AiClientAndParserTest {
     }
 
     @Test
+    fun includesOpenAiAndMajorVisionPresets() {
+        val ids = ProviderPresets.all.map { it.id }
+        assertTrue("openai" in ids)
+        assertTrue("qwen" in ids)
+        assertTrue("gemini" in ids)
+        assertTrue("doubao" in ids)
+        assertTrue("zhipu" in ids)
+        assertTrue("moonshot" in ids)
+        assertTrue("siliconflow" in ids)
+        assertTrue("openrouter" in ids)
+        assertTrue("custom" in ids)
+
+        val openai = ProviderPresets.byId("openai")
+        assertEquals("https://api.openai.com/v1", openai.baseUrl)
+        assertTrue(openai.recommendedModels.isNotEmpty())
+    }
+
+    @Test
+    fun omitsTemperatureForFixedTemperatureReasoningModels() {
+        val client = OpenAiVisionClient()
+        val req = AnalysisRequest(frames = listOf(CapturedFrame(1, 0L, "AAAA", 720, 1280)))
+
+        val standardPayload = client.buildRequestPayload("gpt-4.1-mini", req, ImageDetailMode.STANDARD)
+        assertTrue(standardPayload.containsKey("temperature"))
+        assertTrue(standardPayload.toString().contains("\"detail\":\"auto\""))
+
+        val reasoningPayload = client.buildRequestPayload("openai/o4-mini", req, ImageDetailMode.HIGH)
+        assertFalse(reasoningPayload.containsKey("temperature"))
+        assertTrue(reasoningPayload.toString().contains("\"detail\":\"high\""))
+
+        val gpt5Payload = client.buildRequestPayload("gpt-5-mini", req, ImageDetailMode.STANDARD)
+        assertFalse(gpt5Payload.containsKey("temperature"))
+    }
+
+    @Test
     fun sendsMultimodalFramesToOpenAiCompatibleEndpoint() = runTest {
         val server = MockWebServer()
         server.enqueue(
@@ -75,7 +111,8 @@ class AiClientAndParserTest {
             val config = AiProviderConfig(
                 baseUrl = server.url("/v1").toString(),
                 apiKey = "test-key",
-                model = "qwen-vl-max",
+                model = "gpt-4.1-mini",
+                imageDetailMode = ImageDetailMode.HIGH,
             )
             val request = AnalysisRequest(
                 frames = listOf(
@@ -98,8 +135,70 @@ class AiClientAndParserTest {
             assertTrue(body.contains("data:image/jpeg;base64,AAAA"))
             assertTrue(body.contains("data:image/jpeg;base64,BBBB"))
             assertTrue(body.contains("语气轻松一点"))
+            assertTrue(body.contains("\"detail\":\"high\""))
         } finally {
             server.shutdown()
         }
+    }
+
+    @Test
+    fun testsConnectionAndFormatsApiErrorsCleanly() = runTest {
+        val server = MockWebServer()
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "application/json")
+                .setBody("""{"model":"gpt-4.1-mini","choices":[{"message":{"content":"OK"}}]}"""),
+        )
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(401)
+                .setHeader("Content-Type", "application/json")
+                .setBody("""{"error":{"message":"Incorrect API key provided"}}"""),
+        )
+        server.start()
+        try {
+            val client = OpenAiVisionClient()
+            val config = AiProviderConfig(
+                baseUrl = server.url("/v1").toString(),
+                apiKey = "sk-test",
+                model = "gpt-4.1-mini",
+            )
+
+            val ok = client.testConnection(config)
+            assertTrue(ok.isSuccess)
+            assertEquals("gpt-4.1-mini", ok.getOrThrow().modelEcho)
+            assertTrue(ok.getOrThrow().latencyMs >= 1L)
+
+            val fail = client.testConnection(config)
+            assertTrue(fail.isFailure)
+            val msg = fail.exceptionOrNull()?.message.orEmpty()
+            assertTrue(msg.contains("HTTP 401"))
+            assertTrue(msg.contains("Incorrect API key provided"))
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun returnsFailureInsteadOfThrowingOnInvalidUrlOrApiKeyCharacters() = runTest {
+        val client = OpenAiVisionClient()
+        val missingScheme = client.testConnection(
+            AiProviderConfig(baseUrl = "api.openai.com/v1", apiKey = "sk-valid", model = "gpt-4.1-mini"),
+        )
+        assertTrue(missingScheme.isFailure)
+        assertTrue(missingScheme.exceptionOrNull()?.message.orEmpty().contains("http"))
+
+        val badKey = client.testConnection(
+            AiProviderConfig(baseUrl = "https://api.openai.com/v1", apiKey = "sk-中文\nkey", model = "gpt-4.1-mini"),
+        )
+        assertTrue(badKey.isFailure)
+        assertTrue(badKey.exceptionOrNull()?.message.orEmpty().contains("API Key"))
+
+        val invalidUrlInAnalyze = client.analyze(
+            AiProviderConfig(baseUrl = "https://bad host/v1", apiKey = "sk-valid", model = "gpt-4.1-mini"),
+            AnalysisRequest(frames = listOf(CapturedFrame(1, 0L, "AAAA", 720, 1280))),
+        )
+        assertTrue(invalidUrlInAnalyze.isFailure)
     }
 }

@@ -13,8 +13,10 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.Color
 import android.graphics.PixelFormat
+import android.graphics.Rect
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.hardware.display.DisplayManager
 import android.os.Build
 import android.os.IBinder
 import android.os.VibrationEffect
@@ -22,12 +24,16 @@ import android.os.Vibrator
 import android.os.VibratorManager
 import android.provider.Settings
 import android.text.InputType
+import android.util.DisplayMetrics
 import android.util.TypedValue
+import android.view.Display
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
+import android.view.WindowInsets
 import android.view.WindowManager
 import android.widget.EditText
+import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -38,23 +44,28 @@ import com.chatlens.app.R
 import com.chatlens.app.capture.CaptureProgress
 import com.chatlens.app.capture.ProjectionConsentActivity
 import com.chatlens.app.capture.ScreenCaptureSession
+import com.chatlens.app.storage.BubbleAnchor
 import com.chatlens.app.storage.SettingsStore
 import com.chatlens.core.ai.AnalysisRequest
 import com.chatlens.core.ai.CapturedFrame
 import com.chatlens.core.ai.ChatAnalysisResult
+import com.chatlens.core.ai.ChatPresets
 import com.chatlens.core.ai.OpenAiVisionClient
 import com.chatlens.core.capture.ScrollSamplerConfig
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.abs
 
 /**
  * Foreground service hosting the non-intrusive floating bubble, manual-scroll capture pill,
- * and result overlay sheet with one-tap clipboard copy.
+ * loading/retry indicator, and result overlay sheet with one-tap clipboard copy.
  */
 class FloatingAssistantService : Service() {
 
@@ -67,17 +78,18 @@ class FloatingAssistantService : Service() {
     private var currentView: View? = null
     private var currentParams: WindowManager.LayoutParams? = null
     private var captureSession: ScreenCaptureSession? = null
+    private var analyzeJob: Job? = null
+    private var idleDimJob: Job? = null
+
     private var lastFrames: List<CapturedFrame> = emptyList()
+    private var lastExtraInstruction: String = ""
 
     private var pillCountView: TextView? = null
     private var pillHintView: TextView? = null
 
-    private var bubbleX = 24
-    private var bubbleY = 320
-
     override fun onCreate() {
         super.onCreate()
-        windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        windowManager = resolveVisualWindowManager()
         settingsStore = SettingsStore(this)
         ensureNotificationChannel()
     }
@@ -91,8 +103,9 @@ class FloatingAssistantService : Service() {
 
         when (intent?.action) {
             ACTION_STOP -> {
+                cancelAnalysis()
                 stopCaptureSession()
-                lastFrames = emptyList()
+                clearMemoryFrames()
                 removeOverlay()
                 stopSelf()
                 return START_NOT_STICKY
@@ -128,9 +141,10 @@ class FloatingAssistantService : Service() {
     }
 
     override fun onDestroy() {
+        cancelAnalysis()
         stopCaptureSession()
         removeOverlay()
-        lastFrames = emptyList()
+        clearMemoryFrames()
         serviceScope.cancel()
         super.onDestroy()
     }
@@ -138,8 +152,9 @@ class FloatingAssistantService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     private fun startManualScrollCapture(resultCode: Int, data: Intent) {
+        cancelAnalysis()
         stopCaptureSession()
-        lastFrames = emptyList()
+        clearMemoryFrames()
         showCapturingPill()
 
         val settings = settingsStore.load()
@@ -148,11 +163,14 @@ class FloatingAssistantService : Service() {
             context = this,
             scope = serviceScope,
             config = samplerConfig,
+            imageDetailMode = settings.imageDetailMode,
             onProgress = { progress ->
                 serviceScope.launch { updateCapturingPill(progress) }
             },
             onStoppedUnexpectedly = { reason ->
                 serviceScope.launch {
+                    stopCaptureSession()
+                    clearMemoryFrames()
                     Toast.makeText(this@FloatingAssistantService, reason, Toast.LENGTH_SHORT).show()
                     promoteForeground(capturing = false)
                     showIdleBubble()
@@ -179,42 +197,53 @@ class FloatingAssistantService : Service() {
         }
 
         lastFrames = frames
+        lastExtraInstruction = extraInstruction
+
         val settings = settingsStore.load()
         if (settings.apiKey.isBlank()) {
-            Toast.makeText(this, "请先在主界面配置 AI API Key", Toast.LENGTH_LONG).show()
-            showIdleBubble()
+            showRetryCard("尚未配置 API Key，请先在主界面填好对应服务商的 Key 后点「重试」。")
             return
         }
 
+        cancelAnalysis()
         showLoadingPill("正在阅读 ${frames.size} 屏对话…")
-        serviceScope.launch {
-            val result = withContext(Dispatchers.IO) {
-                aiClient.analyze(
-                    config = settings.toAiProviderConfig(),
-                    request = AnalysisRequest(
-                        frames = frames,
-                        userInstruction = extraInstruction,
-                        personaHint = settings.personaHint,
-                    ),
+        analyzeJob = serviceScope.launch {
+            try {
+                val result = withContext(Dispatchers.IO) {
+                    aiClient.analyze(
+                        config = settings.toAiProviderConfig(),
+                        request = AnalysisRequest(
+                            frames = frames,
+                            userInstruction = extraInstruction,
+                            personaHint = settings.personaHint,
+                        ),
+                    )
+                }
+                result.fold(
+                    onSuccess = { analysis -> showResultSheet(analysis, frames.size) },
+                    onFailure = { err ->
+                        showRetryCard(err.message ?: "AI 总结失败，请检查网络或模型配置")
+                    },
                 )
+            } catch (_: CancellationException) {
+                // User explicitly cancelled the request.
             }
-            result.fold(
-                onSuccess = { analysis -> showResultSheet(analysis, frames.size) },
-                onFailure = { err ->
-                    Toast.makeText(
-                        this@FloatingAssistantService,
-                        err.message ?: "AI 总结失败",
-                        Toast.LENGTH_LONG,
-                    ).show()
-                    showIdleBubble()
-                },
-            )
         }
+    }
+
+    private fun cancelAnalysis() {
+        analyzeJob?.cancel()
+        analyzeJob = null
     }
 
     private fun stopCaptureSession() {
         captureSession?.stop()
         captureSession = null
+    }
+
+    private fun clearMemoryFrames() {
+        lastFrames = emptyList()
+        lastExtraInstruction = ""
     }
 
     // region Overlay Views
@@ -228,23 +257,64 @@ class FloatingAssistantService : Service() {
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
             setPadding(dp(14), dp(10), dp(14), dp(10))
-            background = roundedBg(Color.parseColor("#E64F5BD5"), dp(22).toFloat(), Color.parseColor("#44FFFFFF"))
+            background = roundedBg(Color.parseColor("#E64B57D1"), dp(22).toFloat(), Color.parseColor("#55FFFFFF"))
             elevation = dp(6).toFloat()
+        }
+
+        val (screenW, screenH) = resolveScreenSize()
+        val safeInsets = resolveSafeInsets()
+        val anchor = settingsStore.loadBubbleAnchor()
+        val minY = safeInsets.top + dp(10)
+        val maxY = (screenH - safeInsets.bottom - dp(58)).coerceAtLeast(minY)
+        val initialY = (minY + (maxY - minY) * anchor.yFraction).toInt().coerceIn(minY, maxY)
+        val estimatedWidth = dp(60)
+        val initialX = if (anchor.snapRight) {
+            (screenW - estimatedWidth - dp(10)).coerceAtLeast(dp(10))
+        } else {
+            dp(10)
         }
 
         val params = baseOverlayParams(focusable = false).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = bubbleX
-            y = bubbleY
+            x = initialX
+            y = initialY
         }
 
         attachDragAndClick(
             view = bubble,
             params = params,
+            snapToEdge = true,
+            onTouchActive = { wakeBubbleAlpha(bubble) },
+            onTouchIdle = { scheduleBubbleDim(bubble) },
             onClick = { launchProjectionConsent() },
         )
 
         addOverlay(bubble, params)
+        // Re-align exact right edge after first layout pass so bubble never clips off-screen.
+        if (anchor.snapRight) {
+            bubble.post {
+                val (sw, _) = resolveScreenSize()
+                params.x = (sw - bubble.width - dp(10)).coerceAtLeast(dp(10))
+                runCatching { windowManager.updateViewLayout(bubble, params) }
+            }
+        }
+        scheduleBubbleDim(bubble)
+    }
+
+    private fun wakeBubbleAlpha(view: View) {
+        idleDimJob?.cancel()
+        view.animate().cancel()
+        view.alpha = 1f
+    }
+
+    private fun scheduleBubbleDim(view: View) {
+        idleDimJob?.cancel()
+        idleDimJob = serviceScope.launch {
+            delay(3500L)
+            if (currentView === view) {
+                view.animate().alpha(0.55f).setDuration(260L).start()
+            }
+        }
     }
 
     private fun showCapturingPill() {
@@ -252,8 +322,8 @@ class FloatingAssistantService : Service() {
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(10), dp(6), dp(10), dp(6))
-            background = roundedBg(Color.parseColor("#EB1B1E2B"), dp(24).toFloat(), Color.parseColor("#664F5BD5"))
+            setPadding(dp(10), dp(7), dp(10), dp(7))
+            background = roundedBg(Color.parseColor("#EB181C28"), dp(24).toFloat(), Color.parseColor("#664B57D1"))
             elevation = dp(8).toFloat()
         }
 
@@ -263,7 +333,7 @@ class FloatingAssistantService : Service() {
         }
         val countTv = TextView(this).apply {
             text = "● 已采 0 屏"
-            setTextColor(Color.parseColor("#22B07D"))
+            setTextColor(Color.parseColor("#22C58B"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
             typeface = Typeface.DEFAULT_BOLD
         }
@@ -276,15 +346,15 @@ class FloatingAssistantService : Service() {
         statusCol.addView(countTv)
         statusCol.addView(hintTv)
 
-        val summarizeBtn = makePillButton("总结", Color.parseColor("#4F5BD5"), Color.WHITE) {
+        val summarizeBtn = makePillButton("总结", Color.parseColor("#4B57D1"), Color.WHITE) {
             finishCaptureAndAnalyze()
         }
-        val manualBtn = makePillButton("+1", Color.parseColor("#2E344A"), Color.WHITE) {
+        val manualBtn = makePillButton("+1", Color.parseColor("#2A3044"), Color.WHITE) {
             captureSession?.captureManualNow()
         }
-        val cancelBtn = makePillButton("✕", Color.parseColor("#3B2A32"), Color.parseColor("#FF8A9A")) {
+        val cancelBtn = makePillButton("✕", Color.parseColor("#3B2830"), Color.parseColor("#FF8A9A")) {
             stopCaptureSession()
-            lastFrames = emptyList()
+            clearMemoryFrames()
             promoteForeground(capturing = false)
             showIdleBubble()
         }
@@ -299,12 +369,18 @@ class FloatingAssistantService : Service() {
         pillCountView = countTv
         pillHintView = hintTv
 
+        val safeInsets = resolveSafeInsets()
         val params = baseOverlayParams(focusable = false).apply {
             gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-            y = dp(46)
+            y = safeInsets.top + dp(10)
         }
 
-        attachDragAndClick(container, params, persistPosition = false, onClick = {})
+        attachDragAndClick(
+            view = container,
+            params = params,
+            snapToEdge = false,
+            onClick = {},
+        )
         addOverlay(container, params)
     }
 
@@ -318,18 +394,88 @@ class FloatingAssistantService : Service() {
 
     private fun showLoadingPill(message: String) {
         removeOverlay()
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(14), dp(8), dp(10), dp(8))
+            background = roundedBg(Color.parseColor("#EB181C28"), dp(24).toFloat(), Color.parseColor("#664B57D1"))
+            elevation = dp(8).toFloat()
+        }
         val label = TextView(this).apply {
             text = "⏳ $message"
             setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            setPadding(dp(16), dp(10), dp(16), dp(10))
-            background = roundedBg(Color.parseColor("#EB1B1E2B"), dp(22).toFloat(), Color.parseColor("#664F5BD5"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setPadding(0, 0, dp(10), 0)
         }
+        val cancelBtn = makePillButton("取消", Color.parseColor("#3B2830"), Color.parseColor("#FF8A9A")) {
+            cancelAnalysis()
+            if (lastFrames.isNotEmpty()) {
+                showRetryCard("已取消本次分析，你可以点击「重试」或「关闭并清空」。")
+            } else {
+                showIdleBubble()
+            }
+        }
+        container.addView(label)
+        container.addView(cancelBtn)
+
+        val safeInsets = resolveSafeInsets()
         val params = baseOverlayParams(focusable = false).apply {
             gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-            y = dp(60)
+            y = safeInsets.top + dp(10)
         }
-        addOverlay(label, params)
+        addOverlay(container, params)
+    }
+
+    private fun showRetryCard(errorMessage: String) {
+        removeOverlay()
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(14), dp(14), dp(14))
+            background = roundedBg(Color.parseColor("#FA181C28"), dp(18).toFloat(), Color.parseColor("#77DC4C4C"))
+            elevation = dp(10).toFloat()
+        }
+
+        val title = TextView(this).apply {
+            text = "分析未完成（已保留 ${lastFrames.size} 屏画面）"
+            setTextColor(Color.parseColor("#FF9AA6"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            typeface = Typeface.DEFAULT_BOLD
+        }
+        val detail = TextView(this).apply {
+            text = errorMessage
+            setTextColor(Color.parseColor("#DCE2F2"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setPadding(0, dp(6), 0, dp(12))
+            maxLines = 4
+        }
+
+        val actions = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+        }
+        val dismissBtn = makePillButton("关闭并清空", Color.parseColor("#2A3044"), Color.parseColor("#CBD2E0")) {
+            clearMemoryFrames()
+            showIdleBubble()
+        }
+        val retryBtn = makePillButton("重试分析", Color.parseColor("#4B57D1"), Color.WHITE) {
+            finishCaptureAndAnalyze(extraInstruction = lastExtraInstruction)
+        }
+        actions.addView(dismissBtn)
+        actions.addView(space(dp(8)))
+        actions.addView(retryBtn)
+
+        root.addView(title)
+        root.addView(detail)
+        root.addView(actions)
+
+        val (screenW, _) = resolveScreenSize()
+        val safeInsets = resolveSafeInsets()
+        val params = baseOverlayParams(focusable = false).apply {
+            width = (screenW * 0.90f).toInt()
+            gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            y = safeInsets.bottom + dp(16)
+        }
+        addOverlay(root, params)
     }
 
     private fun showResultSheet(result: ChatAnalysisResult, frameCount: Int) {
@@ -337,7 +483,7 @@ class FloatingAssistantService : Service() {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(14), dp(14), dp(14), dp(14))
-            background = roundedBg(Color.parseColor("#FA1B1E2B"), dp(18).toFloat(), Color.parseColor("#554F5BD5"))
+            background = roundedBg(Color.parseColor("#FA181C28"), dp(18).toFloat(), Color.parseColor("#554B57D1"))
             elevation = dp(10).toFloat()
         }
 
@@ -347,25 +493,28 @@ class FloatingAssistantService : Service() {
             gravity = Gravity.CENTER_VERTICAL
         }
         val title = TextView(this).apply {
-            text = "屏语总结（基于 $frameCount 屏）"
+            text = "屏语总结 · $frameCount 屏"
             setTextColor(Color.WHITE)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
             typeface = Typeface.DEFAULT_BOLD
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
-        val closeBtn = makePillButton("收起并清空", Color.parseColor("#2E344A"), Color.parseColor("#CBD2E0")) {
-            lastFrames = emptyList()
+        val closeBtn = makePillButton("收起并清空", Color.parseColor("#2A3044"), Color.parseColor("#CBD2E0")) {
+            clearMemoryFrames()
             showIdleBubble()
         }
         header.addView(title)
         header.addView(closeBtn)
         root.addView(header)
 
-        // Scrollable content area
+        // Scrollable content area (respects safe screen height so it never hits status bar)
+        val (screenW, screenH) = resolveScreenSize()
+        val safeInsets = resolveSafeInsets()
+        val usableHeight = (screenH - safeInsets.top - safeInsets.bottom).coerceAtLeast(dp(360))
         val scroll = ScrollView(this).apply {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
-                (resources.displayMetrics.heightPixels * 0.48f).toInt(),
+                (usableHeight * 0.48f).toInt(),
             ).apply {
                 topMargin = dp(10)
             }
@@ -383,7 +532,7 @@ class FloatingAssistantService : Service() {
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
                 setLineSpacing(dp(3).toFloat(), 1f)
                 setPadding(dp(10), dp(8), dp(10), dp(8))
-                background = roundedBg(Color.parseColor("#262B3E"), dp(10).toFloat())
+                background = roundedBg(Color.parseColor("#23283B"), dp(10).toFloat())
             },
         )
 
@@ -397,34 +546,39 @@ class FloatingAssistantService : Service() {
         }
 
         if (result.replies.isNotEmpty()) {
-            body.addView(sectionLabel("建议回复（点击卡片一键复制）"))
+            body.addView(sectionLabel("建议回复（点卡片复制，不关闭面板）"))
+            val cardViews = mutableListOf<Pair<LinearLayout, TextView>>()
             for (reply in result.replies) {
                 val card = LinearLayout(this).apply {
                     orientation = LinearLayout.VERTICAL
                     setPadding(dp(12), dp(10), dp(12), dp(10))
-                    background = roundedBg(Color.parseColor("#262D47"), dp(12).toFloat(), Color.parseColor("#554F5BD5"))
+                    background = roundedBg(Color.parseColor("#242B45"), dp(12).toFloat(), Color.parseColor("#554B57D1"))
                     layoutParams = LinearLayout.LayoutParams(
                         LinearLayout.LayoutParams.MATCH_PARENT,
                         LinearLayout.LayoutParams.WRAP_CONTENT,
                     ).apply { bottomMargin = dp(8) }
-                    setOnClickListener {
-                        copyToClipboard(reply.text)
-                        Toast.makeText(
-                            this@FloatingAssistantService,
-                            "已复制「${reply.style}」回复，可直接粘贴发送",
-                            Toast.LENGTH_SHORT,
-                        ).show()
-                        lastFrames = emptyList()
-                        showIdleBubble()
-                    }
+                }
+                val topRow = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
                 }
                 val styleRow = TextView(this).apply {
                     val intentSuffix = if (reply.intent.isNotBlank()) " · ${reply.intent}" else ""
                     text = "${reply.style}$intentSuffix"
-                    setTextColor(Color.parseColor("#8FA0FF"))
+                    setTextColor(Color.parseColor("#95A4FF"))
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
                     typeface = Typeface.DEFAULT_BOLD
+                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
                 }
+                val copyBadge = TextView(this).apply {
+                    text = "复制"
+                    setTextColor(Color.parseColor("#9AA3BA"))
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                    typeface = Typeface.DEFAULT_BOLD
+                }
+                topRow.addView(styleRow)
+                topRow.addView(copyBadge)
+
                 val replyText = TextView(this).apply {
                     text = reply.text
                     setTextColor(Color.WHITE)
@@ -432,8 +586,35 @@ class FloatingAssistantService : Service() {
                     setPadding(0, dp(4), 0, 0)
                     setLineSpacing(dp(2).toFloat(), 1f)
                 }
-                card.addView(styleRow)
+                card.addView(topRow)
                 card.addView(replyText)
+                cardViews += card to copyBadge
+
+                card.setOnClickListener {
+                    copyToClipboard(reply.text)
+                    vibrateSubtleTick()
+                    for ((otherCard, otherBadge) in cardViews) {
+                        otherCard.background = roundedBg(
+                            Color.parseColor("#242B45"),
+                            dp(12).toFloat(),
+                            Color.parseColor("#554B57D1"),
+                        )
+                        otherBadge.text = "复制"
+                        otherBadge.setTextColor(Color.parseColor("#9AA3BA"))
+                    }
+                    card.background = roundedBg(
+                        Color.parseColor("#1D3435"),
+                        dp(12).toFloat(),
+                        Color.parseColor("#22C58B"),
+                    )
+                    copyBadge.text = "✓ 已复制"
+                    copyBadge.setTextColor(Color.parseColor("#22C58B"))
+                    Toast.makeText(
+                        this@FloatingAssistantService,
+                        "已复制「${reply.style}」回复，可直接粘贴",
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                }
                 body.addView(card)
             }
         }
@@ -441,26 +622,50 @@ class FloatingAssistantService : Service() {
         scroll.addView(body)
         root.addView(scroll)
 
-        // Refine bar (re-runs on cached frames without scrolling again!)
+        // One-tap horizontal quick-refine pills (single clean row)
+        val quickScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(10) }
+        }
+        val quickRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        for ((index, pair) in ChatPresets.quickRefineOptions.withIndex()) {
+            val (label, prompt) = pair
+            if (index > 0) quickRow.addView(space(dp(6)))
+            quickRow.addView(
+                makePillButton(label, Color.parseColor("#262D45"), Color.parseColor("#CBD6FF")) {
+                    finishCaptureAndAnalyze(extraInstruction = prompt)
+                },
+            )
+        }
+        quickScroll.addView(quickRow)
+        root.addView(quickScroll)
+
+        // Custom refine input row (re-runs on cached frames without re-scrolling)
         val refineRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = dp(10) }
+            ).apply { topMargin = dp(8) }
         }
         val refineInput = EditText(this).apply {
-            hint = "补充要求，如：婉拒 / 约明天下午"
+            hint = "自定义要求，如：约明天下午 3 点"
             setHintTextColor(Color.parseColor("#8B92A6"))
             setTextColor(Color.WHITE)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             inputType = InputType.TYPE_CLASS_TEXT
             setPadding(dp(10), dp(8), dp(10), dp(8))
-            background = roundedBg(Color.parseColor("#262B3E"), dp(10).toFloat())
+            background = roundedBg(Color.parseColor("#23283B"), dp(10).toFloat())
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
-        val refineBtn = makePillButton("重写", Color.parseColor("#4F5BD5"), Color.WHITE) {
+        val refineBtn = makePillButton("重写", Color.parseColor("#4B57D1"), Color.WHITE) {
             val instruction = refineInput.text.toString().trim()
             if (instruction.isNotEmpty()) {
                 finishCaptureAndAnalyze(extraInstruction = instruction)
@@ -471,11 +676,10 @@ class FloatingAssistantService : Service() {
         refineRow.addView(refineBtn)
         root.addView(refineRow)
 
-        val widthPx = (resources.displayMetrics.widthPixels * 0.92f).toInt()
         val params = baseOverlayParams(focusable = true).apply {
-            width = widthPx
+            width = (screenW * 0.92f).toInt()
             gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-            y = dp(24)
+            y = safeInsets.bottom + dp(12)
             softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
         }
         addOverlay(root, params)
@@ -488,6 +692,53 @@ class FloatingAssistantService : Service() {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION)
         }
         startActivity(intent)
+    }
+
+    private fun resolveVisualWindowManager(): WindowManager {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val dm = getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
+            val defaultDisplay = dm.getDisplay(Display.DEFAULT_DISPLAY)
+            if (defaultDisplay != null) {
+                val windowCtx = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    createWindowContext(
+                        defaultDisplay,
+                        WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                        null,
+                    )
+                } else {
+                    createDisplayContext(defaultDisplay)
+                        .createWindowContext(WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY, null)
+                }
+                windowCtx.getSystemService(WindowManager::class.java)?.let { return it }
+            }
+        }
+        return getSystemService(Context.WINDOW_SERVICE) as WindowManager
+    }
+
+    private fun resolveScreenSize(): Pair<Int, Int> {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val bounds = windowManager.currentWindowMetrics.bounds
+            bounds.width().coerceAtLeast(360) to bounds.height().coerceAtLeast(640)
+        } else {
+            val metrics = DisplayMetrics()
+            @Suppress("DEPRECATION")
+            windowManager.defaultDisplay.getRealMetrics(metrics)
+            metrics.widthPixels.coerceAtLeast(360) to metrics.heightPixels.coerceAtLeast(640)
+        }
+    }
+
+    private fun resolveSafeInsets(): Rect {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val insets = windowManager.currentWindowMetrics.windowInsets.getInsetsIgnoringVisibility(
+                WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout(),
+            )
+            return Rect(insets.left, insets.top, insets.right, insets.bottom)
+        }
+        val statusResId = resources.getIdentifier("status_bar_height", "dimen", "android")
+        val navResId = resources.getIdentifier("navigation_bar_height", "dimen", "android")
+        val top = if (statusResId > 0) resources.getDimensionPixelSize(statusResId) else dp(28)
+        val bottom = if (navResId > 0) resources.getDimensionPixelSize(navResId) else dp(16)
+        return Rect(0, top, 0, bottom)
     }
 
     private fun baseOverlayParams(focusable: Boolean): WindowManager.LayoutParams {
@@ -504,13 +755,21 @@ class FloatingAssistantService : Service() {
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             baseFlags,
             PixelFormat.TRANSLUCENT,
-        )
+        ).apply {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                // We explicitly clamp overlay coordinates using resolveSafeInsets()
+                // so disable automatic system-bar inset shifting to avoid double offsets.
+                fitInsetsTypes = 0
+            }
+        }
     }
 
     private fun attachDragAndClick(
         view: View,
         params: WindowManager.LayoutParams,
-        persistPosition: Boolean = true,
+        snapToEdge: Boolean,
+        onTouchActive: () -> Unit = {},
+        onTouchIdle: () -> Unit = {},
         onClick: () -> Unit,
     ) {
         var initialX = 0
@@ -520,9 +779,17 @@ class FloatingAssistantService : Service() {
         var moved = false
         val slop = dp(8)
 
-        view.setOnTouchListener { _, event ->
+        view.setOnTouchListener { v, event ->
+            val (screenW, screenH) = resolveScreenSize()
+            val safeInsets = resolveSafeInsets()
+            val viewW = v.width.coerceAtLeast(dp(56))
+            val viewH = v.height.coerceAtLeast(dp(40))
+            val minY = safeInsets.top + dp(6)
+            val maxY = (screenH - safeInsets.bottom - viewH - dp(6)).coerceAtLeast(minY)
+
             when (event.action) {
                 MotionEvent.ACTION_DOWN -> {
+                    onTouchActive()
                     initialX = params.x
                     initialY = params.y
                     downRawX = event.rawX
@@ -536,19 +803,41 @@ class FloatingAssistantService : Service() {
                     val dy = (event.rawY - downRawY).toInt()
                     if (abs(dx) > slop || abs(dy) > slop) moved = true
                     if (moved) {
-                        params.x = initialX + dx
-                        params.y = initialY + dy
-                        if (persistPosition) {
-                            bubbleX = params.x
-                            bubbleY = params.y
+                        val isCenteredX = (params.gravity and Gravity.HORIZONTAL_GRAVITY_MASK) == Gravity.CENTER_HORIZONTAL
+                        val clampedX = if (isCenteredX) {
+                            val maxHalfOffset = ((screenW - viewW) / 2 - dp(6)).coerceAtLeast(0)
+                            (initialX + dx).coerceIn(-maxHalfOffset, maxHalfOffset)
+                        } else {
+                            (initialX + dx).coerceIn(dp(6), (screenW - viewW - dp(6)).coerceAtLeast(dp(6)))
                         }
-                        runCatching { windowManager.updateViewLayout(view, params) }
+                        params.x = clampedX
+                        params.y = (initialY + dy).coerceIn(minY, maxY)
+                        runCatching { windowManager.updateViewLayout(v, params) }
                     }
                     true
                 }
 
-                MotionEvent.ACTION_UP -> {
-                    if (!moved) onClick()
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    if (!moved && event.action == MotionEvent.ACTION_UP) {
+                        onClick()
+                    } else if (moved && snapToEdge) {
+                        val centerX = params.x + viewW / 2
+                        val snapRight = centerX >= screenW / 2
+                        params.x = if (snapRight) {
+                            (screenW - viewW - dp(10)).coerceAtLeast(dp(10))
+                        } else {
+                            dp(10)
+                        }
+                        params.y = params.y.coerceIn(minY, maxY)
+                        val fraction = if (maxY > minY) {
+                            (params.y - minY).toFloat() / (maxY - minY).toFloat()
+                        } else {
+                            0.28f
+                        }
+                        settingsStore.saveBubbleAnchor(BubbleAnchor(snapRight = snapRight, yFraction = fraction))
+                        runCatching { windowManager.updateViewLayout(v, params) }
+                    }
+                    onTouchIdle()
                     true
                 }
 
@@ -558,12 +847,19 @@ class FloatingAssistantService : Service() {
     }
 
     private fun addOverlay(view: View, params: WindowManager.LayoutParams) {
-        currentView = view
-        currentParams = params
-        windowManager.addView(view, params)
+        val added = runCatching { windowManager.addView(view, params) }.isSuccess
+        if (added) {
+            currentView = view
+            currentParams = params
+        } else {
+            Toast.makeText(this, "悬浮窗绘制失败，请检查系统悬浮窗权限", Toast.LENGTH_SHORT).show()
+            stopSelf()
+        }
     }
 
     private fun removeOverlay() {
+        idleDimJob?.cancel()
+        idleDimJob = null
         currentView?.let { runCatching { windowManager.removeView(it) } }
         currentView = null
         currentParams = null
@@ -657,7 +953,7 @@ class FloatingAssistantService : Service() {
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
         setLineSpacing(dp(2).toFloat(), 1f)
         setPadding(dp(10), dp(8), dp(10), dp(8))
-        background = roundedBg(Color.parseColor("#262B3E"), dp(10).toFloat())
+        background = roundedBg(Color.parseColor("#23283B"), dp(10).toFloat())
     }
 
     private fun makePillButton(

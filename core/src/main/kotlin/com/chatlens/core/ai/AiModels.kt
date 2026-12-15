@@ -2,54 +2,183 @@ package com.chatlens.core.ai
 
 import kotlinx.serialization.Serializable
 
+enum class ImageDetailMode(
+    val id: String,
+    val apiValue: String,
+    val maxLongEdge: Int,
+    val jpegQuality: Int,
+    val label: String,
+    val subtitle: String,
+) {
+    STANDARD(
+        id = "standard",
+        apiValue = "auto",
+        maxLongEdge = 1080,
+        jpegQuality = 74,
+        label = "标准省流",
+        subtitle = "更快更省 Token，常规聊天文字清晰",
+    ),
+    HIGH(
+        id = "high",
+        apiValue = "high",
+        maxLongEdge = 1280,
+        jpegQuality = 82,
+        label = "高清精读",
+        subtitle = "适合极小字号、长图表格或密集截图",
+    ),
+    ;
+
+    companion object {
+        fun byId(id: String?): ImageDetailMode = entries.firstOrNull { it.id == id } ?: STANDARD
+    }
+}
+
 data class ProviderPreset(
     val id: String,
+    val shortName: String,
     val displayName: String,
+    val regionTag: String,
     val baseUrl: String,
     val defaultModel: String,
+    val recommendedModels: List<String>,
     val notes: String,
+    val requiresManualSetup: Boolean = false,
 )
 
 object ProviderPresets {
     val all: List<ProviderPreset> = listOf(
         ProviderPreset(
+            id = "openai",
+            shortName = "OpenAI",
+            displayName = "OpenAI 官方",
+            regionTag = "国际",
+            baseUrl = "https://api.openai.com/v1",
+            defaultModel = "gpt-4.1-mini",
+            recommendedModels = listOf("gpt-4.1-mini", "gpt-4o-mini", "gpt-4o", "gpt-4.1"),
+            notes = "官方视觉主力，gpt-4.1-mini 速度与性价比均衡（需可访问 OpenAI 网络）",
+        ),
+        ProviderPreset(
             id = "qwen",
-            displayName = "通义千问 DashScope (推荐中文识图)",
+            shortName = "通义千问",
+            displayName = "通义千问 · 阿里云百炼",
+            regionTag = "国内直连",
             baseUrl = "https://dashscope.aliyuncs.com/compatible-mode/v1",
             defaultModel = "qwen-vl-max",
+            recommendedModels = listOf("qwen-vl-max", "qwen-vl-plus", "qwen2.5-vl-72b-instruct"),
             notes = "国内直连稳定，对微信中文聊天截图与左右气泡理解准确",
         ),
         ProviderPreset(
             id = "gemini",
-            displayName = "Google Gemini (OpenAI 兼容)",
+            shortName = "Gemini",
+            displayName = "Google Gemini",
+            regionTag = "国际",
             baseUrl = "https://generativelanguage.googleapis.com/v1beta/openai",
             defaultModel = "gemini-2.5-flash",
-            notes = "多图理解速度快、上下文窗口大",
+            recommendedModels = listOf("gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash"),
+            notes = "多图理解速度快、上下文窗口大，适合一次看十几屏长对话",
+        ),
+        ProviderPreset(
+            id = "doubao",
+            shortName = "豆包 Ark",
+            displayName = "豆包 · 火山方舟",
+            regionTag = "国内直连",
+            baseUrl = "https://ark.cn-beijing.volces.com/api/v3",
+            defaultModel = "doubao-1-5-vision-pro-32k-250115",
+            recommendedModels = listOf(
+                "doubao-1-5-vision-pro-32k-250115",
+                "doubao-1-5-thinking-vision-pro-250428",
+            ),
+            notes = "国内直连，中文语境自然；如使用专属接入点，可在高级设置填 ep-... ID",
+        ),
+        ProviderPreset(
+            id = "zhipu",
+            shortName = "智谱 GLM",
+            displayName = "智谱 BigModel",
+            regionTag = "国内直连",
+            baseUrl = "https://open.bigmodel.cn/api/paas/v4",
+            defaultModel = "glm-4v-plus",
+            recommendedModels = listOf("glm-4v-plus", "glm-4v-flash", "glm-4.1v-thinking-flash"),
+            notes = "国内直连，glm-4v-flash 免费额度友好，上手成本低",
+        ),
+        ProviderPreset(
+            id = "moonshot",
+            shortName = "Kimi",
+            displayName = "月之暗面 Kimi",
+            regionTag = "国内直连",
+            baseUrl = "https://api.moonshot.cn/v1",
+            defaultModel = "moonshot-v1-8k-vision-preview",
+            recommendedModels = listOf(
+                "moonshot-v1-8k-vision-preview",
+                "moonshot-v1-32k-vision-preview",
+            ),
+            notes = "国内直连，中文表达顺滑自然，适合高情商沟通润色",
+        ),
+        ProviderPreset(
+            id = "siliconflow",
+            shortName = "硅基流动",
+            displayName = "硅基流动 SiliconFlow",
+            regionTag = "国内聚合",
+            baseUrl = "https://api.siliconflow.cn/v1",
+            defaultModel = "Qwen/Qwen2.5-VL-72B-Instruct",
+            recommendedModels = listOf(
+                "Qwen/Qwen2.5-VL-72B-Instruct",
+                "Qwen/Qwen2.5-VL-7B-Instruct",
+            ),
+            notes = "国内多模型聚合平台，一个 Key 切换主流开源视觉大模型",
         ),
         ProviderPreset(
             id = "openrouter",
-            displayName = "OpenRouter",
+            shortName = "OpenRouter",
+            displayName = "OpenRouter 国际聚合",
+            regionTag = "国际聚合",
             baseUrl = "https://openrouter.ai/api/v1",
-            defaultModel = "google/gemini-2.5-flash",
-            notes = "一个 Key 切换多家多模态模型",
+            defaultModel = "openai/gpt-4.1-mini",
+            recommendedModels = listOf(
+                "openai/gpt-4.1-mini",
+                "google/gemini-2.5-flash",
+                "anthropic/claude-3.7-sonnet",
+            ),
+            notes = "海外聚合网关，一个 Key 调用 OpenAI / Gemini / Claude 多模态模型",
         ),
         ProviderPreset(
             id = "custom",
+            shortName = "自定义",
             displayName = "自定义 OpenAI 兼容服务",
+            regionTag = "中转/自建",
             baseUrl = "",
             defaultModel = "",
-            notes = "支持任意兼容 /chat/completions 多模态图片输入的网关",
+            recommendedModels = emptyList(),
+            notes = "支持 OneAPI / NewAPI / 任意中转站或本地 Ollama（需支持视觉图片输入）",
+            requiresManualSetup = true,
         ),
     )
 
     fun byId(id: String): ProviderPreset = all.firstOrNull { it.id == id } ?: all.first()
 }
 
+object ChatPresets {
+    val quickRefineOptions: List<Pair<String, String>> = listOf(
+        "更简短" to "把回复精简到一句话以内，更干脆口语化",
+        "更委婉" to "语气更温和委婉，照顾对方情绪，留足余地",
+        "直接婉拒" to "礼貌但明确地婉拒对方，不给模糊承诺",
+        "先缓一下" to "先表达收到，不马上答复具体结果，争取缓冲时间",
+        "更正式" to "语气更正式专业，适合商务或对接客户",
+    )
+
+    val personaStarters: List<Pair<String, String>> = listOf(
+        "职场干练" to "职场沟通，语气礼貌干练，重点清晰不啰嗦",
+        "项目负责人" to "我是项目负责人，语气专业稳重，不轻易承诺死时间",
+        "温和委婉" to "语气柔和友善，注重照顾对方感受，表达委婉",
+        "轻松朋友" to "熟人朋友间自然口语化回复，简短轻松不端着",
+    )
+}
+
 data class AiProviderConfig(
     val baseUrl: String,
     val apiKey: String,
     val model: String,
-    val timeoutSeconds: Long = 60L,
+    val timeoutSeconds: Long = 90L,
+    val imageDetailMode: ImageDetailMode = ImageDetailMode.STANDARD,
 ) {
     fun normalizedEndpoint(): String {
         val trimmed = baseUrl.trim().trimEnd('/')
@@ -60,6 +189,11 @@ data class AiProviderConfig(
         }
     }
 }
+
+data class ConnectionTestResult(
+    val latencyMs: Long,
+    val modelEcho: String,
+)
 
 data class CapturedFrame(
     val index: Int,

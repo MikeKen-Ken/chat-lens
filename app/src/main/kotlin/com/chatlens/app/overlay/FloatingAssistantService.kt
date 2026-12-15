@@ -224,6 +224,7 @@ class FloatingAssistantService : Service() {
                             frames = frames,
                             userInstruction = extraInstruction,
                             personaHint = settings.personaHint,
+                            preferredStyles = ChatPresets.resolveStylePrompts(settings.selectedReplyStyleIds),
                         ),
                     )
                 }

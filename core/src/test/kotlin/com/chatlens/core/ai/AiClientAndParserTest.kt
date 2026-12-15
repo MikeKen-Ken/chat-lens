@@ -360,6 +360,23 @@ class AiClientAndParserTest {
     }
 
     @Test
+    fun injectsMultiSelectedReplyStylesIntoPromptAndReplyCount() {
+        val selected = ChatPresets.resolveStylePrompts(listOf("polite", "humorous", "decline", "warm"))
+        assertEquals(4, selected.size)
+        val req = AnalysisRequest(
+            frames = listOf(CapturedFrame(1, 0L, "AAAA", 720, 1280)),
+            preferredStyles = selected,
+            personaHint = "项目负责人",
+        )
+        assertEquals(4, req.effectiveReplyCount())
+        val prompt = PromptBuilder.buildUserInstruction(req)
+        assertTrue(prompt.contains("4 种回复风格/语气"))
+        assertTrue(prompt.contains("轻松幽默"))
+        assertTrue(prompt.contains("礼貌婉拒"))
+        assertTrue(prompt.contains("项目负责人"))
+    }
+
+    @Test
     fun returnsFailureInsteadOfThrowingOnInvalidUrlOrApiKeyCharacters() = runTest {
         val client = OpenAiVisionClient()
         val missingScheme = client.testConnection(

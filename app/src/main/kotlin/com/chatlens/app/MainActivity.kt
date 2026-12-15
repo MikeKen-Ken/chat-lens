@@ -25,6 +25,8 @@ import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -62,6 +64,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
@@ -102,6 +105,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.chatlens.app.overlay.FloatingAssistantService
 import com.chatlens.app.storage.AppSettings
 import com.chatlens.app.storage.SettingsStore
+import com.chatlens.app.update.ApkInstallLaunchResult
+import com.chatlens.app.update.ApkUpdateInstaller
 import com.chatlens.core.ai.AiProviderConfig
 import com.chatlens.core.ai.ChatPresets
 import com.chatlens.core.ai.ImageDetailMode
@@ -111,9 +116,16 @@ import com.chatlens.core.ai.ProviderPreset
 import com.chatlens.core.ai.ProviderPresets
 import com.chatlens.core.ai.RemoteModelInfo
 import com.chatlens.core.ai.VisionSupport
+import com.chatlens.core.update.AppReleaseInfo
+import com.chatlens.core.update.AppUpdateChecker
+import com.chatlens.core.update.DownloadProgress
+import com.chatlens.core.update.UpdateCheckOutcome
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import java.io.File
+import java.util.Locale
 
 private enum class HomeTab(val label: String) {
     MODEL("模型配置"),
@@ -140,7 +152,24 @@ private sealed interface ModelFetchState {
     data class Error(val message: String) : ModelFetchState
 }
 
+private sealed interface AppUpdateState {
+    data object Idle : AppUpdateState
+    data object Checking : AppUpdateState
+    data class UpToDate(val versionName: String) : AppUpdateState
+    data class Available(val release: AppReleaseInfo) : AppUpdateState
+    data class Error(val message: String) : AppUpdateState
+}
+
+private sealed interface ApkDownloadState {
+    data object Idle : ApkDownloadState
+    data class Downloading(val progress: DownloadProgress) : ApkDownloadState
+    data class ReadyToInstall(val apkFile: File) : ApkDownloadState
+    data class NeedsPermission(val apkFile: File) : ApkDownloadState
+    data class Error(val message: String) : ApkDownloadState
+}
+
 private val TIMEOUT_OPTIONS = listOf(45L, 90L, 120L, 180L)
+private const val AUTO_UPDATE_CHECK_INTERVAL_MS = 12L * 60L * 60L * 1000L
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -218,6 +247,8 @@ private fun ChatLensHomeScreen(store: SettingsStore) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val aiClient = remember { OpenAiVisionClient() }
+    val updateChecker = remember { AppUpdateChecker() }
+    val appVersionName = remember { ApkUpdateInstaller.resolveAppVersionName(context) }
     val initial = remember { store.load() }
     val initialProfile = remember { store.loadProviderProfile(initial.presetId, allowLegacyFallback = true) }
     val isFloatingRunning by FloatingAssistantService.isRunning.collectAsStateWithLifecycle()
@@ -228,6 +259,7 @@ private fun ChatLensHomeScreen(store: SettingsStore) {
     var apiKey by remember { mutableStateOf(initial.apiKey) }
     var model by remember { mutableStateOf(initial.model) }
     var personaHint by remember { mutableStateOf(initial.personaHint) }
+    var selectedReplyStyleIds by remember { mutableStateOf(initial.selectedReplyStyleIds) }
     var maxFrames by remember { mutableIntStateOf(initial.maxFrames) }
     var imageDetailMode by remember { mutableStateOf(initial.imageDetailMode) }
     var timeoutSeconds by remember { mutableLongStateOf(initial.timeoutSeconds) }
@@ -239,11 +271,17 @@ private fun ChatLensHomeScreen(store: SettingsStore) {
     var showAdvanced by remember { mutableStateOf(false) }
     var showProviderSheet by remember { mutableStateOf(false) }
     var showModelPickerSheet by remember { mutableStateOf(false) }
+    var showUpdateSheet by remember { mutableStateOf(false) }
     var configuredProviders by remember { mutableStateOf(store.configuredProviderIds()) }
     var checkState by remember { mutableStateOf<ConnectionCheckState>(ConnectionCheckState.Idle) }
     var modelFetchState by remember { mutableStateOf<ModelFetchState>(ModelFetchState.Idle) }
+    var updateState by remember { mutableStateOf<AppUpdateState>(AppUpdateState.Idle) }
+    var downloadState by remember { mutableStateOf<ApkDownloadState>(ApkDownloadState.Idle) }
     var testJob by remember { mutableStateOf<Job?>(null) }
     var fetchJob by remember { mutableStateOf<Job?>(null) }
+    var updateCheckJob by remember { mutableStateOf<Job?>(null) }
+    var downloadJob by remember { mutableStateOf<Job?>(null) }
+    var activeDownloadToken by remember { mutableLongStateOf(0L) }
 
     fun buildTargetSignature(pId: String, url: String, key: String): String =
         "$pId|${url.trim().trimEnd('/')}|${key.trim().hashCode()}"
@@ -269,6 +307,7 @@ private fun ChatLensHomeScreen(store: SettingsStore) {
         apiKey = apiKey,
         model = model,
         personaHint = personaHint,
+        selectedReplyStyleIds = selectedReplyStyleIds,
         maxFrames = maxFrames,
         imageDetailMode = imageDetailMode,
         timeoutSeconds = timeoutSeconds,
@@ -281,11 +320,123 @@ private fun ChatLensHomeScreen(store: SettingsStore) {
         return current
     }
 
+    fun triggerAppUpdateCheck(manual: Boolean) {
+        updateCheckJob?.cancel()
+        updateState = AppUpdateState.Checking
+        updateCheckJob = scope.launch {
+            val result = updateChecker.checkForUpdate(appVersionName)
+            store.saveLastUpdateCheckAtMs(System.currentTimeMillis())
+            result.fold(
+                onSuccess = { outcome ->
+                    when (outcome) {
+                        is UpdateCheckOutcome.UpdateAvailable -> {
+                            val previousTag = (updateState as? AppUpdateState.Available)?.release?.tagName
+                            if (previousTag != null && previousTag != outcome.release.tagName) {
+                                activeDownloadToken += 1L
+                                downloadJob?.cancel()
+                                downloadJob = null
+                                downloadState = ApkDownloadState.Idle
+                            }
+                            updateState = AppUpdateState.Available(outcome.release)
+                            if (manual) {
+                                showUpdateSheet = true
+                            }
+                        }
+
+                        is UpdateCheckOutcome.UpToDate -> {
+                            updateState = AppUpdateState.UpToDate(outcome.currentVersion)
+                            if (manual) {
+                                Toast.makeText(
+                                    context,
+                                    "当前已是最新版本 v${outcome.currentVersion}",
+                                    Toast.LENGTH_SHORT,
+                                ).show()
+                            }
+                        }
+                    }
+                },
+                onFailure = { err ->
+                    val msg = err.message ?: "检查更新失败"
+                    updateState = if (manual) AppUpdateState.Error(msg) else AppUpdateState.Idle
+                    if (manual) {
+                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                    }
+                },
+            )
+        }
+    }
+
+    fun launchApkInstall(apkFile: File) {
+        when (val launchRes = ApkUpdateInstaller.launchInstaller(context, apkFile)) {
+            ApkInstallLaunchResult.Launched -> {
+                downloadState = ApkDownloadState.ReadyToInstall(apkFile)
+            }
+            ApkInstallLaunchResult.NeedsInstallPermission -> {
+                val alreadyPrompted = downloadState is ApkDownloadState.NeedsPermission
+                downloadState = ApkDownloadState.NeedsPermission(apkFile)
+                if (alreadyPrompted) {
+                    Toast.makeText(
+                        context,
+                        "尚未开启安装权限，请先点右侧「去开启安装权限」",
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                }
+            }
+            is ApkInstallLaunchResult.Failed -> {
+                downloadState = ApkDownloadState.Error(launchRes.message)
+            }
+        }
+    }
+
+    fun startApkDownload(release: AppReleaseInfo) {
+        downloadJob?.cancel()
+        val token = activeDownloadToken + 1L
+        activeDownloadToken = token
+        downloadState = ApkDownloadState.Downloading(DownloadProgress(0L, release.apkSizeBytes))
+        downloadJob = scope.launch {
+            val res = ApkUpdateInstaller.downloadReleaseApk(
+                context = context,
+                checker = updateChecker,
+                release = release,
+                onProgress = { progress ->
+                    scope.launch(Dispatchers.Main.immediate) {
+                        if (activeDownloadToken == token) {
+                            downloadState = ApkDownloadState.Downloading(progress)
+                        }
+                    }
+                },
+            )
+            if (activeDownloadToken != token) return@launch
+            res.fold(
+                onSuccess = { apkFile ->
+                    launchApkInstall(apkFile)
+                },
+                onFailure = { err ->
+                    downloadState = ApkDownloadState.Error(err.message ?: "下载安装包失败，请重试")
+                },
+            )
+        }
+    }
+
+    // Silent background update check at most once every 12 hours.
+    LaunchedEffect(Unit) {
+        val lastCheck = store.loadLastUpdateCheckAtMs()
+        if (System.currentTimeMillis() - lastCheck >= AUTO_UPDATE_CHECK_INTERVAL_MS) {
+            triggerAppUpdateCheck(manual = false)
+        }
+    }
+
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_RESUME -> {
                     hasOverlayPermission = Settings.canDrawOverlays(context)
+                    val curDownload = downloadState
+                    if (curDownload is ApkDownloadState.NeedsPermission &&
+                        ApkUpdateInstaller.canRequestPackageInstalls(context)
+                    ) {
+                        downloadState = ApkDownloadState.ReadyToInstall(curDownload.apkFile)
+                    }
                 }
                 Lifecycle.Event.ON_PAUSE -> {
                     persistSettings()
@@ -494,9 +645,18 @@ private fun ChatLensHomeScreen(store: SettingsStore) {
                     Surface(
                         color = colors.primaryContainer,
                         shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable {
+                                if (updateState is AppUpdateState.Available) {
+                                    showUpdateSheet = true
+                                } else {
+                                    triggerAppUpdateCheck(manual = true)
+                                }
+                            },
                     ) {
                         Text(
-                            text = "ChatLens",
+                            text = "v$appVersionName",
                             style = MaterialTheme.typography.labelMedium,
                             color = colors.onPrimaryContainer,
                             fontWeight = FontWeight.SemiBold,
@@ -509,6 +669,51 @@ private fun ChatLensHomeScreen(store: SettingsStore) {
                     ready = isReady,
                     label = missingConfigReason ?: if (isFloatingRunning) "悬浮球运行中" else "配置就绪",
                 )
+            }
+
+            // Optional New Version Update Banner
+            val availableUpdate = updateState as? AppUpdateState.Available
+            if (availableUpdate != null) {
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable { showUpdateSheet = true },
+                    color = colors.primaryContainer.copy(alpha = 0.75f),
+                    border = BorderStroke(1.dp, colors.primary.copy(alpha = 0.55f)),
+                    shape = RoundedCornerShape(12.dp),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "发现新版本 v${availableUpdate.release.versionName}",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.SemiBold,
+                                color = colors.onPrimaryContainer,
+                            )
+                            Text(
+                                text = "当前 v$appVersionName · 支持应用内下载并平滑覆盖升级",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "去更新 →",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = colors.primary,
+                        )
+                    }
+                }
             }
 
             // 2. Hero Launch Card
@@ -755,9 +960,33 @@ private fun ChatLensHomeScreen(store: SettingsStore) {
 
                 HomeTab.CAPTURE -> {
                     CaptureAndPersonaSection(
+                        selectedReplyStyleIds = selectedReplyStyleIds,
                         personaHint = personaHint,
                         imageDetailMode = imageDetailMode,
                         maxFrames = maxFrames,
+                        onToggleReplyStyle = { styleId ->
+                            val current = selectedReplyStyleIds
+                            val next = if (styleId in current) {
+                                current.filterNot { it == styleId }
+                            } else {
+                                if (current.size >= 5) {
+                                    Toast.makeText(
+                                        context,
+                                        "最多同时选择 5 种风格/语气，避免结果卡片过长",
+                                        Toast.LENGTH_SHORT,
+                                    ).show()
+                                    current
+                                } else {
+                                    current + styleId
+                                }
+                            }
+                            selectedReplyStyleIds = next
+                            store.saveReplyStyleIds(next)
+                        },
+                        onResetReplyStyles = {
+                            selectedReplyStyleIds = ChatPresets.defaultReplyStyleIds
+                            store.saveReplyStyleIds(ChatPresets.defaultReplyStyleIds)
+                        },
                         onPersonaChange = {
                             personaHint = it
                             store.savePersonaHint(it)
@@ -771,6 +1000,24 @@ private fun ChatLensHomeScreen(store: SettingsStore) {
                     )
                 }
             }
+
+            // 5. App Version & In-App Update Card
+            AppVersionCard(
+                currentVersion = appVersionName,
+                updateState = updateState,
+                onCheckUpdate = { triggerAppUpdateCheck(manual = true) },
+                onOpenUpdateSheet = { showUpdateSheet = true },
+                onOpenReleasesWeb = {
+                    val url = (updateState as? AppUpdateState.Available)?.release?.htmlUrl
+                        ?.ifBlank { AppUpdateChecker.RELEASES_PAGE_URL }
+                        ?: AppUpdateChecker.RELEASES_PAGE_URL
+                    runCatching {
+                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                    }.onFailure {
+                        Toast.makeText(context, "无法打开浏览器", Toast.LENGTH_SHORT).show()
+                    }
+                },
+            )
 
             // Privacy Footer
             Text(
@@ -821,6 +1068,45 @@ private fun ChatLensHomeScreen(store: SettingsStore) {
                     cancelConnectionTest()
                     persistSettings()
                     showModelPickerSheet = false
+                },
+            )
+        }
+    }
+
+    // In-App Release Update Bottom Sheet (dismissible while downloading; download continues in background)
+    val releaseToShow = (updateState as? AppUpdateState.Available)?.release
+    if (showUpdateSheet && releaseToShow != null) {
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = { showUpdateSheet = false },
+            sheetState = sheetState,
+            containerColor = colors.surface,
+        ) {
+            UpdateReleaseSheetContent(
+                currentVersion = appVersionName,
+                release = releaseToShow,
+                downloadState = downloadState,
+                onStartDownload = { startApkDownload(releaseToShow) },
+                onCancelDownload = {
+                    activeDownloadToken += 1L
+                    downloadJob?.cancel()
+                    downloadJob = null
+                    downloadState = ApkDownloadState.Idle
+                },
+                onInstallFile = { file -> launchApkInstall(file) },
+                onOpenInstallPermission = {
+                    runCatching { ApkUpdateInstaller.openInstallPermissionSettings(context) }
+                        .onFailure { Toast.makeText(context, "无法打开安装权限设置", Toast.LENGTH_SHORT).show() }
+                },
+                onOpenBrowser = {
+                    val targetUrl = releaseToShow.htmlUrl.ifBlank {
+                        releaseToShow.apkDownloadUrl.ifBlank { AppUpdateChecker.RELEASES_PAGE_URL }
+                    }
+                    runCatching {
+                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(targetUrl)))
+                    }.onFailure {
+                        Toast.makeText(context, "无法打开浏览器", Toast.LENGTH_SHORT).show()
+                    }
                 },
             )
         }
@@ -1721,11 +2007,15 @@ private fun VisionSupportBadge(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun CaptureAndPersonaSection(
+    selectedReplyStyleIds: List<String>,
     personaHint: String,
     imageDetailMode: ImageDetailMode,
     maxFrames: Int,
+    onToggleReplyStyle: (String) -> Unit,
+    onResetReplyStyles: () -> Unit,
     onPersonaChange: (String) -> Unit,
     onDetailModeChange: (ImageDetailMode) -> Unit,
     onMaxFramesChange: (Int) -> Unit,
@@ -1734,19 +2024,97 @@ private fun CaptureAndPersonaSection(
     val colors = MaterialTheme.colorScheme
 
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        // Persona Card
+        // Multi-select Reply Style & Tone Card
+        FlatCard {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "回复风格与语气（多选）",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    if (selectedReplyStyleIds != ChatPresets.defaultReplyStyleIds) {
+                        TextButton(
+                            onClick = onResetReplyStyles,
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                        ) {
+                            Text("恢复默认", style = MaterialTheme.typography.labelMedium)
+                        }
+                    }
+                }
+                Text(
+                    text = if (selectedReplyStyleIds.isEmpty()) {
+                        "未勾选时默认生成 3 条通用风格；多选后总结会按你选的每种风格/语气各生成 1 条，方便到时候直接挑一条复制。"
+                    } else {
+                        "已选 ${selectedReplyStyleIds.size}/5 种风格或语气，总结时将按所选各生成 1 条，到时候挑一条复制即可。"
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.onSurfaceVariant,
+                )
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    for (option in ChatPresets.replyStyleOptions) {
+                        val isSelected = option.id in selectedReplyStyleIds
+                        FilterChip(
+                            selected = isSelected,
+                            onClick = { onToggleReplyStyle(option.id) },
+                            leadingIcon = if (isSelected) {
+                                {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Check,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                }
+                            } else {
+                                null
+                            },
+                            label = { Text(option.label, style = MaterialTheme.typography.labelMedium) },
+                        )
+                    }
+                }
+            }
+        }
+
+        // Identity & Background Card (Additive tags + freeform note)
         FlatCard {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
-                    text = "回复风格与身份人设（可选）",
+                    text = "身份背景与额外偏好（可选，可叠加）",
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold,
                 )
-                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    items(ChatPresets.personaStarters) { (label, prompt) ->
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    for ((label, prompt) in ChatPresets.personaStarters) {
+                        val contained = hasPersonaSnippet(personaHint, prompt)
                         FilterChip(
-                            selected = personaHint.trim() == prompt,
-                            onClick = { onPersonaChange(prompt) },
+                            selected = contained,
+                            onClick = {
+                                val next = togglePersonaSnippet(personaHint, prompt)
+                                onPersonaChange(next)
+                            },
+                            leadingIcon = if (contained) {
+                                {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Check,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                }
+                            } else {
+                                null
+                            },
                             label = { Text(label, style = MaterialTheme.typography.labelMedium) },
                         )
                     }
@@ -1755,7 +2123,7 @@ private fun CaptureAndPersonaSection(
                     modifier = Modifier.fillMaxWidth(),
                     value = personaHint,
                     onValueChange = onPersonaChange,
-                    placeholder = { Text("例如：我是项目负责人，语气礼貌干练，不轻易承诺死时间") },
+                    placeholder = { Text("例如：我是项目负责人，对方是甲方客户，不要轻易承诺死时间") },
                     maxLines = 3,
                     shape = RoundedCornerShape(12.dp),
                 )
@@ -2127,5 +2495,362 @@ private fun formatRelativeSyncTime(fetchedAtMs: Long): String {
         mins < 60L -> " · ${mins}分钟前"
         mins < 24 * 60L -> " · ${mins / 60L}小时前"
         else -> " · ${mins / (24 * 60L)}天前"
+    }
+}
+
+private fun splitPersonaParts(current: String): MutableList<String> =
+    current.split("；", ";", "\n")
+        .map { it.trim() }
+        .filter { it.isNotEmpty() }
+        .toMutableList()
+
+private fun hasPersonaSnippet(current: String, snippet: String): Boolean =
+    splitPersonaParts(current).any { it == snippet }
+
+private fun togglePersonaSnippet(current: String, snippet: String): String {
+    val parts = splitPersonaParts(current)
+    val existingIndex = parts.indexOfFirst { it == snippet }
+    if (existingIndex >= 0) {
+        parts.removeAt(existingIndex)
+    } else {
+        parts.add(snippet)
+    }
+    return parts.joinToString("；")
+}
+
+private fun formatFileSize(bytes: Long): String {
+    if (bytes <= 0L) return ""
+    val mb = bytes / (1024.0 * 1024.0)
+    return if (mb >= 1.0) {
+        String.format(Locale.US, "%.1f MB", mb)
+    } else {
+        "${(bytes / 1024L).coerceAtLeast(1L)} KB"
+    }
+}
+
+@Composable
+private fun AppVersionCard(
+    currentVersion: String,
+    updateState: AppUpdateState,
+    onCheckUpdate: () -> Unit,
+    onOpenUpdateSheet: () -> Unit,
+    onOpenReleasesWeb: () -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    val isChecking = updateState is AppUpdateState.Checking
+    val available = updateState as? AppUpdateState.Available
+
+    FlatCard {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Text(
+                    text = "应用版本 · v$currentVersion",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = colors.onSurface,
+                )
+                val subtitle = when (updateState) {
+                    AppUpdateState.Idle -> "支持通过 GitHub Releases 应用内平滑覆盖升级"
+                    AppUpdateState.Checking -> "正在检查 GitHub 最新正式版本…"
+                    is AppUpdateState.UpToDate -> "当前已是最新版本"
+                    is AppUpdateState.Available -> "发现新版本 v${updateState.release.versionName}，可一键升级"
+                    is AppUpdateState.Error -> updateState.message
+                }
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (available != null) colors.primary else colors.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (updateState is AppUpdateState.Error) {
+                    Text(
+                        text = "去 GitHub Releases 网页查看 →",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = colors.primary,
+                        modifier = Modifier
+                            .padding(top = 2.dp)
+                            .clip(RoundedCornerShape(6.dp))
+                            .clickable(onClick = onOpenReleasesWeb)
+                            .padding(vertical = 2.dp),
+                    )
+                }
+            }
+            Spacer(modifier = Modifier.width(10.dp))
+            if (available != null) {
+                Button(
+                    onClick = onOpenUpdateSheet,
+                    shape = RoundedCornerShape(10.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    modifier = Modifier.height(36.dp),
+                ) {
+                    Text("去更新", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                }
+            } else {
+                OutlinedButton(
+                    onClick = onCheckUpdate,
+                    enabled = !isChecking,
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, colors.outline),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                    modifier = Modifier.height(36.dp),
+                ) {
+                    if (isChecking) {
+                        CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                        Spacer(modifier = Modifier.width(5.dp))
+                        Text("检查中", style = MaterialTheme.typography.labelMedium)
+                    } else {
+                        Icon(
+                            imageVector = Icons.Rounded.Refresh,
+                            contentDescription = "检查更新",
+                            modifier = Modifier.size(15.dp),
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("检查更新", style = MaterialTheme.typography.labelMedium)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun UpdateReleaseSheetContent(
+    currentVersion: String,
+    release: AppReleaseInfo,
+    downloadState: ApkDownloadState,
+    onStartDownload: () -> Unit,
+    onCancelDownload: () -> Unit,
+    onInstallFile: (File) -> Unit,
+    onOpenInstallPermission: () -> Unit,
+    onOpenBrowser: () -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    val dark = isSystemInDarkTheme()
+    val warnColor = if (dark) Color(0xFFFBBF24) else Color(0xFFB45309)
+    val errorColor = if (dark) Color(0xFFF87171) else Color(0xFFCC3B3B)
+    val sizeText = formatFileSize(release.apkSizeBytes)
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .navigationBarsPadding()
+            .padding(horizontal = 16.dp)
+            .padding(bottom = 18.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Text(
+                text = "发现新版本 v${release.versionName}",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+                color = colors.onSurface,
+            )
+            Text(
+                text = buildString {
+                    append("当前 v$currentVersion → 最新 v${release.versionName}")
+                    if (sizeText.isNotBlank()) append(" · $sizeText")
+                    if (!release.expectedSha256.isNullOrBlank()) append(" · 含 SHA-256 校验")
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.onSurfaceVariant,
+            )
+        }
+
+        if (release.releaseNotes.isNotBlank()) {
+            Surface(
+                color = colors.surfaceVariant.copy(alpha = 0.55f),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 220.dp),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .verticalScroll(rememberScrollState())
+                        .padding(12.dp),
+                ) {
+                    Text(
+                        text = release.releaseNotes,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.onSurface,
+                    )
+                }
+            }
+        }
+
+        when (downloadState) {
+            ApkDownloadState.Idle -> {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    OutlinedButton(
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(44.dp),
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, colors.outline),
+                        onClick = onOpenBrowser,
+                    ) {
+                        Text("浏览器打开")
+                    }
+                    Button(
+                        modifier = Modifier
+                            .weight(1.4f)
+                            .height(44.dp),
+                        shape = RoundedCornerShape(12.dp),
+                        enabled = release.apkDownloadUrl.isNotBlank(),
+                        onClick = onStartDownload,
+                    ) {
+                        Text("下载并安装", fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            }
+
+            is ApkDownloadState.Downloading -> {
+                val p = downloadState.progress
+                val pct = if (p.fraction >= 0f) "${(p.fraction * 100f).toInt()}%" else "下载中"
+                val detail = if (p.totalBytes > 0L) {
+                    "${formatFileSize(p.downloadedBytes)} / ${formatFileSize(p.totalBytes)}"
+                } else {
+                    formatFileSize(p.downloadedBytes)
+                }
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            text = "正在下载安装包… $pct",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = colors.onSurface,
+                        )
+                        Text(
+                            text = detail,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = colors.onSurfaceVariant,
+                        )
+                    }
+                    if (p.fraction >= 0f) {
+                        LinearProgressIndicator(
+                            progress = { p.fraction },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    } else {
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    }
+                    OutlinedButton(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(42.dp),
+                        shape = RoundedCornerShape(12.dp),
+                        onClick = onCancelDownload,
+                    ) {
+                        Text("取消下载")
+                    }
+                }
+            }
+
+            is ApkDownloadState.NeedsPermission -> {
+                Surface(
+                    color = warnColor.copy(alpha = 0.12f),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        text = "安装包已下载并校验通过。请先在系统设置中允许「屏语」安装应用更新，返回后点「立即安装」。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = warnColor,
+                        modifier = Modifier.padding(10.dp),
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    OutlinedButton(
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(44.dp),
+                        shape = RoundedCornerShape(12.dp),
+                        onClick = { onInstallFile(downloadState.apkFile) },
+                    ) {
+                        Text("立即安装")
+                    }
+                    Button(
+                        modifier = Modifier
+                            .weight(1.3f)
+                            .height(44.dp),
+                        shape = RoundedCornerShape(12.dp),
+                        onClick = onOpenInstallPermission,
+                    ) {
+                        Text("去开启安装权限", fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            }
+
+            is ApkDownloadState.ReadyToInstall -> {
+                Text(
+                    text = "✓ 安装包已就绪并通过完整性校验，覆盖安装不会丢失已保存的 API Key 与配置。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.onSurfaceVariant,
+                )
+                Button(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(44.dp),
+                    shape = RoundedCornerShape(12.dp),
+                    onClick = { onInstallFile(downloadState.apkFile) },
+                ) {
+                    Text("立即安装 v${release.versionName}", fontWeight = FontWeight.SemiBold)
+                }
+            }
+
+            is ApkDownloadState.Error -> {
+                Surface(
+                    color = errorColor.copy(alpha = 0.12f),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        text = "✕ ${downloadState.message}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = errorColor,
+                        modifier = Modifier.padding(10.dp),
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    OutlinedButton(
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(44.dp),
+                        shape = RoundedCornerShape(12.dp),
+                        onClick = onOpenBrowser,
+                    ) {
+                        Text("浏览器下载")
+                    }
+                    Button(
+                        modifier = Modifier
+                            .weight(1.3f)
+                            .height(44.dp),
+                        shape = RoundedCornerShape(12.dp),
+                        onClick = onStartDownload,
+                    ) {
+                        Text("重试下载", fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            }
+        }
     }
 }

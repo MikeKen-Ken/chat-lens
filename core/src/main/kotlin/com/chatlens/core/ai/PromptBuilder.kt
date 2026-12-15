@@ -30,10 +30,18 @@ object PromptBuilder {
 """.trimIndent()
 
     fun buildUserInstruction(request: AnalysisRequest): String {
+        val count = request.effectiveReplyCount()
         val parts = mutableListOf<String>()
-        parts += "共收到 ${request.frames.size} 张按采集顺序排列的聊天截图，请去重梳理后给出总结与 ${request.replyCount} 条回复建议。"
+        parts += "共收到 ${request.frames.size} 张按采集顺序排列的聊天截图，请去重梳理后给出总结与 $count 条候选回复供我挑选。"
+        val styles = request.preferredStyles.map { it.trim() }.filter { it.isNotEmpty() }.take(5)
+        if (styles.isNotEmpty()) {
+            parts += "请严格按以下我勾选的 ${styles.size} 种回复风格/语气，分别对应生成 1 条候选回复（style 字段使用对应风格名称）："
+            styles.forEachIndexed { idx, desc ->
+                parts += "${idx + 1}. $desc"
+            }
+        }
         if (request.personaHint.isNotBlank()) {
-            parts += "我的身份/沟通人设偏好：${request.personaHint.trim()}"
+            parts += "我的身份/沟通背景补充：${request.personaHint.trim()}"
         }
         if (request.userInstruction.isNotBlank()) {
             parts += "本次回复特别要求：${request.userInstruction.trim()}"

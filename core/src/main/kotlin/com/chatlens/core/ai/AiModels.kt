@@ -176,20 +176,45 @@ object ProviderPresets {
     fun byId(id: String): ProviderPreset = all.firstOrNull { it.id == id } ?: all.first()
 }
 
+data class ReplyStyleOption(
+    val id: String,
+    val label: String,
+    val promptDesc: String,
+)
+
 object ChatPresets {
+    val replyStyleOptions: List<ReplyStyleOption> = listOf(
+        ReplyStyleOption("polite", "稳妥礼貌", "稳妥礼貌：得体客气、分寸感好，适合职场与非熟人沟通"),
+        ReplyStyleOption("concise", "简洁直接", "简洁直接：直给结论、不啰嗦，一句话说清核心意思"),
+        ReplyStyleOption("gentle", "温和委婉", "温和委婉：语气柔和照顾对方情绪，避免生硬冲突"),
+        ReplyStyleOption("buffer", "高情商留余地", "高情商留余地：先接住对方诉求，不轻易把话说死或当场承诺死时间"),
+        ReplyStyleOption("humorous", "轻松幽默", "轻松幽默：自然带一点机智玩笑或俏皮口语，缓和气氛"),
+        ReplyStyleOption("formal", "专业正式", "专业正式：条理清晰、商务感强，适合对接客户或汇报"),
+        ReplyStyleOption("decline", "礼貌婉拒", "礼貌婉拒：明确拒绝或不接受条件，但态度友好不伤和气"),
+        ReplyStyleOption("warm", "热情积极", "热情积极：表达认可、开心或积极配合的态度，拉近距离"),
+    )
+
+    val defaultReplyStyleIds: List<String> = listOf("polite", "concise", "buffer")
+
+    fun resolveStylePrompts(ids: List<String>): List<String> {
+        val byId = replyStyleOptions.associateBy { it.id }
+        return ids.distinct().mapNotNull { byId[it]?.promptDesc }
+    }
+
     val quickRefineOptions: List<Pair<String, String>> = listOf(
         "更简短" to "把回复精简到一句话以内，更干脆口语化",
         "更委婉" to "语气更温和委婉，照顾对方情绪，留足余地",
+        "更幽默" to "语气更轻松自然，带一点得体的幽默感",
         "直接婉拒" to "礼貌但明确地婉拒对方，不给模糊承诺",
         "先缓一下" to "先表达收到，不马上答复具体结果，争取缓冲时间",
         "更正式" to "语气更正式专业，适合商务或对接客户",
     )
 
     val personaStarters: List<Pair<String, String>> = listOf(
-        "职场干练" to "职场沟通，语气礼貌干练，重点清晰不啰嗦",
-        "项目负责人" to "我是项目负责人，语气专业稳重，不轻易承诺死时间",
-        "温和委婉" to "语气柔和友善，注重照顾对方感受，表达委婉",
-        "轻松朋友" to "熟人朋友间自然口语化回复，简短轻松不端着",
+        "职场干练" to "职场沟通，礼貌干练、重点清晰",
+        "项目负责人" to "我是项目负责人，不轻易承诺死时间",
+        "对接客户" to "对方是客户或合作方，注重专业度与分寸感",
+        "熟人朋友" to "熟人朋友间聊天，自然口语化不端着",
     )
 }
 
@@ -265,8 +290,14 @@ data class AnalysisRequest(
     val frames: List<CapturedFrame>,
     val userInstruction: String = "",
     val personaHint: String = "",
+    val preferredStyles: List<String> = emptyList(),
     val replyCount: Int = 3,
-)
+) {
+    fun effectiveReplyCount(): Int {
+        val nonBlankStyles = preferredStyles.count { it.isNotBlank() }
+        return if (nonBlankStyles > 0) nonBlankStyles.coerceIn(1, 5) else replyCount.coerceIn(1, 5)
+    }
+}
 
 @Serializable
 data class ReplySuggestion(

@@ -295,7 +295,7 @@ class OpenAiVisionClient internal constructor(
                     add(
                         buildJsonObject {
                             put("role", "system")
-                            put("content", PromptBuilder.buildSystemPrompt(request.replyCount))
+                            put("content", PromptBuilder.buildSystemPrompt(request.effectiveReplyCount()))
                         },
                     )
                     add(

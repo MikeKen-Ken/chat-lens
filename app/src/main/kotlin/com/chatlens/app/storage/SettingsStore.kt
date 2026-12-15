@@ -5,6 +5,7 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
 import com.chatlens.core.ai.AiProviderConfig
+import com.chatlens.core.ai.ChatPresets
 import com.chatlens.core.ai.ImageDetailMode
 import com.chatlens.core.ai.ModelCatalogHelper
 import com.chatlens.core.ai.ProviderPresets
@@ -36,6 +37,7 @@ data class AppSettings(
     val apiKey: String = "",
     val model: String = ProviderPresets.all.first().defaultModel,
     val personaHint: String = "",
+    val selectedReplyStyleIds: List<String> = ChatPresets.defaultReplyStyleIds,
     val maxFrames: Int = ScrollSamplerConfig().maxFramesPerSession,
     val imageDetailMode: ImageDetailMode = ImageDetailMode.STANDARD,
     val timeoutSeconds: Long = 90L,
@@ -66,6 +68,7 @@ class SettingsStore(context: Context) {
             apiKey = profile.apiKey,
             model = profile.model,
             personaHint = prefs.getString(KEY_PERSONA, "").orEmpty(),
+            selectedReplyStyleIds = loadReplyStyleIds(),
             maxFrames = prefs.getInt(KEY_MAX_FRAMES, 12).coerceIn(4, 20),
             imageDetailMode = ImageDetailMode.byId(prefs.getString(KEY_IMAGE_DETAIL_MODE, null)),
             timeoutSeconds = prefs.getLong(KEY_TIMEOUT_SECONDS, 90L).coerceIn(30L, 180L),
@@ -127,6 +130,7 @@ class SettingsStore(context: Context) {
             .putString(providerBaseUrlKey(settings.presetId), trimmedBaseUrl)
             .putString(providerModelKey(settings.presetId), trimmedModel)
             .putString(KEY_PERSONA, settings.personaHint.trim())
+            .putString(KEY_REPLY_STYLE_IDS, settings.selectedReplyStyleIds.distinct().joinToString(","))
             .putInt(KEY_MAX_FRAMES, settings.maxFrames.coerceIn(4, 20))
             .putString(KEY_IMAGE_DETAIL_MODE, settings.imageDetailMode.id)
             .putLong(KEY_TIMEOUT_SECONDS, settings.timeoutSeconds.coerceIn(30L, 180L))
@@ -162,6 +166,26 @@ class SettingsStore(context: Context) {
 
     fun savePersonaHint(personaHint: String) {
         prefs.edit().putString(KEY_PERSONA, personaHint.trim()).apply()
+    }
+
+    fun loadReplyStyleIds(): List<String> {
+        if (!prefs.contains(KEY_REPLY_STYLE_IDS)) {
+            return ChatPresets.defaultReplyStyleIds
+        }
+        val raw = prefs.getString(KEY_REPLY_STYLE_IDS, "").orEmpty()
+        return raw.split(',').map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+    }
+
+    fun saveReplyStyleIds(ids: List<String>) {
+        prefs.edit()
+            .putString(KEY_REPLY_STYLE_IDS, ids.distinct().joinToString(","))
+            .apply()
+    }
+
+    fun loadLastUpdateCheckAtMs(): Long = prefs.getLong(KEY_LAST_UPDATE_CHECK_AT, 0L)
+
+    fun saveLastUpdateCheckAtMs(timestampMs: Long) {
+        prefs.edit().putLong(KEY_LAST_UPDATE_CHECK_AT, timestampMs).apply()
     }
 
     fun saveCapturePrefs(maxFrames: Int, imageDetailMode: ImageDetailMode) {
@@ -242,9 +266,11 @@ class SettingsStore(context: Context) {
         private const val KEY_API_KEY_ENC = "api_key_enc"
         private const val KEY_MODEL = "model"
         private const val KEY_PERSONA = "persona_hint"
+        private const val KEY_REPLY_STYLE_IDS = "reply_style_ids"
         private const val KEY_MAX_FRAMES = "max_frames"
         private const val KEY_IMAGE_DETAIL_MODE = "image_detail_mode"
         private const val KEY_TIMEOUT_SECONDS = "timeout_seconds"
+        private const val KEY_LAST_UPDATE_CHECK_AT = "last_update_check_at"
 
         private const val KEY_PROVIDER_BASE_URL_PREFIX = "provider_base_url_"
         private const val KEY_PROVIDER_MODEL_PREFIX = "provider_model_"

@@ -406,7 +406,7 @@ private fun ArchiveListView(
                             )
 
                             val previewText = if (record.succeeded) {
-                                record.analysis?.summary?.ifBlank { record.analysis.rawText }.orEmpty()
+                                record.analysis?.let { it.summary.ifBlank { it.rawText } }.orEmpty()
                             } else {
                                 "报错：${record.errorMessage}"
                             }

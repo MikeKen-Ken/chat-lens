@@ -5,6 +5,7 @@ import android.graphics.Rect
 import com.chatlens.core.ocr.FrameOcrResult
 import com.chatlens.core.ocr.OcrTextLine
 import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.Text
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.TextRecognizer
 import com.google.mlkit.vision.text.chinese.ChineseTextRecognizerOptions
@@ -38,7 +39,7 @@ class LocalChatOcrEngine {
             )
         }
 
-        val visionText = suspendCancellableCoroutine { cont ->
+        val visionText = suspendCancellableCoroutine<Text?> { cont ->
             val input = InputImage.fromBitmap(bitmap, 0)
             recognizer.process(input)
                 .addOnSuccessListener { result ->

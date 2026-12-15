@@ -19,9 +19,10 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 
-class OpenAiVisionClient(
-    private val baseClient: OkHttpClient = OkHttpClient(),
+class OpenAiVisionClient internal constructor(
+    private val baseClient: OkHttpClient,
 ) {
+    constructor() : this(OkHttpClient())
     private val json = Json { ignoreUnknownKeys = true }
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
 

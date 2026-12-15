@@ -5,6 +5,7 @@ import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 
@@ -475,5 +476,45 @@ class AiClientAndParserTest {
             AnalysisRequest(frames = listOf(CapturedFrame(1, 0L, "AAAA", 720, 1280))),
         )
         assertTrue(invalidUrlInAnalyze.isFailure)
+    }
+
+    @Test
+    fun validatesScenePresetsMatchingAndStyleSummaryFormatting() {
+        val knownStyleIds = ChatPresets.replyStyleOptions.map { it.id }.toSet()
+        val seenIds = mutableSetOf<String>()
+        for (preset in ChatPresets.scenePresets) {
+            assertTrue(preset.id.isNotBlank())
+            assertTrue(seenIds.add(preset.id))
+            assertTrue(preset.styleIds.size in 1..5)
+            assertTrue(preset.styleIds.all { it in knownStyleIds })
+        }
+
+        val clientPreset = ChatPresets.scenePresets.first { it.id == "client" }
+        assertEquals(
+            "client",
+            ChatPresets.matchScenePresetId(
+                selectedStyleIds = clientPreset.styleIds.reversed(),
+                personaHint = "  ${clientPreset.personaHint}  ",
+            ),
+        )
+        assertNull(
+            ChatPresets.matchScenePresetId(
+                selectedStyleIds = clientPreset.styleIds + "warm",
+                personaHint = clientPreset.personaHint,
+            ),
+        )
+        assertNull(
+            ChatPresets.matchScenePresetId(
+                selectedStyleIds = clientPreset.styleIds,
+                personaHint = "${clientPreset.personaHint}，补充限制",
+            ),
+        )
+
+        assertEquals("默认（3 种通用）", ChatPresets.formatSelectedStyleSummary(emptyList()))
+        assertEquals("默认（3 种通用）", ChatPresets.formatSelectedStyleSummary(listOf("unknown")))
+        assertEquals(
+            "稳妥礼貌 · 简洁直接 · 轻松幽默",
+            ChatPresets.formatSelectedStyleSummary(listOf("polite", "concise", "polite", "humorous")),
+        )
     }
 }

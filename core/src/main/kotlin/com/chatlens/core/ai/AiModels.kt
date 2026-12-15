@@ -182,6 +182,13 @@ data class ReplyStyleOption(
     val promptDesc: String,
 )
 
+data class ReplyScenePreset(
+    val id: String,
+    val label: String,
+    val styleIds: List<String>,
+    val personaHint: String,
+)
+
 object ChatPresets {
     val replyStyleOptions: List<ReplyStyleOption> = listOf(
         ReplyStyleOption("polite", "稳妥礼貌", "稳妥礼貌：得体客气、分寸感好，适合职场与非熟人沟通"),
@@ -196,9 +203,56 @@ object ChatPresets {
 
     val defaultReplyStyleIds: List<String> = listOf("polite", "concise", "buffer")
 
+    val scenePresets: List<ReplyScenePreset> = listOf(
+        ReplyScenePreset(
+            id = "workplace",
+            label = "职场通用",
+            styleIds = listOf("polite", "concise", "buffer"),
+            personaHint = "职场沟通，礼貌干练、重点清晰",
+        ),
+        ReplyScenePreset(
+            id = "client",
+            label = "甲方客户",
+            styleIds = listOf("formal", "buffer", "gentle"),
+            personaHint = "对方是客户或合作方，注重专业度与分寸感，不轻易承诺死时间",
+        ),
+        ReplyScenePreset(
+            id = "boss",
+            label = "领导汇报",
+            styleIds = listOf("concise", "formal", "warm"),
+            personaHint = "向领导汇报或对接工作，先给结论再说进度，态度积极稳妥",
+        ),
+        ReplyScenePreset(
+            id = "friend",
+            label = "熟人朋友",
+            styleIds = listOf("humorous", "warm", "concise"),
+            personaHint = "熟人朋友间聊天，自然口语化不端着",
+        ),
+        ReplyScenePreset(
+            id = "decline",
+            label = "委婉拒绝",
+            styleIds = listOf("decline", "gentle", "buffer"),
+            personaHint = "礼貌但有边界地拒绝不合理要求，不伤和气也不留模糊承诺",
+        ),
+    )
+
     fun resolveStylePrompts(ids: List<String>): List<String> {
         val byId = replyStyleOptions.associateBy { it.id }
         return ids.distinct().mapNotNull { byId[it]?.promptDesc }
+    }
+
+    fun matchScenePresetId(selectedStyleIds: List<String>, personaHint: String): String? {
+        val selectedSet = selectedStyleIds.filter { it.isNotBlank() }.toSet()
+        val trimmedPersona = personaHint.trim()
+        return scenePresets.firstOrNull { preset ->
+            preset.styleIds.toSet() == selectedSet && trimmedPersona == preset.personaHint.trim()
+        }?.id
+    }
+
+    fun formatSelectedStyleSummary(ids: List<String>): String {
+        val byId = replyStyleOptions.associateBy { it.id }
+        val labels = ids.distinct().mapNotNull { byId[it]?.label }
+        return if (labels.isEmpty()) "默认（3 种通用）" else labels.joinToString(" · ")
     }
 
     val quickRefineOptions: List<Pair<String, String>> = listOf(

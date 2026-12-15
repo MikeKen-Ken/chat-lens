@@ -9,5 +9,6 @@ local.properties
 *.keystore
 *.jks
 *.p12
+keystore.properties
 .env
 .env.*

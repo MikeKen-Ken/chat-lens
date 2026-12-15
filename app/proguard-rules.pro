@@ -1,6 +1,6 @@
-# ChatLens ProGuard / R8 rules (reserved for release minification)
-# Keep kotlinx.serialization generated serializers for core AI models when minify is enabled.
--keepattributes *Annotation*, InnerClasses
+# ChatLens ProGuard / R8 rules for release minification
+# Keep kotlinx.serialization generated serializers and serialized models
+-keepattributes *Annotation*, InnerClasses, Signature
 -dontnote kotlinx.serialization.AnnotationsKt
 -keepclassmembers class kotlinx.serialization.json.** {
     *** Companion;
@@ -15,3 +15,11 @@
 -keepclasseswithmembers class com.chatlens.core.ai.** {
     kotlinx.serialization.KSerializer serializer(...);
 }
+-keep class com.chatlens.core.ai.ChatAnalysisResult { *; }
+-keep class com.chatlens.core.ai.ReplySuggestion { *; }
+
+# Optional TLS/bytecode provider references inside OkHttp / Okio
+-dontwarn org.conscrypt.**
+-dontwarn org.bouncycastle.**
+-dontwarn org.openjsse.**
+-dontwarn org.codehaus.mojo.animal_sniffer.IgnoreJRERequirement

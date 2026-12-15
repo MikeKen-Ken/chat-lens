@@ -168,7 +168,13 @@ class AiClientAndParserTest {
             val ok = client.testConnection(config)
             assertTrue(ok.isSuccess)
             assertEquals("gpt-4.1-mini", ok.getOrThrow().modelEcho)
+            assertTrue(ok.getOrThrow().visionVerified)
             assertTrue(ok.getOrThrow().latencyMs >= 1L)
+
+            val probeReq = server.takeRequest()
+            val probeBody = probeReq.body.readUtf8()
+            assertTrue(probeBody.contains("\"type\":\"image_url\""))
+            assertTrue(probeBody.contains("data:image/jpeg;base64,"))
 
             val fail = client.testConnection(config)
             assertTrue(fail.isFailure)
@@ -178,6 +184,179 @@ class AiClientAndParserTest {
         } finally {
             server.shutdown()
         }
+    }
+
+    @Test
+    fun reportsFriendlyErrorWhenModelRejectsImageInput() = runTest {
+        val server = MockWebServer()
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(400)
+                .setHeader("Content-Type", "application/json")
+                .setBody("""{"error":{"message":"This model does not support image input."}}"""),
+        )
+        server.start()
+        try {
+            val client = OpenAiVisionClient()
+            val res = client.testConnection(
+                AiProviderConfig(
+                    baseUrl = server.url("/v1").toString(),
+                    apiKey = "sk-test",
+                    model = "deepseek-chat",
+                ),
+            )
+            assertTrue(res.isFailure)
+            val msg = res.exceptionOrNull()?.message.orEmpty()
+            assertTrue(msg.contains("不支持图片识图"))
+            assertTrue(msg.contains("HTTP 400"))
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun fetchesClassifiesAndSortsRemoteModelsWithoutRequiringSelectedModel() = runTest {
+        val server = MockWebServer()
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "application/json")
+                .setBody(
+                    """
+                    {
+                      "object": "list",
+                      "data": [
+                        {"id": "text-embedding-3-large", "owned_by": "openai"},
+                        {"id": "deepseek-chat", "owned_by": "deepseek"},
+                        {"id": "models/gemini-2.5-flash", "owned_by": "google"},
+                        {"id": "gpt-4.1-mini", "owned_by": "openai"},
+                        {
+                          "id": "anthropic/claude-3.7-sonnet",
+                          "owned_by": "anthropic",
+                          "architecture": {"input_modalities": ["text", "image"]}
+                        },
+                        {
+                          "id": "custom/text-only-llm",
+                          "architecture": {"modality": "text->text"}
+                        }
+                      ]
+                    }
+                    """.trimIndent(),
+                ),
+        )
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(404)
+                .setHeader("Content-Type", "application/json")
+                .setBody("""{"error":{"message":"Not Found"}}"""),
+        )
+        server.start()
+        try {
+            val client = OpenAiVisionClient()
+            val config = AiProviderConfig(
+                baseUrl = server.url("/v1/chat/completions").toString(),
+                apiKey = "sk-test",
+                model = "", // Empty model must still allow fetching model list
+            )
+            val result = client.fetchModels(config, recommendedModelIds = listOf("gpt-4.1-mini"))
+            assertTrue(result.isSuccess)
+            val listRes = result.getOrThrow()
+            assertEquals(6, listRes.models.size)
+
+            val recorded = server.takeRequest()
+            assertEquals("/v1/models", recorded.path)
+            assertEquals("GET", recorded.method)
+            assertEquals("Bearer sk-test", recorded.getHeader("Authorization"))
+
+            // Recommended model is ranked first.
+            assertEquals("gpt-4.1-mini", listRes.models.first().id)
+
+            val claude = listRes.models.first { it.id == "anthropic/claude-3.7-sonnet" }
+            assertEquals(VisionSupport.CONFIRMED, claude.visionSupport)
+
+            // Gemini "models/" prefix is stripped.
+            val gemini = listRes.models.first { it.id == "gemini-2.5-flash" }
+            assertEquals(VisionSupport.LIKELY, gemini.visionSupport)
+
+            val textOnly = listRes.models.first { it.id == "custom/text-only-llm" }
+            assertEquals(VisionSupport.UNLIKELY, textOnly.visionSupport)
+
+            val embed = listRes.models.first { it.id == "text-embedding-3-large" }
+            assertFalse(embed.isChatCandidate)
+
+            // Cache roundtrip preserves all entries.
+            val encoded = ModelCatalogHelper.encodeCache(listRes.models)
+            val decoded = ModelCatalogHelper.decodeCache(encoded)
+            assertEquals(listRes.models, decoded)
+
+            // 404 on /models yields actionable fallback message.
+            val notSupported = client.fetchModels(config)
+            assertTrue(notSupported.isFailure)
+            assertTrue(notSupported.exceptionOrNull()?.message.orEmpty().contains("/models"))
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun toleratesNonPrimitiveModelMetadataNullEchoAndContextNaming() = runTest {
+        val rawModels = """
+            {
+              "data": [
+                {
+                  "id": "my-long-context-model",
+                  "owner": {"name": "custom-org"},
+                  "vision": {"enabled": true},
+                  "modalities": [{"type": "image"}, "image"]
+                }
+              ]
+            }
+        """.trimIndent()
+        val parsed = ModelCatalogHelper.parseModelsResponse(rawModels)
+        assertEquals(1, parsed.size)
+        assertEquals("my-long-context-model", parsed.first().id)
+        assertEquals(VisionSupport.CONFIRMED, parsed.first().visionSupport)
+
+        val contextClassified = ModelCatalogHelper.classifyModelId("custom-long-context-v1")
+        assertEquals(VisionSupport.UNKNOWN, contextClassified.visionSupport)
+
+        val server = MockWebServer()
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "application/json")
+                .setBody("""{"model":null,"choices":[{"message":{"content":"OK"}}]}"""),
+        )
+        server.start()
+        try {
+            val client = OpenAiVisionClient()
+            val res = client.testConnection(
+                AiProviderConfig(
+                    baseUrl = server.url("/v1").toString(),
+                    apiKey = "sk-test",
+                    model = "gpt-4.1-mini",
+                ),
+            )
+            assertTrue(res.isSuccess)
+            assertEquals("gpt-4.1-mini", res.getOrThrow().modelEcho)
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun normalizesChatAndModelsEndpointsAcrossCommonUrlForms() {
+        val fromV1 = AiProviderConfig(baseUrl = "https://proxy.example.com/v1/", apiKey = "k", model = "m")
+        assertEquals("https://proxy.example.com/v1/chat/completions", fromV1.normalizedEndpoint())
+        assertEquals("https://proxy.example.com/v1/models", fromV1.normalizedModelsEndpoint())
+
+        val fromChat = AiProviderConfig(baseUrl = "https://proxy.example.com/v1/chat/completions", apiKey = "k", model = "m")
+        assertEquals("https://proxy.example.com/v1/chat/completions", fromChat.normalizedEndpoint())
+        assertEquals("https://proxy.example.com/v1/models", fromChat.normalizedModelsEndpoint())
+
+        val fromModels = AiProviderConfig(baseUrl = "https://proxy.example.com/v1/models", apiKey = "k", model = "m")
+        assertEquals("https://proxy.example.com/v1/chat/completions", fromModels.normalizedEndpoint())
+        assertEquals("https://proxy.example.com/v1/models", fromModels.normalizedModelsEndpoint())
     }
 
     @Test

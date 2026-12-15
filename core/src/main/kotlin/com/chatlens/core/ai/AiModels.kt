@@ -43,6 +43,9 @@ data class ProviderPreset(
     val recommendedModels: List<String>,
     val notes: String,
     val requiresManualSetup: Boolean = false,
+    val keyHint: String = "sk-...",
+    val keyPortalUrl: String = "",
+    val supportsModelListing: Boolean = true,
 )
 
 object ProviderPresets {
@@ -56,6 +59,8 @@ object ProviderPresets {
             defaultModel = "gpt-4.1-mini",
             recommendedModels = listOf("gpt-4.1-mini", "gpt-4o-mini", "gpt-4o", "gpt-4.1"),
             notes = "官方视觉主力，gpt-4.1-mini 速度与性价比均衡（需可访问 OpenAI 网络）",
+            keyHint = "sk-proj-...",
+            keyPortalUrl = "https://platform.openai.com/api-keys",
         ),
         ProviderPreset(
             id = "qwen",
@@ -66,6 +71,8 @@ object ProviderPresets {
             defaultModel = "qwen-vl-max",
             recommendedModels = listOf("qwen-vl-max", "qwen-vl-plus", "qwen2.5-vl-72b-instruct"),
             notes = "国内直连稳定，对微信中文聊天截图与左右气泡理解准确",
+            keyHint = "sk-...",
+            keyPortalUrl = "https://bailian.console.aliyun.com/?apiKey=1",
         ),
         ProviderPreset(
             id = "gemini",
@@ -76,6 +83,8 @@ object ProviderPresets {
             defaultModel = "gemini-2.5-flash",
             recommendedModels = listOf("gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash"),
             notes = "多图理解速度快、上下文窗口大，适合一次看十几屏长对话",
+            keyHint = "AIza...",
+            keyPortalUrl = "https://aistudio.google.com/apikey",
         ),
         ProviderPreset(
             id = "doubao",
@@ -88,7 +97,9 @@ object ProviderPresets {
                 "doubao-1-5-vision-pro-32k-250115",
                 "doubao-1-5-thinking-vision-pro-250428",
             ),
-            notes = "国内直连，中文语境自然；如使用专属接入点，可在高级设置填 ep-... ID",
+            notes = "国内直连，中文语境自然；如使用专属接入点，可手动填 ep-... ID",
+            keyHint = "填写火山方舟 API Key",
+            keyPortalUrl = "https://console.volcengine.com/ark/region:ark+cn-beijing/apiKey",
         ),
         ProviderPreset(
             id = "zhipu",
@@ -99,6 +110,8 @@ object ProviderPresets {
             defaultModel = "glm-4v-plus",
             recommendedModels = listOf("glm-4v-plus", "glm-4v-flash", "glm-4.1v-thinking-flash"),
             notes = "国内直连，glm-4v-flash 免费额度友好，上手成本低",
+            keyHint = "填写智谱 API Key",
+            keyPortalUrl = "https://open.bigmodel.cn/usercenter/apikeys",
         ),
         ProviderPreset(
             id = "moonshot",
@@ -112,6 +125,8 @@ object ProviderPresets {
                 "moonshot-v1-32k-vision-preview",
             ),
             notes = "国内直连，中文表达顺滑自然，适合高情商沟通润色",
+            keyHint = "sk-...",
+            keyPortalUrl = "https://platform.moonshot.cn/console/api-keys",
         ),
         ProviderPreset(
             id = "siliconflow",
@@ -125,6 +140,8 @@ object ProviderPresets {
                 "Qwen/Qwen2.5-VL-7B-Instruct",
             ),
             notes = "国内多模型聚合平台，一个 Key 切换主流开源视觉大模型",
+            keyHint = "sk-...",
+            keyPortalUrl = "https://cloud.siliconflow.cn/account/ak",
         ),
         ProviderPreset(
             id = "openrouter",
@@ -139,6 +156,8 @@ object ProviderPresets {
                 "anthropic/claude-3.7-sonnet",
             ),
             notes = "海外聚合网关，一个 Key 调用 OpenAI / Gemini / Claude 多模态模型",
+            keyHint = "sk-or-v1-...",
+            keyPortalUrl = "https://openrouter.ai/keys",
         ),
         ProviderPreset(
             id = "custom",
@@ -148,8 +167,9 @@ object ProviderPresets {
             baseUrl = "",
             defaultModel = "",
             recommendedModels = emptyList(),
-            notes = "支持 OneAPI / NewAPI / 任意中转站或本地 Ollama（需支持视觉图片输入）",
+            notes = "支持 OneAPI / NewAPI / 任意中转站或本地 Ollama（填完地址和 Key 可直接刷出模型列表）",
             requiresManualSetup = true,
+            keyHint = "sk-...（无鉴权的本地服务可填 ollama）",
         ),
     )
 
@@ -180,19 +200,57 @@ data class AiProviderConfig(
     val timeoutSeconds: Long = 90L,
     val imageDetailMode: ImageDetailMode = ImageDetailMode.STANDARD,
 ) {
-    fun normalizedEndpoint(): String {
+    fun normalizedBaseUrl(): String {
         val trimmed = baseUrl.trim().trimEnd('/')
-        return if (trimmed.endsWith("/chat/completions")) {
-            trimmed
-        } else {
-            "$trimmed/chat/completions"
+        return when {
+            trimmed.endsWith("/chat/completions", ignoreCase = true) ->
+                trimmed.dropLast("/chat/completions".length)
+            trimmed.endsWith("/models", ignoreCase = true) ->
+                trimmed.dropLast("/models".length)
+            else -> trimmed
         }
     }
+
+    fun normalizedEndpoint(): String {
+        val base = normalizedBaseUrl()
+        return if (base.isBlank()) "" else "$base/chat/completions"
+    }
+
+    fun normalizedModelsEndpoint(): String {
+        val base = normalizedBaseUrl()
+        return if (base.isBlank()) "" else "$base/models"
+    }
 }
+
+@Serializable
+enum class VisionSupport {
+    CONFIRMED,
+    LIKELY,
+    UNKNOWN,
+    UNLIKELY,
+}
+
+@Serializable
+data class RemoteModelInfo(
+    val id: String,
+    val ownedBy: String = "",
+    val visionSupport: VisionSupport = VisionSupport.UNKNOWN,
+    val isChatCandidate: Boolean = true,
+) {
+    val isVisionCandidate: Boolean
+        get() = visionSupport == VisionSupport.CONFIRMED || visionSupport == VisionSupport.LIKELY
+}
+
+data class ModelListResult(
+    val models: List<RemoteModelInfo>,
+    val latencyMs: Long,
+    val endpoint: String,
+)
 
 data class ConnectionTestResult(
     val latencyMs: Long,
     val modelEcho: String,
+    val visionVerified: Boolean = true,
 )
 
 data class CapturedFrame(

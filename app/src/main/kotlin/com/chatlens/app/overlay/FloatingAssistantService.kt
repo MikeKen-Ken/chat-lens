@@ -59,6 +59,9 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.abs
@@ -103,6 +106,7 @@ class FloatingAssistantService : Service() {
 
         when (intent?.action) {
             ACTION_STOP -> {
+                _isRunning.value = false
                 cancelAnalysis()
                 stopCaptureSession()
                 clearMemoryFrames()
@@ -112,6 +116,7 @@ class FloatingAssistantService : Service() {
             }
 
             ACTION_PROJECTION_GRANTED -> {
+                _isRunning.value = true
                 val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
                 @Suppress("DEPRECATION")
                 val data = intent.getParcelableExtra<Intent>(EXTRA_RESULT_DATA)
@@ -125,12 +130,14 @@ class FloatingAssistantService : Service() {
             }
 
             ACTION_PROJECTION_DENIED -> {
+                _isRunning.value = true
                 promoteForeground(capturing = false)
                 Toast.makeText(this, "已取消屏幕采集授权", Toast.LENGTH_SHORT).show()
                 showIdleBubble()
             }
 
             else -> {
+                _isRunning.value = true
                 promoteForeground(capturing = false)
                 if (currentView == null) {
                     showIdleBubble()
@@ -141,6 +148,7 @@ class FloatingAssistantService : Service() {
     }
 
     override fun onDestroy() {
+        _isRunning.value = false
         cancelAnalysis()
         stopCaptureSession()
         removeOverlay()
@@ -200,8 +208,8 @@ class FloatingAssistantService : Service() {
         lastExtraInstruction = extraInstruction
 
         val settings = settingsStore.load()
-        if (settings.apiKey.isBlank()) {
-            showRetryCard("尚未配置 API Key，请先在主界面填好对应服务商的 Key 后点「重试」。")
+        if (settings.baseUrl.isBlank() || settings.apiKey.isBlank() || settings.model.isBlank()) {
+            showRetryCard("模型配置尚未完成（缺少地址、API Key 或模型名），点「去设置」填好后回来点「重试分析」即可。")
             return
         }
 
@@ -457,10 +465,18 @@ class FloatingAssistantService : Service() {
             clearMemoryFrames()
             showIdleBubble()
         }
+        val settingsBtn = makePillButton("去设置", Color.parseColor("#2A3044"), Color.parseColor("#CBD6FF")) {
+            val intent = Intent(this, MainActivity::class.java).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            }
+            startActivity(intent)
+        }
         val retryBtn = makePillButton("重试分析", Color.parseColor("#4B57D1"), Color.WHITE) {
             finishCaptureAndAnalyze(extraInstruction = lastExtraInstruction)
         }
         actions.addView(dismissBtn)
+        actions.addView(space(dp(8)))
+        actions.addView(settingsBtn)
         actions.addView(space(dp(8)))
         actions.addView(retryBtn)
 
@@ -989,6 +1005,9 @@ class FloatingAssistantService : Service() {
         TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, value.toFloat(), resources.displayMetrics).toInt()
 
     companion object {
+        private val _isRunning = MutableStateFlow(false)
+        val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()
+
         private const val CHANNEL_ID = "chatlens_overlay_channel"
         private const val NOTIFICATION_ID = 7102
 

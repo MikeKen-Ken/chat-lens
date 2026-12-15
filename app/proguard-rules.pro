@@ -17,6 +17,8 @@
 }
 -keep class com.chatlens.core.ai.ChatAnalysisResult { *; }
 -keep class com.chatlens.core.ai.ReplySuggestion { *; }
+-keep class com.chatlens.core.ai.RemoteModelInfo { *; }
+-keep enum com.chatlens.core.ai.VisionSupport { *; }
 
 # Optional TLS/bytecode provider references inside OkHttp / Okio
 -dontwarn org.conscrypt.**

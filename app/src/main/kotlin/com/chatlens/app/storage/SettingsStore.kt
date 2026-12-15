@@ -6,7 +6,9 @@ import android.security.keystore.KeyProperties
 import android.util.Base64
 import com.chatlens.core.ai.AiProviderConfig
 import com.chatlens.core.ai.ImageDetailMode
+import com.chatlens.core.ai.ModelCatalogHelper
 import com.chatlens.core.ai.ProviderPresets
+import com.chatlens.core.ai.RemoteModelInfo
 import com.chatlens.core.capture.ScrollSamplerConfig
 import java.security.KeyStore
 import javax.crypto.Cipher
@@ -19,6 +21,8 @@ data class ProviderProfile(
     val baseUrl: String,
     val model: String,
     val apiKey: String,
+    val cachedModels: List<RemoteModelInfo> = emptyList(),
+    val modelsFetchedAtMs: Long = 0L,
 )
 
 data class BubbleAnchor(
@@ -34,11 +38,13 @@ data class AppSettings(
     val personaHint: String = "",
     val maxFrames: Int = ScrollSamplerConfig().maxFramesPerSession,
     val imageDetailMode: ImageDetailMode = ImageDetailMode.STANDARD,
+    val timeoutSeconds: Long = 90L,
 ) {
     fun toAiProviderConfig(): AiProviderConfig = AiProviderConfig(
         baseUrl = baseUrl,
         apiKey = apiKey,
         model = model,
+        timeoutSeconds = timeoutSeconds,
         imageDetailMode = imageDetailMode,
     )
 }
@@ -62,6 +68,7 @@ class SettingsStore(context: Context) {
             personaHint = prefs.getString(KEY_PERSONA, "").orEmpty(),
             maxFrames = prefs.getInt(KEY_MAX_FRAMES, 12).coerceIn(4, 20),
             imageDetailMode = ImageDetailMode.byId(prefs.getString(KEY_IMAGE_DETAIL_MODE, null)),
+            timeoutSeconds = prefs.getLong(KEY_TIMEOUT_SECONDS, 90L).coerceIn(30L, 180L),
         )
     }
 
@@ -85,11 +92,16 @@ class SettingsStore(context: Context) {
             ?: (if (canUseLegacy) prefs.getString(KEY_API_KEY_ENC, null) else null)
         val decryptedKey = encryptedKey?.let { decrypt(it) }.orEmpty()
 
+        val cachedModels = ModelCatalogHelper.decodeCache(prefs.getString(providerModelsCacheKey(presetId), null))
+        val fetchedAtMs = prefs.getLong(providerModelsFetchedAtKey(presetId), 0L)
+
         return ProviderProfile(
             presetId = presetId,
             baseUrl = baseUrl,
             model = model,
             apiKey = decryptedKey,
+            cachedModels = cachedModels,
+            modelsFetchedAtMs = fetchedAtMs,
         )
     }
 
@@ -117,6 +129,7 @@ class SettingsStore(context: Context) {
             .putString(KEY_PERSONA, settings.personaHint.trim())
             .putInt(KEY_MAX_FRAMES, settings.maxFrames.coerceIn(4, 20))
             .putString(KEY_IMAGE_DETAIL_MODE, settings.imageDetailMode.id)
+            .putLong(KEY_TIMEOUT_SECONDS, settings.timeoutSeconds.coerceIn(30L, 180L))
 
         if (trimmedKey.isBlank()) {
             editor.remove(KEY_API_KEY_ENC)
@@ -129,6 +142,24 @@ class SettingsStore(context: Context) {
         editor.apply()
     }
 
+    fun saveCachedModels(
+        presetId: String,
+        models: List<RemoteModelInfo>,
+        fetchedAtMs: Long = System.currentTimeMillis(),
+    ) {
+        prefs.edit()
+            .putString(providerModelsCacheKey(presetId), ModelCatalogHelper.encodeCache(models))
+            .putLong(providerModelsFetchedAtKey(presetId), fetchedAtMs)
+            .apply()
+    }
+
+    fun clearCachedModels(presetId: String) {
+        prefs.edit()
+            .remove(providerModelsCacheKey(presetId))
+            .remove(providerModelsFetchedAtKey(presetId))
+            .apply()
+    }
+
     fun savePersonaHint(personaHint: String) {
         prefs.edit().putString(KEY_PERSONA, personaHint.trim()).apply()
     }
@@ -137,6 +168,12 @@ class SettingsStore(context: Context) {
         prefs.edit()
             .putInt(KEY_MAX_FRAMES, maxFrames.coerceIn(4, 20))
             .putString(KEY_IMAGE_DETAIL_MODE, imageDetailMode.id)
+            .apply()
+    }
+
+    fun saveTimeoutSeconds(timeoutSeconds: Long) {
+        prefs.edit()
+            .putLong(KEY_TIMEOUT_SECONDS, timeoutSeconds.coerceIn(30L, 180L))
             .apply()
     }
 
@@ -155,6 +192,8 @@ class SettingsStore(context: Context) {
     private fun providerBaseUrlKey(presetId: String) = "${KEY_PROVIDER_BASE_URL_PREFIX}$presetId"
     private fun providerModelKey(presetId: String) = "${KEY_PROVIDER_MODEL_PREFIX}$presetId"
     private fun providerApiKeyKey(presetId: String) = "${KEY_PROVIDER_API_KEY_ENC_PREFIX}$presetId"
+    private fun providerModelsCacheKey(presetId: String) = "${KEY_PROVIDER_MODELS_CACHE_PREFIX}$presetId"
+    private fun providerModelsFetchedAtKey(presetId: String) = "${KEY_PROVIDER_MODELS_FETCHED_AT_PREFIX}$presetId"
 
     private fun getOrCreateKey(): SecretKey {
         val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
@@ -205,10 +244,13 @@ class SettingsStore(context: Context) {
         private const val KEY_PERSONA = "persona_hint"
         private const val KEY_MAX_FRAMES = "max_frames"
         private const val KEY_IMAGE_DETAIL_MODE = "image_detail_mode"
+        private const val KEY_TIMEOUT_SECONDS = "timeout_seconds"
 
         private const val KEY_PROVIDER_BASE_URL_PREFIX = "provider_base_url_"
         private const val KEY_PROVIDER_MODEL_PREFIX = "provider_model_"
         private const val KEY_PROVIDER_API_KEY_ENC_PREFIX = "provider_api_key_enc_"
+        private const val KEY_PROVIDER_MODELS_CACHE_PREFIX = "provider_models_cache_"
+        private const val KEY_PROVIDER_MODELS_FETCHED_AT_PREFIX = "provider_models_fetched_at_"
 
         private const val KEY_BUBBLE_SNAP_RIGHT = "bubble_snap_right"
         private const val KEY_BUBBLE_Y_FRACTION = "bubble_y_fraction"

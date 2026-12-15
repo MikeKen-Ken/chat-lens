@@ -10,6 +10,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -57,6 +58,39 @@ class OpenAiVisionClient internal constructor(
         }
     }
 
+    suspend fun fetchModels(
+        config: AiProviderConfig,
+        recommendedModelIds: List<String> = emptyList(),
+    ): Result<ModelListResult> = withContext(Dispatchers.IO) {
+        validateConnectionTarget(config)?.let { return@withContext Result.failure(it) }
+
+        val endpoint = config.normalizedModelsEndpoint()
+        try {
+            val httpClient = buildClient(minOf(config.timeoutSeconds, 20L))
+            val httpRequest = buildGetRequest(endpoint, config)
+            val startNs = System.nanoTime()
+            val bodyText = executeCancellable(httpClient.newCall(httpRequest), forModelsEndpoint = true)
+            val latencyMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
+            val models = ModelCatalogHelper.parseModelsResponse(bodyText, recommendedModelIds)
+            if (models.isEmpty()) {
+                return@withContext Result.failure(
+                    IOException("服务未返回可用模型列表，请在下方手动输入模型名或接入点 ID。"),
+                )
+            }
+            Result.success(
+                ModelListResult(
+                    models = models,
+                    latencyMs = latencyMs,
+                    endpoint = endpoint,
+                ),
+            )
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Result.failure(t)
+        }
+    }
+
     suspend fun testConnection(
         config: AiProviderConfig,
     ): Result<ConnectionTestResult> = withContext(Dispatchers.IO) {
@@ -70,7 +104,29 @@ class OpenAiVisionClient internal constructor(
                     add(
                         buildJsonObject {
                             put("role", "user")
-                            put("content", "请只回复 OK")
+                            put(
+                                "content",
+                                buildJsonArray {
+                                    add(
+                                        buildJsonObject {
+                                            put("type", "text")
+                                            put("text", "请确认你能看到这张测试图，并只回复 OK")
+                                        },
+                                    )
+                                    add(
+                                        buildJsonObject {
+                                            put("type", "image_url")
+                                            put(
+                                                "image_url",
+                                                buildJsonObject {
+                                                    put("url", "data:image/jpeg;base64,$VISION_PROBE_JPEG_BASE64")
+                                                    put("detail", "low")
+                                                },
+                                            )
+                                        },
+                                    )
+                                },
+                            )
                         },
                     )
                 },
@@ -78,16 +134,24 @@ class OpenAiVisionClient internal constructor(
         }
 
         try {
-            val httpClient = buildClient(minOf(config.timeoutSeconds, 25L))
+            val httpClient = buildClient(minOf(config.timeoutSeconds, 30L))
             val httpRequest = buildHttpRequest(config, payload)
             val startNs = System.nanoTime()
             val bodyText = executeCancellable(httpClient.newCall(httpRequest))
             val latencyMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
             val root = runCatching { json.parseToJsonElement(bodyText).jsonObject }.getOrNull()
-            val echoedModel = root?.get("model")?.jsonPrimitive?.content.orEmpty().ifBlank { config.model.trim() }
+            val echoedModel = (root?.get("model") as? JsonPrimitive)?.contentOrNull
+                .orEmpty()
+                .ifBlank { config.model.trim() }
             // Ensure response actually carries assistant choices rather than an HTML proxy page.
             extractAssistantContent(bodyText)
-            Result.success(ConnectionTestResult(latencyMs = latencyMs, modelEcho = echoedModel))
+            Result.success(
+                ConnectionTestResult(
+                    latencyMs = latencyMs,
+                    modelEcho = echoedModel,
+                    visionVerified = true,
+                ),
+            )
         } catch (ce: CancellationException) {
             throw ce
         } catch (t: Throwable) {
@@ -95,7 +159,7 @@ class OpenAiVisionClient internal constructor(
         }
     }
 
-    private fun validateConfig(config: AiProviderConfig): IllegalArgumentException? {
+    private fun validateConnectionTarget(config: AiProviderConfig): IllegalArgumentException? {
         val trimmedUrl = config.baseUrl.trim()
         if (trimmedUrl.isBlank()) {
             return IllegalArgumentException("请先填写 AI 服务地址（Base URL）。")
@@ -112,6 +176,11 @@ class OpenAiVisionClient internal constructor(
         if (trimmedKey.any { it == '\n' || it == '\r' || it.code > 0x7E || it.code < 0x20 }) {
             return IllegalArgumentException("API Key 包含非法换行或非 ASCII 字符，请重新粘贴。")
         }
+        return null
+    }
+
+    private fun validateConfig(config: AiProviderConfig): IllegalArgumentException? {
+        validateConnectionTarget(config)?.let { return it }
         if (config.model.isBlank()) {
             return IllegalArgumentException("请先选择或填写支持视觉识图的模型名。")
         }
@@ -120,8 +189,8 @@ class OpenAiVisionClient internal constructor(
 
     private fun buildClient(timeoutSeconds: Long): OkHttpClient = baseClient.newBuilder()
         .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(timeoutSeconds, TimeUnit.SECONDS)
-        .writeTimeout(timeoutSeconds, TimeUnit.SECONDS)
+        .readTimeout(timeoutSeconds.coerceIn(15L, 300L), TimeUnit.SECONDS)
+        .writeTimeout(timeoutSeconds.coerceIn(15L, 300L), TimeUnit.SECONDS)
         .build()
 
     private fun buildHttpRequest(config: AiProviderConfig, payload: JsonObject): Request =
@@ -129,10 +198,30 @@ class OpenAiVisionClient internal constructor(
             .url(config.normalizedEndpoint())
             .header("Authorization", "Bearer ${config.apiKey.trim()}")
             .header("Content-Type", "application/json")
+            .applyProviderHeaders(config)
             .post(payload.toString().toRequestBody(jsonMediaType))
             .build()
 
-    private suspend fun executeCancellable(call: Call): String = suspendCancellableCoroutine { cont ->
+    private fun buildGetRequest(url: String, config: AiProviderConfig): Request =
+        Request.Builder()
+            .url(url)
+            .header("Authorization", "Bearer ${config.apiKey.trim()}")
+            .header("Accept", "application/json")
+            .applyProviderHeaders(config)
+            .get()
+            .build()
+
+    private fun Request.Builder.applyProviderHeaders(config: AiProviderConfig): Request.Builder {
+        if (config.baseUrl.contains("openrouter.ai", ignoreCase = true)) {
+            header("X-Title", "ChatLens")
+        }
+        return this
+    }
+
+    private suspend fun executeCancellable(
+        call: Call,
+        forModelsEndpoint: Boolean = false,
+    ): String = suspendCancellableCoroutine { cont ->
         cont.invokeOnCancellation { call.cancel() }
         call.enqueue(
             object : Callback {
@@ -146,7 +235,12 @@ class OpenAiVisionClient internal constructor(
                     response.use { res ->
                         val bodyText = runCatching { res.body?.string().orEmpty() }.getOrDefault("")
                         if (!res.isSuccessful) {
-                            val err = formatHttpError(res.code, bodyText, res.message)
+                            val err = formatHttpError(
+                                code = res.code,
+                                bodyText = bodyText,
+                                fallbackMessage = res.message,
+                                forModelsEndpoint = forModelsEndpoint,
+                            )
                             if (cont.isActive) {
                                 cont.resumeWithException(IOException(err))
                             }
@@ -224,14 +318,40 @@ class OpenAiVisionClient internal constructor(
         return !isFixedTempReasoning
     }
 
-    internal fun formatHttpError(code: Int, bodyText: String, fallbackMessage: String): String {
+    internal fun formatHttpError(
+        code: Int,
+        bodyText: String,
+        fallbackMessage: String,
+        forModelsEndpoint: Boolean = false,
+    ): String {
         val apiMessage = extractErrorMessage(bodyText) ?: bodyText.take(200).ifBlank { fallbackMessage }
-        val hint = when (code) {
-            401 -> "API Key 无效或未授权"
-            403 -> "无权限访问该模型或账号余额不足"
-            404 -> "接口地址或模型名不存在"
-            429 -> "请求频率超限或额度不足"
-            in 500..599 -> "模型服务端暂时异常"
+        val lowerMsg = apiMessage.lowercase()
+        val looksLikeNoVision = !forModelsEndpoint &&
+            (code == 400 || code == 422) &&
+            (
+                lowerMsg.contains("image") ||
+                    lowerMsg.contains("vision") ||
+                    lowerMsg.contains("multimodal")
+                ) &&
+            (
+                lowerMsg.contains("not support") ||
+                    lowerMsg.contains("unsupported") ||
+                    lowerMsg.contains("does not support") ||
+                    lowerMsg.contains("cannot process") ||
+                    lowerMsg.contains("invalid_type") ||
+                    lowerMsg.contains("invalid value") ||
+                    lowerMsg.contains("only supports text")
+                )
+
+        val hint = when {
+            looksLikeNoVision -> "该模型不支持图片识图，请换选带「支持识图」标记的视觉模型"
+            forModelsEndpoint && (code == 404 || code == 405) ->
+                "该服务未开放 /models 模型列表接口，可点击下方手动填写模型名"
+            code == 401 -> "API Key 无效或未授权"
+            code == 403 -> "无权限访问该模型或账号余额不足"
+            code == 404 -> "接口地址或模型名不存在"
+            code == 429 -> "请求频率超限或额度不足"
+            code in 500..599 -> "模型服务端暂时异常"
             else -> "AI 接口返回错误"
         }
         return "$hint (HTTP $code): $apiMessage"
@@ -240,7 +360,7 @@ class OpenAiVisionClient internal constructor(
     private fun formatNetworkError(e: IOException): String {
         val msg = e.message.orEmpty()
         return when {
-            msg.contains("timeout", ignoreCase = true) -> "请求超时，可切换「标准省流」画质或减少采屏数量后重试"
+            msg.contains("timeout", ignoreCase = true) -> "请求超时，可调大高级设置中的超时时间、切换「标准省流」画质或减少采屏数量后重试"
             msg.contains("Unable to resolve host", ignoreCase = true) -> "无法解析服务地址，请检查网络或代理设置"
             else -> "网络请求失败：${msg.ifBlank { e.javaClass.simpleName }}"
         }
@@ -274,5 +394,11 @@ class OpenAiVisionClient internal constructor(
                 .joinToString("\n")
             else -> contentElem.toString()
         }
+    }
+
+    companion object {
+        // Minimal valid 32x32 white JFIF JPEG (643 bytes) satisfying >=28px vision model minimum bounds.
+        internal const val VISION_PROBE_JPEG_BASE64 =
+            "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDABALDA4MChAODQ4SERATGCgaGBYWGDEjJR0oOjM9PDkzODdASFxOQERXRTc4UG1RV19iZ2hnPk1xeXBkeFxlZ2P/2wBDARESEhgVGC8aGi9jQjhCY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2P/wAARCAAgACADASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwD0CiiigAooooAKKKKACiiigD//2Q=="
     }
 }

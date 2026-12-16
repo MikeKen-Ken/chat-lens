@@ -339,13 +339,21 @@ class ScreenCaptureSession(
 
     suspend fun finalizeAndCollectBatch(): FinalizedCaptureBatch {
         val frames = finalizeAndSnapshotFrames()
-        if (!recognitionMode.usesLocalOcr || ocrEngine == null || frames.isEmpty()) {
-            return FinalizedCaptureBatch(frames = frames, ocrTranscript = "")
+        val transcript = if (frames.isEmpty()) "" else awaitOcrTranscript()
+        return FinalizedCaptureBatch(
+            frames = frames,
+            ocrTranscript = transcript,
+        )
+    }
+
+    suspend fun awaitOcrTranscript(timeoutMs: Long = 6500L): String {
+        if (!recognitionMode.usesLocalOcr || ocrEngine == null || capturedFrames.isEmpty()) {
+            return ""
         }
 
         val ids = synchronized(probeLock) { capturedFrameIds.toList() }
         val ocrResults = mutableListOf<FrameOcrResult>()
-        withTimeoutOrNull(6500L) {
+        withTimeoutOrNull(timeoutMs) {
             for ((idx, frameId) in ids.withIndex()) {
                 val job = ocrJobs[frameId] ?: continue
                 val res = runCatching { job.await() }.getOrNull()
@@ -355,17 +363,16 @@ class ScreenCaptureSession(
             }
         }
         val merged = OcrTranscriptMerger.merge(ocrResults)
-        return FinalizedCaptureBatch(
-            frames = frames,
-            ocrTranscript = merged.formattedText,
-        )
+        return merged.formattedText
     }
 
-    fun stop() {
+    fun stop(cancelOcr: Boolean = true) {
         if (!running.compareAndSet(true, false)) return
         probeJob?.cancel()
         probeJob = null
-        cancelOcrJobs()
+        if (cancelOcr) {
+            cancelOcrJobs()
+        }
         synchronized(probeLock) {
             runCatching { virtualDisplay?.release() }
             runCatching { imageReader?.close() }
@@ -390,7 +397,7 @@ class ScreenCaptureSession(
         }
     }
 
-    private fun cancelOcrJobs() {
+    fun cancelOcrJobs() {
         for (job in ocrJobs.values) {
             job.cancel()
         }

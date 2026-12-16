@@ -18,8 +18,36 @@ import kotlin.coroutines.resume
  */
 class LocalChatOcrEngine {
 
+    @Volatile
+    private var warmed = false
+
     private val recognizer: TextRecognizer by lazy {
         TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build())
+    }
+
+    suspend fun warmUp() {
+        if (warmed) return
+        runCatching {
+            val bmp = Bitmap.createBitmap(64, 64, Bitmap.Config.ARGB_8888)
+            try {
+                bmp.eraseColor(0xFFFFFFFF.toInt())
+                suspendCancellableCoroutine<Unit> { cont ->
+                    val input = InputImage.fromBitmap(bmp, 0)
+                    recognizer.process(input)
+                        .addOnSuccessListener {
+                            if (cont.isActive) cont.resume(Unit)
+                        }
+                        .addOnFailureListener {
+                            if (cont.isActive) cont.resume(Unit)
+                        }
+                }
+            } finally {
+                if (!bmp.isRecycled) {
+                    bmp.recycle()
+                }
+                warmed = true
+            }
+        }
     }
 
     suspend fun recognize(

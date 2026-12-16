@@ -24,7 +24,10 @@ import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
 import android.provider.Settings
+import android.text.Editable
 import android.text.InputType
+import android.text.TextUtils
+import android.text.TextWatcher
 import android.util.DisplayMetrics
 import android.util.TypedValue
 import android.view.Display
@@ -64,14 +67,17 @@ import com.chatlens.core.capture.ScrollDirection
 import com.chatlens.core.capture.ScrollSamplerConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.abs
@@ -106,6 +112,13 @@ class FloatingAssistantService : Service() {
     private var lastOcrTranscript: String = ""
     private var lastArchiveRecordId: String? = null
     private var lastExtraInstruction: String = ""
+    private var lastResult: ChatAnalysisResult? = null
+    private var lastResultUsedOcr: Boolean = false
+    private var lastErrorMessage: String = ""
+    private var pendingOcrJob: Deferred<String>? = null
+    private var draftExtraInstruction: String = ""
+    private var collapsedRestore: (() -> Unit)? = null
+    private var panelStatusJob: Job? = null
 
     private var pillCountView: TextView? = null
     private var pillHintView: TextView? = null
@@ -214,6 +227,11 @@ class FloatingAssistantService : Service() {
 
         val samplerConfig = ScrollSamplerConfig(maxFramesPerSession = settings.maxFrames)
         val activeOcrEngine = if (settings.recognitionMode.usesLocalOcr) getOrCreateOcrEngine() else null
+        if (activeOcrEngine != null) {
+            serviceScope.launch(Dispatchers.Default) {
+                activeOcrEngine.warmUp()
+            }
+        }
         val session = ScreenCaptureSession(
             context = this,
             scope = serviceScope,
@@ -352,7 +370,7 @@ class FloatingAssistantService : Service() {
         overlayScreenRect = Rect(loc[0], loc[1], loc[0] + view.width, loc[1] + view.height)
     }
 
-    private fun finishCaptureAndAnalyze(extraInstruction: String = "") {
+    private fun finishCaptureToPreSend() {
         val pendingAuto = autoJob
         autoJob = null
         pendingAuto?.cancel()
@@ -363,39 +381,85 @@ class FloatingAssistantService : Service() {
 
         if (activeSession == null) {
             promoteForeground(capturing = false)
-            startAnalysisWithFrames(lastFrames, lastOcrTranscript, extraInstruction)
+            if (lastFrames.isNotEmpty()) {
+                showPreSendPanel(fromResult = false)
+            } else {
+                showIdleBubble()
+            }
             return
         }
 
-        showLoadingPill("正在整理画面与本机 OCR…")
+        showLoadingPill("正在整理画面…")
         analyzeJob = serviceScope.launch {
-            val batch = try {
+            val frames = try {
                 pendingAuto?.join()
                 withContext(Dispatchers.Default) {
-                    try {
-                        activeSession.finalizeAndCollectBatch()
-                    } finally {
-                        activeSession.stop()
-                    }
+                    activeSession.finalizeAndSnapshotFrames()
                 }
             } catch (ce: CancellationException) {
                 activeSession.stop()
                 promoteForeground(capturing = false)
                 throw ce
             }
+            activeSession.stop(cancelOcr = false)
             promoteForeground(capturing = false)
-            runAnalysisInCurrentJob(batch.frames, batch.ocrTranscript, extraInstruction)
+
+            pendingOcrJob?.cancel()
+            lastFrames = frames
+            lastOcrTranscript = ""
+            lastResult = null
+            lastResultUsedOcr = false
+            lastArchiveRecordId = null
+            lastExtraInstruction = ""
+            draftExtraInstruction = ""
+
+            if (frames.isEmpty()) {
+                activeSession.cancelOcrJobs()
+                Toast.makeText(
+                    this@FloatingAssistantService,
+                    "还没有采到聊天画面，请滑屏后再点总结",
+                    Toast.LENGTH_SHORT,
+                ).show()
+                showIdleBubble()
+                return@launch
+            }
+
+            pendingOcrJob = serviceScope.async {
+                try {
+                    activeSession.awaitOcrTranscript()
+                } finally {
+                    activeSession.cancelOcrJobs()
+                }
+            }
+            showPreSendPanel(fromResult = false)
         }
     }
 
-    private fun startAnalysisWithFrames(
-        frames: List<CapturedFrame>,
-        ocrTranscript: String,
-        extraInstruction: String = "",
-    ) {
+    private fun analyzeCachedFrames(extraInstruction: String = "") {
         cancelAnalysis()
+        val ocrJob = pendingOcrJob
+        if (ocrJob != null && !ocrJob.isCompleted) {
+            showLoadingPill("等待本机 OCR 完成…")
+        }
         analyzeJob = serviceScope.launch {
-            runAnalysisInCurrentJob(frames, ocrTranscript, extraInstruction)
+            val transcript = if (ocrJob != null) {
+                val t = try {
+                    ocrJob.await()
+                } catch (ce: CancellationException) {
+                    if (!isActive) throw ce
+                    lastOcrTranscript
+                } catch (_: Throwable) {
+                    lastOcrTranscript
+                }
+                if (pendingOcrJob === ocrJob) {
+                    pendingOcrJob = null
+                }
+                lastOcrTranscript = t
+                t
+            } else {
+                lastOcrTranscript
+            }
+            runAnalysisInCurrentJob(lastFrames, transcript, extraInstruction)
         }
     }
 
@@ -486,6 +550,8 @@ class FloatingAssistantService : Service() {
 
             result.fold(
                 onSuccess = { analysis ->
+                    lastResult = analysis
+                    lastResultUsedOcr = hasOcr
                     settingsStore.markVisionModelVerified(settings.presetId, settings.model)
                     showResultSheet(analysis, frames.size, usedOcr = hasOcr)
                 },
@@ -511,10 +577,17 @@ class FloatingAssistantService : Service() {
     }
 
     private fun clearMemoryFrames() {
+        pendingOcrJob?.cancel()
+        pendingOcrJob = null
         lastFrames = emptyList()
         lastOcrTranscript = ""
         lastArchiveRecordId = null
         lastExtraInstruction = ""
+        lastResult = null
+        lastResultUsedOcr = false
+        lastErrorMessage = ""
+        draftExtraInstruction = ""
+        collapsedRestore = null
     }
 
     private fun openArchiveInApp(recordId: String?) {
@@ -532,15 +605,40 @@ class FloatingAssistantService : Service() {
     // region Overlay Views
 
     private fun showIdleBubble() {
+        collapsedRestore = null
+        showBubble(label = "屏语", accent = false) {
+            launchProjectionConsent()
+        }
+    }
+
+    private fun collapseTo(label: String, restore: () -> Unit) {
+        removeOverlay()
+        collapsedRestore = restore
+        showBubble(label = label, accent = true) {
+            val r = collapsedRestore
+            collapsedRestore = null
+            if (r != null) {
+                r()
+            } else {
+                launchProjectionConsent()
+            }
+        }
+    }
+
+    private fun showBubble(label: String, accent: Boolean, onClick: () -> Unit) {
         removeOverlay()
         val bubble = TextView(this).apply {
-            text = "屏语"
+            text = label
             setTextColor(Color.WHITE)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
             setPadding(dp(14), dp(10), dp(14), dp(10))
-            background = roundedBg(Color.parseColor("#E64B57D1"), dp(22).toFloat(), Color.parseColor("#55FFFFFF"))
+            background = if (accent) {
+                roundedBg(Color.parseColor("#E6237A5E"), dp(22).toFloat(), Color.parseColor("#886EE7B7"))
+            } else {
+                roundedBg(Color.parseColor("#E64B57D1"), dp(22).toFloat(), Color.parseColor("#55FFFFFF"))
+            }
             elevation = dp(6).toFloat()
         }
 
@@ -550,7 +648,7 @@ class FloatingAssistantService : Service() {
         val minY = safeInsets.top + dp(10)
         val maxY = (screenH - safeInsets.bottom - dp(58)).coerceAtLeast(minY)
         val initialY = (minY + (maxY - minY) * anchor.yFraction).toInt().coerceIn(minY, maxY)
-        val estimatedWidth = dp(60)
+        val estimatedWidth = if (accent) dp(92) else dp(60)
         val initialX = if (anchor.snapRight) {
             (screenW - estimatedWidth - dp(10)).coerceAtLeast(dp(10))
         } else {
@@ -569,7 +667,7 @@ class FloatingAssistantService : Service() {
             snapToEdge = true,
             onTouchActive = { wakeBubbleAlpha(bubble) },
             onTouchIdle = { scheduleBubbleDim(bubble) },
-            onClick = { launchProjectionConsent() },
+            onClick = onClick,
         )
 
         addOverlay(bubble, params)
@@ -633,7 +731,7 @@ class FloatingAssistantService : Service() {
             toggleCaptureMode()
         }
         val summarizeBtn = makePillButton("总结", Color.parseColor("#4B57D1"), Color.WHITE) {
-            finishCaptureAndAnalyze()
+            finishCaptureToPreSend()
         }
         val manualBtn = makePillButton("+1", Color.parseColor("#2A3044"), Color.WHITE) {
             captureSession?.captureManualNow()
@@ -707,7 +805,7 @@ class FloatingAssistantService : Service() {
         val cancelBtn = makePillButton("取消", Color.parseColor("#3B2830"), Color.parseColor("#FF8A9A")) {
             cancelAnalysis()
             if (lastFrames.isNotEmpty()) {
-                showRetryCard("已取消本次分析，你可以点击「重试」或「关闭并清空」。")
+                showRetryCard("已取消本次分析，你可以点击「重试分析」或「清空」。")
             } else {
                 showIdleBubble()
             }
@@ -725,6 +823,7 @@ class FloatingAssistantService : Service() {
 
     private fun showRetryCard(errorMessage: String) {
         removeOverlay()
+        lastErrorMessage = errorMessage
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(14), dp(14), dp(14), dp(14))
@@ -746,13 +845,23 @@ class FloatingAssistantService : Service() {
             maxLines = 4
         }
 
+        val actionsScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            )
+        }
         val actions = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.END
         }
-        val dismissBtn = makePillButton("关闭并清空", Color.parseColor("#2A3044"), Color.parseColor("#CBD2E0")) {
+        val dismissBtn = makePillButton("清空", Color.parseColor("#3B2830"), Color.parseColor("#FF8A9A")) {
             clearMemoryFrames()
             showIdleBubble()
+        }
+        val collapseBtn = makePillButton("收起", Color.parseColor("#2A3044"), Color.parseColor("#CBD6FF")) {
+            collapseTo("屏语·待重试") { showRetryCard(lastErrorMessage) }
         }
         val archiveId = lastArchiveRecordId
         val settingsBtn = makePillButton("去设置", Color.parseColor("#2A3044"), Color.parseColor("#CBD6FF")) {
@@ -762,9 +871,11 @@ class FloatingAssistantService : Service() {
             startActivity(intent)
         }
         val retryBtn = makePillButton("重试分析", Color.parseColor("#4B57D1"), Color.WHITE) {
-            finishCaptureAndAnalyze(extraInstruction = lastExtraInstruction)
+            analyzeCachedFrames(extraInstruction = lastExtraInstruction)
         }
         actions.addView(dismissBtn)
+        actions.addView(space(dp(6)))
+        actions.addView(collapseBtn)
         if (!archiveId.isNullOrBlank()) {
             actions.addView(space(dp(6)))
             actions.addView(
@@ -777,10 +888,11 @@ class FloatingAssistantService : Service() {
         actions.addView(settingsBtn)
         actions.addView(space(dp(6)))
         actions.addView(retryBtn)
+        actionsScroll.addView(actions)
 
         root.addView(title)
         root.addView(detail)
-        root.addView(actions)
+        root.addView(actionsScroll)
 
         val (screenW, _) = resolveScreenSize()
         val safeInsets = resolveSafeInsets()
@@ -788,6 +900,309 @@ class FloatingAssistantService : Service() {
             width = (screenW * 0.90f).toInt()
             gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
             y = safeInsets.bottom + dp(16)
+        }
+        addOverlay(root, params)
+    }
+
+    private fun showPreSendPanel(fromResult: Boolean) {
+        removeOverlay()
+        val settings = settingsStore.load()
+        val styles = settings.selectedReplyStyleIds.toMutableList()
+        var persona = settings.personaHint
+        var perStyle = settings.repliesPerStyle
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(14), dp(14), dp(14))
+            background = roundedBg(Color.parseColor("#FA181C28"), dp(18).toFloat(), Color.parseColor("#554B57D1"))
+            elevation = dp(10).toFloat()
+        }
+
+        // Header bar
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val title = TextView(this).apply {
+            text = "发送前确认 · ${lastFrames.size} 屏"
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
+            typeface = Typeface.DEFAULT_BOLD
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val statusTv = TextView(this).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            val ocrJob = pendingOcrJob
+            when {
+                !settings.recognitionMode.usesLocalOcr -> {
+                    text = "仅识图"
+                    setTextColor(Color.parseColor("#9AA3BA"))
+                }
+                ocrJob != null && ocrJob.isActive -> {
+                    text = "OCR 整理中…"
+                    setTextColor(Color.parseColor("#FFD27D"))
+                    panelStatusJob = serviceScope.launch {
+                        try {
+                            ocrJob.await()
+                        } catch (ce: CancellationException) {
+                            if (!isActive) throw ce
+                        } catch (_: Throwable) {
+                            // Ignore transient OCR error on status badge; fallback happens at send time.
+                        }
+                        if (currentView === root) {
+                            this@apply.text = "OCR 就绪"
+                            setTextColor(Color.parseColor("#6EE7B7"))
+                        }
+                    }
+                }
+                else -> {
+                    text = "OCR 就绪"
+                    setTextColor(Color.parseColor("#6EE7B7"))
+                }
+            }
+        }
+        header.addView(title)
+        header.addView(statusTv)
+        root.addView(header)
+
+        val (screenW, screenH) = resolveScreenSize()
+        val safeInsets = resolveSafeInsets()
+        val usableHeight = (screenH - safeInsets.top - safeInsets.bottom).coerceAtLeast(dp(360))
+        val scroll = ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                (usableHeight * 0.46f).toInt(),
+            ).apply {
+                topMargin = dp(8)
+            }
+        }
+        val body = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+
+        val sceneChips = mutableListOf<Pair<String, TextView>>()
+        val styleChips = mutableListOf<Pair<String, TextView>>()
+        val countChips = mutableListOf<Pair<Int, TextView>>()
+        lateinit var personaTv: TextView
+        lateinit var clearPersonaBtn: TextView
+
+        fun applyChipStyle(tv: TextView, selected: Boolean) {
+            tv.background = roundedBg(
+                if (selected) Color.parseColor("#4B57D1") else Color.parseColor("#262D45"),
+                dp(14).toFloat(),
+            )
+            tv.setTextColor(if (selected) Color.WHITE else Color.parseColor("#CBD6FF"))
+        }
+
+        fun refresh() {
+            val matchedSceneId = ChatPresets.matchScenePresetId(styles, persona)
+            for ((id, tv) in sceneChips) {
+                applyChipStyle(tv, id == matchedSceneId)
+            }
+            val selectedSet = styles.toSet()
+            for ((id, tv) in styleChips) {
+                applyChipStyle(tv, id in selectedSet)
+            }
+            for ((n, tv) in countChips) {
+                applyChipStyle(tv, n == perStyle)
+            }
+            if (persona.isBlank()) {
+                personaTv.text = "未设置（可在 App 首页补充）"
+                personaTv.setTextColor(Color.parseColor("#8B92A6"))
+                clearPersonaBtn.visibility = View.GONE
+            } else {
+                personaTv.text = persona
+                personaTv.setTextColor(Color.parseColor("#EEF1F8"))
+                clearPersonaBtn.visibility = View.VISIBLE
+            }
+        }
+
+        // 1. Scene presets
+        body.addView(sectionLabel("快捷场景"))
+        val sceneScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+        }
+        val sceneRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        for ((idx, scene) in ChatPresets.scenePresets.withIndex()) {
+            if (idx > 0) sceneRow.addView(space(dp(6)))
+            val chip = makePillButton(scene.label, Color.parseColor("#262D45"), Color.parseColor("#CBD6FF")) {
+                styles.clear()
+                styles.addAll(scene.styleIds)
+                persona = scene.personaHint
+                settingsStore.saveReplyStyleIds(styles)
+                settingsStore.savePersonaHint(persona)
+                refresh()
+            }
+            sceneChips += scene.id to chip
+            sceneRow.addView(chip)
+        }
+        sceneScroll.addView(sceneRow)
+        body.addView(sceneScroll)
+
+        // 2. Reply styles (grouped multi-select)
+        body.addView(sectionLabel("回复风格（可多选，不选则 AI 自动挑）"))
+        for (group in ChatPresets.replyStyleGroups) {
+            body.addView(
+                TextView(this).apply {
+                    text = group
+                    setTextColor(Color.parseColor("#95A4FF"))
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                    typeface = Typeface.DEFAULT_BOLD
+                    setPadding(dp(2), dp(6), dp(2), dp(4))
+                },
+            )
+            val groupScroll = HorizontalScrollView(this).apply {
+                isHorizontalScrollBarEnabled = false
+            }
+            val groupRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            val options = ChatPresets.replyStyleOptions.filter { it.group == group }
+            for ((idx, opt) in options.withIndex()) {
+                if (idx > 0) groupRow.addView(space(dp(6)))
+                val chip = makePillButton(opt.label, Color.parseColor("#262D45"), Color.parseColor("#CBD6FF")) {
+                    if (opt.id in styles) {
+                        styles.removeAll { it == opt.id }
+                    } else {
+                        styles.add(opt.id)
+                    }
+                    settingsStore.saveReplyStyleIds(styles)
+                    refresh()
+                }
+                styleChips += opt.id to chip
+                groupRow.addView(chip)
+            }
+            groupScroll.addView(groupRow)
+            body.addView(groupScroll)
+        }
+
+        // 3. Replies per style
+        body.addView(sectionLabel("每种风格条数"))
+        val countRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        for ((idx, count) in ChatPresets.repliesPerStyleOptions.withIndex()) {
+            if (idx > 0) countRow.addView(space(dp(6)))
+            val chip = makePillButton("${count} 条", Color.parseColor("#262D45"), Color.parseColor("#CBD6FF")) {
+                perStyle = count
+                settingsStore.saveRepliesPerStyle(count)
+                refresh()
+            }
+            countChips += count to chip
+            countRow.addView(chip)
+        }
+        body.addView(countRow)
+
+        // 4. Persona hint
+        body.addView(sectionLabel("人设/偏好"))
+        val personaRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        personaTv = TextView(this).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            background = roundedBg(Color.parseColor("#23283B"), dp(10).toFloat())
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        clearPersonaBtn = makePillButton("清除", Color.parseColor("#3B2830"), Color.parseColor("#FF8A9A")) {
+            persona = ""
+            settingsStore.savePersonaHint("")
+            refresh()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                marginStart = dp(8)
+            }
+        }
+        personaRow.addView(personaTv)
+        personaRow.addView(clearPersonaBtn)
+        body.addView(personaRow)
+
+        scroll.addView(body)
+        root.addView(scroll)
+
+        // Extra instruction input
+        val extraInput = EditText(this).apply {
+            hint = "本次额外要求（可选），如：约明天下午 3 点"
+            setHintTextColor(Color.parseColor("#8B92A6"))
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            inputType = InputType.TYPE_CLASS_TEXT
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            background = roundedBg(Color.parseColor("#23283B"), dp(10).toFloat())
+            setText(draftExtraInstruction)
+            setSelection(text.length)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                topMargin = dp(8)
+            }
+            addTextChangedListener(
+                object : TextWatcher {
+                    override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+                    override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+                    override fun afterTextChanged(s: Editable?) {
+                        draftExtraInstruction = s?.toString().orEmpty()
+                    }
+                },
+            )
+        }
+        root.addView(extraInput)
+
+        // Bottom actions
+        val actions = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END or Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                topMargin = dp(10)
+            }
+        }
+        val leftBtn = if (fromResult && lastResult != null) {
+            makePillButton("返回结果", Color.parseColor("#2A3044"), Color.parseColor("#CBD2E0")) {
+                showResultSheet(lastResult!!, lastFrames.size, lastResultUsedOcr)
+            }
+        } else {
+            makePillButton("放弃", Color.parseColor("#3B2830"), Color.parseColor("#FF8A9A")) {
+                clearMemoryFrames()
+                showIdleBubble()
+            }
+        }
+        val collapseBtn = makePillButton("收起", Color.parseColor("#2A3044"), Color.parseColor("#CBD6FF")) {
+            collapseTo("屏语·待发送") { showPreSendPanel(fromResult) }
+        }
+        val sendBtn = makePillButton("发送分析", Color.parseColor("#4B57D1"), Color.WHITE) {
+            analyzeCachedFrames(extraInstruction = draftExtraInstruction.trim())
+        }
+        actions.addView(leftBtn)
+        actions.addView(space(dp(6)))
+        actions.addView(collapseBtn)
+        actions.addView(space(dp(6)))
+        actions.addView(sendBtn)
+        root.addView(actions)
+
+        refresh()
+
+        val params = baseOverlayParams(focusable = true).apply {
+            width = (screenW * 0.92f).toInt()
+            gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            y = safeInsets.bottom + dp(12)
+            softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
         }
         addOverlay(root, params)
     }
@@ -808,14 +1223,19 @@ class FloatingAssistantService : Service() {
         }
         val title = TextView(this).apply {
             val ocrTag = if (usedOcr) " · OCR" else ""
-            text = "屏语总结 · $frameCount 屏$ocrTag"
+            text = "总结 · $frameCount 屏$ocrTag"
             setTextColor(Color.WHITE)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
             typeface = Typeface.DEFAULT_BOLD
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
         val archiveId = lastArchiveRecordId
-        val closeBtn = makePillButton("收起并清空", Color.parseColor("#2A3044"), Color.parseColor("#CBD2E0")) {
+        val collapseBtn = makePillButton("收起", Color.parseColor("#2A3044"), Color.parseColor("#CBD6FF")) {
+            collapseTo("屏语·结果") { showResultSheet(result, frameCount, usedOcr) }
+        }
+        val closeBtn = makePillButton("清空", Color.parseColor("#3B2830"), Color.parseColor("#FF8A9A")) {
             clearMemoryFrames()
             showIdleBubble()
         }
@@ -828,6 +1248,8 @@ class FloatingAssistantService : Service() {
             )
             header.addView(space(dp(6)))
         }
+        header.addView(collapseBtn)
+        header.addView(space(dp(6)))
         header.addView(closeBtn)
         root.addView(header)
 
@@ -974,12 +1396,17 @@ class FloatingAssistantService : Service() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        for ((index, pair) in ChatPresets.quickRefineOptions.withIndex()) {
+        quickRow.addView(
+            makePillButton("换风格", Color.parseColor("#4B57D1"), Color.WHITE) {
+                showPreSendPanel(fromResult = true)
+            },
+        )
+        for (pair in ChatPresets.quickRefineOptions) {
             val (label, prompt) = pair
-            if (index > 0) quickRow.addView(space(dp(6)))
+            quickRow.addView(space(dp(6)))
             quickRow.addView(
                 makePillButton(label, Color.parseColor("#262D45"), Color.parseColor("#CBD6FF")) {
-                    finishCaptureAndAnalyze(extraInstruction = prompt)
+                    analyzeCachedFrames(extraInstruction = prompt)
                 },
             )
         }
@@ -1008,7 +1435,7 @@ class FloatingAssistantService : Service() {
         val refineBtn = makePillButton("重写", Color.parseColor("#4B57D1"), Color.WHITE) {
             val instruction = refineInput.text.toString().trim()
             if (instruction.isNotEmpty()) {
-                finishCaptureAndAnalyze(extraInstruction = instruction)
+                analyzeCachedFrames(extraInstruction = instruction)
             }
         }
         refineRow.addView(refineInput)
@@ -1206,6 +1633,8 @@ class FloatingAssistantService : Service() {
     private fun removeOverlay() {
         idleDimJob?.cancel()
         idleDimJob = null
+        panelStatusJob?.cancel()
+        panelStatusJob = null
         overlayScreenRect = null
         currentView?.let { runCatching { windowManager.removeView(it) } }
         currentView = null

@@ -350,6 +350,7 @@ private fun ChatLensHomeScreen(
         model = model,
         personaHint = personaHint,
         selectedReplyStyleIds = selectedReplyStyleIds,
+        repliesPerStyle = repliesPerStyle,
         maxFrames = maxFrames,
         imageDetailMode = imageDetailMode,
         recognitionMode = recognitionMode,
@@ -476,6 +477,11 @@ private fun ChatLensHomeScreen(
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_RESUME -> {
+                    val fresh = store.load()
+                    personaHint = fresh.personaHint
+                    selectedReplyStyleIds = fresh.selectedReplyStyleIds
+                    repliesPerStyle = fresh.repliesPerStyle
+                    captureMode = fresh.captureMode
                     hasOverlayPermission = Settings.canDrawOverlays(context)
                     hasAccessibilityEnabled = ChatLensAccessibilityService.isEnabledInSettings(context)
                     verifiedVisionModels = store.loadVerifiedVisionModels(presetId)

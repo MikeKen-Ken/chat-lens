@@ -12,6 +12,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.content.res.Configuration
+import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.Rect
@@ -29,6 +30,7 @@ import android.text.Editable
 import android.text.InputType
 import android.text.TextUtils
 import android.text.TextWatcher
+import android.util.Base64
 import android.util.DisplayMetrics
 import android.util.TypedValue
 import android.view.Display
@@ -67,10 +69,13 @@ import com.chatlens.core.ai.FollowUpStrategy
 import com.chatlens.core.ai.OpenAiVisionClient
 import com.chatlens.core.ai.PromptBuilder
 import com.chatlens.core.ai.ProviderPresets
+import com.chatlens.core.ai.RecognitionMode
 import com.chatlens.core.capture.AutoStep
 import com.chatlens.core.capture.CaptureMode
 import com.chatlens.core.capture.ScrollDirection
 import com.chatlens.core.capture.ScrollSamplerConfig
+import com.chatlens.core.ocr.FrameOcrResult
+import com.chatlens.core.ocr.OcrTranscriptMerger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
@@ -79,6 +84,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -114,15 +120,17 @@ class FloatingAssistantService : Service() {
     private var idleDimJob: Job? = null
 
     private var sessionMode: CaptureMode = CaptureMode.AUTO_SCROLL
+    private var captureUsedLocalOcr: Boolean = false
     private var lastFrames: List<CapturedFrame> = emptyList()
     private var lastOcrTranscript: String = ""
+    private var lastOcrCompleted: Boolean = false
     private var lastArchiveRecordId: String? = null
     private var lastExtraInstruction: String = ""
     private var lastAttemptLoadingLabel: String = ""
     private var lastAttemptFromSettingsEdit: Boolean = false
     private var lastResult: ChatAnalysisResult? = null
     private var activeAnalysisSession: AnalysisSession? = null
-    private var lastResultUsedOcr: Boolean = false
+    private var lastResultHeaderTag: String = ""
     private var lastErrorMessage: String = ""
     private var pendingOcrJob: Deferred<String>? = null
     private var draftExtraInstruction: String = ""
@@ -254,6 +262,7 @@ class FloatingAssistantService : Service() {
 
         val samplerConfig = ScrollSamplerConfig(maxFramesPerSession = settings.maxFrames)
         val activeOcrEngine = if (settings.recognitionMode.usesLocalOcr) getOrCreateOcrEngine() else null
+        captureUsedLocalOcr = (activeOcrEngine != null)
         if (activeOcrEngine != null) {
             serviceScope.launch(Dispatchers.Default) {
                 activeOcrEngine.warmUp()
@@ -434,15 +443,18 @@ class FloatingAssistantService : Service() {
                 promoteForeground(capturing = false)
                 throw ce
             }
-            activeSession.stop(cancelOcr = false)
+            val sessionRanOcr = captureUsedLocalOcr
+            activeSession.stop(cancelOcr = !sessionRanOcr)
             promoteForeground(capturing = false)
 
             pendingOcrJob?.cancel()
+            pendingOcrJob = null
             lastFrames = frames
             lastOcrTranscript = ""
+            lastOcrCompleted = false
             lastResult = null
             activeAnalysisSession = null
-            lastResultUsedOcr = false
+            lastResultHeaderTag = ""
             lastArchiveRecordId = null
             lastExtraInstruction = ""
             lastAttemptLoadingLabel = ""
@@ -460,15 +472,68 @@ class FloatingAssistantService : Service() {
                 return@launch
             }
 
-            pendingOcrJob = serviceScope.async {
-                try {
-                    activeSession.awaitOcrTranscript()
-                } finally {
-                    activeSession.cancelOcrJobs()
+            if (sessionRanOcr) {
+                pendingOcrJob = serviceScope.async {
+                    try {
+                        val merged = activeSession.awaitOcrTranscript()
+                        if (lastFrames === frames) {
+                            lastOcrTranscript = merged
+                            lastOcrCompleted = true
+                        }
+                        merged
+                    } finally {
+                        activeSession.cancelOcrJobs()
+                    }
                 }
+            } else {
+                activeSession.cancelOcrJobs()
             }
             showPreSendPanel(fromResult = false)
         }
+    }
+
+    private fun ensureOcrStartedForCachedFrames(): Deferred<String>? {
+        val framesSnapshot = lastFrames
+        if (framesSnapshot.isEmpty() || lastOcrCompleted) return null
+        val existing = pendingOcrJob
+        if (existing != null && !existing.isCancelled) return existing
+
+        val engine = getOrCreateOcrEngine()
+        val job = serviceScope.async {
+            val merged = runOnDemandOcrForFrames(framesSnapshot, engine)
+            if (lastFrames === framesSnapshot) {
+                lastOcrTranscript = merged
+                lastOcrCompleted = true
+            }
+            merged
+        }
+        pendingOcrJob = job
+        return job
+    }
+
+    private suspend fun runOnDemandOcrForFrames(
+        frames: List<CapturedFrame>,
+        engine: LocalChatOcrEngine,
+    ): String = withContext(Dispatchers.Default) {
+        engine.warmUp()
+        val results = mutableListOf<FrameOcrResult>()
+        for ((idx, frame) in frames.withIndex()) {
+            if (!currentCoroutineContext().isActive) break
+            val bytes = runCatching { Base64.decode(frame.jpegBase64, Base64.DEFAULT) }.getOrNull()
+                ?: continue
+            val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: continue
+            try {
+                val res = engine.recognize(bitmap, frameIndex = idx + 1, excludeRect = null)
+                if (res != null) {
+                    results.add(res)
+                }
+            } finally {
+                if (!bitmap.isRecycled) {
+                    bitmap.recycle()
+                }
+            }
+        }
+        OcrTranscriptMerger.merge(results).formattedText
     }
 
     private fun analyzeCachedFrames(
@@ -477,27 +542,34 @@ class FloatingAssistantService : Service() {
         fromSettingsEdit: Boolean = false,
     ) {
         cancelAnalysis()
-        val ocrJob = pendingOcrJob
+        val settings = settingsStore.load()
+        val needsOcr = settings.recognitionMode.usesLocalOcr
+        val ocrJob = if (needsOcr) ensureOcrStartedForCachedFrames() else null
         if (ocrJob != null && !ocrJob.isCompleted) {
             showLoadingPill("等待本机 OCR 完成…")
         }
         analyzeJob = serviceScope.launch {
-            val transcript = if (ocrJob != null) {
-                val t = try {
-                    ocrJob.await()
-                } catch (ce: CancellationException) {
-                    if (!isActive) throw ce
-                    lastOcrTranscript
-                } catch (_: Throwable) {
+            val transcript = if (needsOcr) {
+                if (ocrJob != null) {
+                    val t = try {
+                        ocrJob.await()
+                    } catch (ce: CancellationException) {
+                        if (!isActive) throw ce
+                        lastOcrTranscript
+                    } catch (_: Throwable) {
+                        lastOcrTranscript
+                    }
+                    if (pendingOcrJob === ocrJob) {
+                        pendingOcrJob = null
+                    }
+                    lastOcrTranscript = t
+                    lastOcrCompleted = true
+                    t
+                } else {
                     lastOcrTranscript
                 }
-                if (pendingOcrJob === ocrJob) {
-                    pendingOcrJob = null
-                }
-                lastOcrTranscript = t
-                t
             } else {
-                lastOcrTranscript
+                ""
             }
             runAnalysisInCurrentJob(
                 frames = lastFrames,
@@ -523,7 +595,9 @@ class FloatingAssistantService : Service() {
         }
 
         lastFrames = frames
-        lastOcrTranscript = ocrTranscript
+        if (ocrTranscript.isNotBlank()) {
+            lastOcrTranscript = ocrTranscript
+        }
         lastExtraInstruction = extraInstruction
         lastAttemptLoadingLabel = loadingLabel
         lastAttemptFromSettingsEdit = fromSettingsEdit
@@ -534,6 +608,7 @@ class FloatingAssistantService : Service() {
             return
         }
 
+        val effectiveOcr = if (settings.recognitionMode.usesLocalOcr) ocrTranscript.trim() else ""
         val providerName = ProviderPresets.byId(settings.presetId).shortName
         val existingSession = activeAnalysisSession
         val canContinue = existingSession != null &&
@@ -598,7 +673,7 @@ class FloatingAssistantService : Service() {
                                 imageDetailModeId = settings.imageDetailMode.id,
                                 sentImagesCount = sentImagesCount,
                                 frames = frames,
-                                ocrTranscript = ocrTranscript,
+                                ocrTranscript = effectiveOcr,
                                 sentUserPrompt = "$strategyTag\n$recordedPrompt",
                                 extraInstruction = extraInstruction,
                                 latencyMs = latencyMs,
@@ -617,10 +692,16 @@ class FloatingAssistantService : Service() {
                     onSuccess = { followUpOutcome ->
                         activeAnalysisSession = followUpOutcome.updatedSession
                         lastResult = followUpOutcome.result
-                        val usedOcr = existingSession.initialRequest.ocrTranscript.isNotBlank()
-                        lastResultUsedOcr = usedOcr
+                        val hasEffectiveOcr = existingSession.initialRequest.hasEffectiveOcr()
+                        val initialSentImages = existingSession.initialRequest.sentImagesCount()
+                        val headerTag = RecognitionMode.resultHeaderTag(
+                            mode = existingSession.initialRequest.recognitionMode,
+                            hasEffectiveOcr = hasEffectiveOcr,
+                            sentImagesCount = initialSentImages,
+                        )
+                        lastResultHeaderTag = headerTag
                         settingsStore.markVisionModelVerified(settings.presetId, settings.model)
-                        showResultSheet(followUpOutcome.result, frames.size, usedOcr = usedOcr)
+                        showResultSheet(followUpOutcome.result, frames.size, modeTag = headerTag)
                     },
                     onFailure = { err ->
                         showRetryCard(err.message ?: "AI 续写失败，请检查网络或模型配置")
@@ -633,16 +714,6 @@ class FloatingAssistantService : Service() {
         }
 
         activeAnalysisSession = null
-        val loadingText = when {
-            ocrTranscript.isNotBlank() && settings.recognitionMode.sendsImages ->
-                "正在结合 OCR 与 ${frames.size} 屏画面分析…"
-            ocrTranscript.isNotBlank() ->
-                "正在分析本机 OCR 提取的 ${frames.size} 屏对话…"
-            else ->
-                "正在阅读 ${frames.size} 屏对话…"
-        }
-        showLoadingPill(loadingText)
-
         val request = AnalysisRequest(
             frames = frames,
             userInstruction = extraInstruction,
@@ -651,15 +722,20 @@ class FloatingAssistantService : Service() {
             goalHint = ChatPresets.goalById(settings.goalId).promptDesc,
             preferredStyles = ChatPresets.resolveStylePrompts(settings.selectedReplyStyleIds),
             repliesPerStyle = settings.repliesPerStyle,
-            ocrTranscript = ocrTranscript,
+            ocrTranscript = effectiveOcr,
             recognitionMode = settings.recognitionMode,
         )
-        val hasOcr = ocrTranscript.isNotBlank()
-        val sentImagesCount = if (frames.isNotEmpty() && (settings.recognitionMode.sendsImages || !hasOcr)) {
-            frames.size
-        } else {
-            0
+        val hasOcr = request.hasEffectiveOcr()
+        val sentImagesCount = request.sentImagesCount()
+        val loadingText = when {
+            hasOcr && sentImagesCount > 0 ->
+                "正在结合 OCR 与 ${frames.size} 屏画面分析…"
+            hasOcr ->
+                "正在分析本机 OCR 提取的 ${frames.size} 屏对话…"
+            else ->
+                "正在发送 ${frames.size} 屏原图给视觉模型…"
         }
+        showLoadingPill(loadingText)
         val sentPrompt = PromptBuilder.buildUserInstruction(request)
         val startedAtMs = SystemClock.elapsedRealtime()
 
@@ -683,7 +759,7 @@ class FloatingAssistantService : Service() {
                             imageDetailModeId = settings.imageDetailMode.id,
                             sentImagesCount = sentImagesCount,
                             frames = frames,
-                            ocrTranscript = ocrTranscript,
+                            ocrTranscript = effectiveOcr,
                             sentUserPrompt = sentPrompt,
                             extraInstruction = extraInstruction,
                             latencyMs = latencyMs,
@@ -706,9 +782,14 @@ class FloatingAssistantService : Service() {
                         result = analysis,
                     )
                     lastResult = analysis
-                    lastResultUsedOcr = hasOcr
+                    val headerTag = RecognitionMode.resultHeaderTag(
+                        mode = settings.recognitionMode,
+                        hasEffectiveOcr = hasOcr,
+                        sentImagesCount = sentImagesCount,
+                    )
+                    lastResultHeaderTag = headerTag
                     settingsStore.markVisionModelVerified(settings.presetId, settings.model)
-                    showResultSheet(analysis, frames.size, usedOcr = hasOcr)
+                    showResultSheet(analysis, frames.size, modeTag = headerTag)
                 },
                 onFailure = { err ->
                     showRetryCard(err.message ?: "AI 总结失败，请检查网络或模型配置")
@@ -734,15 +815,17 @@ class FloatingAssistantService : Service() {
     private fun clearMemoryFrames() {
         pendingOcrJob?.cancel()
         pendingOcrJob = null
+        captureUsedLocalOcr = false
         lastFrames = emptyList()
         lastOcrTranscript = ""
+        lastOcrCompleted = false
         lastArchiveRecordId = null
         lastExtraInstruction = ""
         lastAttemptLoadingLabel = ""
         lastAttemptFromSettingsEdit = false
         lastResult = null
         activeAnalysisSession = null
-        lastResultUsedOcr = false
+        lastResultHeaderTag = ""
         lastErrorMessage = ""
         draftExtraInstruction = ""
         collapsedRestore = null
@@ -1034,6 +1117,9 @@ class FloatingAssistantService : Service() {
             collapseTo("屏语·待重试") { showRetryCard(lastErrorMessage) }
         }
         val archiveId = lastArchiveRecordId
+        val editModeBtn = makePillButton("换设定", palette.neutralBtnBg, palette.neutralBtnFg) {
+            showPreSendPanel(fromResult = lastResult != null)
+        }
         val settingsBtn = makePillButton("去设置", palette.neutralBtnBg, palette.neutralBtnFg) {
             val intent = Intent(this, MainActivity::class.java).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
@@ -1059,6 +1145,8 @@ class FloatingAssistantService : Service() {
             )
         }
         actions.addView(space(dp(6)))
+        actions.addView(editModeBtn)
+        actions.addView(space(dp(6)))
         actions.addView(settingsBtn)
         actions.addView(space(dp(6)))
         actions.addView(retryBtn)
@@ -1083,6 +1171,7 @@ class FloatingAssistantService : Service() {
         activeOverlayRebuilder = { showPreSendPanel(fromResult) }
         val palette = OverlayTheme.resolve(this)
         val settings = settingsStore.load()
+        var recognitionMode = settings.recognitionMode
         var relationId = settings.relationId
         var goalId = settings.goalId
         val styles = settings.selectedReplyStyleIds.toMutableList()
@@ -1113,34 +1202,6 @@ class FloatingAssistantService : Service() {
         }
         val statusTv = TextView(this).apply {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-            val ocrJob = pendingOcrJob
-            when {
-                !settings.recognitionMode.usesLocalOcr -> {
-                    text = "仅识图"
-                    setTextColor(palette.textMuted)
-                }
-                ocrJob != null && ocrJob.isActive -> {
-                    text = "OCR 整理中…"
-                    setTextColor(palette.warnFg)
-                    panelStatusJob = serviceScope.launch {
-                        try {
-                            ocrJob.await()
-                        } catch (ce: CancellationException) {
-                            if (!isActive) throw ce
-                        } catch (_: Throwable) {
-                            // Ignore transient OCR error on status badge; fallback happens at send time.
-                        }
-                        if (currentView === root) {
-                            this@apply.text = "OCR 就绪"
-                            setTextColor(palette.successFg)
-                        }
-                    }
-                }
-                else -> {
-                    text = "OCR 就绪"
-                    setTextColor(palette.successFg)
-                }
-            }
         }
         header.addView(title)
         header.addView(statusTv)
@@ -1150,7 +1211,34 @@ class FloatingAssistantService : Service() {
         val safeInsets = resolveSafeInsets()
         val usableHeight = (screenH - safeInsets.top - safeInsets.bottom).coerceAtLeast(dp(360))
 
-        // 2. Side-by-side Dropdown Selectors: 对方关系 × 沟通目的
+        // 2. Send mode confirmation: 仅发 OCR / OCR + 发图 / 仅发原图
+        val modeSection = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            background = roundedBg(palette.cardBg, dp(11).toFloat(), palette.cardBorder)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                topMargin = dp(8)
+            }
+        }
+        val modeSegmentedRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val modeOptions = listOf(
+            RecognitionMode.OCR_TEXT_ONLY to "仅发 OCR",
+            RecognitionMode.OCR_AND_VISION to "OCR + 发图",
+            RecognitionMode.VISION_ONLY to "仅发原图",
+        )
+        val modeSegmentViews = mutableListOf<Pair<RecognitionMode, TextView>>()
+        val modeHintTv = TextView(this).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            setPadding(dp(2), dp(6), dp(2), 0)
+        }
+
+        // 3. Side-by-side Dropdown Selectors: 对方关系 × 沟通目的
         val dropdownRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -1158,7 +1246,7 @@ class FloatingAssistantService : Service() {
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
             ).apply {
-                topMargin = dp(10)
+                topMargin = dp(8)
             }
         }
 
@@ -1205,9 +1293,8 @@ class FloatingAssistantService : Service() {
         dropdownRow.addView(relationTrigger)
         dropdownRow.addView(space(dp(8)))
         dropdownRow.addView(goalTrigger)
-        root.addView(dropdownRow)
 
-        // 3. Layered content area: normal form + in-panel 2-column dropdown popup
+        // 4. Layered content area: normal form + in-panel 2-column dropdown popup
         val contentFrame = FrameLayout(this).apply {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
@@ -1225,7 +1312,7 @@ class FloatingAssistantService : Service() {
             )
         }
 
-        val maxBodyHeight = (usableHeight * 0.44f).toInt()
+        val maxBodyHeight = (usableHeight * 0.38f).toInt()
         val scroll = object : ScrollView(this) {
             override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
                 val cappedHeightSpec = MeasureSpec.makeMeasureSpec(maxBodyHeight, MeasureSpec.AT_MOST)
@@ -1252,6 +1339,7 @@ class FloatingAssistantService : Service() {
         lateinit var dropdownScrim: FrameLayout
         lateinit var dropdownCard: LinearLayout
         lateinit var extraInput: EditText
+        lateinit var sendBtn: TextView
 
         fun hideKeyboard() {
             runCatching {
@@ -1282,6 +1370,57 @@ class FloatingAssistantService : Service() {
         }
 
         lateinit var refreshAll: () -> Unit
+
+        fun observePendingOcrIfNeeded() {
+            if (!recognitionMode.usesLocalOcr) return
+            val job = ensureOcrStartedForCachedFrames() ?: return
+            panelStatusJob?.cancel()
+            panelStatusJob = serviceScope.launch {
+                try {
+                    job.await()
+                } catch (ce: CancellationException) {
+                    if (!isActive) throw ce
+                } catch (_: Throwable) {
+                    // Ignore transient OCR error on status badge; fallback happens at send time.
+                }
+                if (currentView === root) {
+                    refreshAll()
+                }
+            }
+        }
+
+        for ((idx, pair) in modeOptions.withIndex()) {
+            val (mode, label) = pair
+            val seg = TextView(this).apply {
+                text = label
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                typeface = Typeface.DEFAULT_BOLD
+                gravity = Gravity.CENTER
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                setPadding(dp(6), dp(6), dp(6), dp(6))
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    if (idx > 0) marginStart = dp(6)
+                }
+                setOnClickListener {
+                    if (recognitionMode == mode) return@setOnClickListener
+                    hideKeyboard()
+                    openDropdown = null
+                    recognitionMode = mode
+                    settingsStore.saveRecognitionMode(mode)
+                    if (mode.usesLocalOcr) {
+                        observePendingOcrIfNeeded()
+                    }
+                    refreshAll()
+                }
+            }
+            modeSegmentViews += mode to seg
+            modeSegmentedRow.addView(seg)
+        }
+        modeSection.addView(modeSegmentedRow)
+        modeSection.addView(modeHintTv)
+        root.addView(modeSection)
+        root.addView(dropdownRow)
 
         fun populateDropdownMenu(kind: String?) {
             if (kind == null) {
@@ -1357,6 +1496,44 @@ class FloatingAssistantService : Service() {
         }
 
         refreshAll = {
+            val ocrChars = lastOcrTranscript.trim().length
+            when {
+                !recognitionMode.usesLocalOcr -> {
+                    statusTv.text = "不用 OCR"
+                    statusTv.setTextColor(palette.textMuted)
+                }
+                lastOcrCompleted && ocrChars > 0 -> {
+                    statusTv.text = "OCR 就绪 · ${ocrChars}字"
+                    statusTv.setTextColor(palette.successFg)
+                }
+                lastOcrCompleted -> {
+                    statusTv.text = "OCR 无文字"
+                    statusTv.setTextColor(palette.warnFg)
+                }
+                else -> {
+                    statusTv.text = "OCR 整理中…"
+                    statusTv.setTextColor(palette.warnFg)
+                }
+            }
+
+            for ((mode, segView) in modeSegmentViews) {
+                val selected = mode == recognitionMode
+                segView.background = if (selected) {
+                    roundedBg(palette.chipSelectedBg, dp(9).toFloat())
+                } else {
+                    roundedBg(palette.panelBg, dp(9).toFloat(), palette.chipUnselectedBorder)
+                }
+                segView.setTextColor(if (selected) palette.chipSelectedFg else palette.textSecondary)
+            }
+            val modeSummary = recognitionMode.describePreSend(
+                frameCount = lastFrames.size,
+                ocrCompleted = lastOcrCompleted,
+                ocrCharCount = ocrChars,
+            )
+            modeHintTv.text = modeSummary.hintText
+            modeHintTv.setTextColor(if (modeSummary.isWarningHint) palette.warnFg else palette.textSecondary)
+            sendBtn.text = modeSummary.sendButtonLabel
+
             val activeRel = ChatPresets.relationById(relationId)
             val activeGoal = ChatPresets.goalById(goalId)
             relationValueTv.text = activeRel.label
@@ -1573,7 +1750,7 @@ class FloatingAssistantService : Service() {
         }
         val leftBtn = if (fromResult && lastResult != null) {
             makePillButton("返回结果", palette.neutralBtnBg, palette.neutralBtnFg) {
-                showResultSheet(lastResult!!, lastFrames.size, lastResultUsedOcr)
+                showResultSheet(lastResult!!, lastFrames.size, lastResultHeaderTag)
             }
         } else {
             makePillButton("放弃", palette.dangerBtnBg, palette.dangerBtnFg) {
@@ -1584,7 +1761,7 @@ class FloatingAssistantService : Service() {
         val collapseBtn = makePillButton("收起", palette.neutralBtnBg, palette.neutralBtnFg) {
             collapseTo("屏语·待发送") { showPreSendPanel(fromResult) }
         }
-        val sendBtn = makePillButton("发送分析", palette.accent, Color.WHITE) {
+        sendBtn = makePillButton("发送分析", palette.accent, Color.WHITE) {
             analyzeCachedFrames(
                 extraInstruction = draftExtraInstruction.trim(),
                 fromSettingsEdit = fromResult,
@@ -1631,6 +1808,7 @@ class FloatingAssistantService : Service() {
         root.addView(contentFrame)
 
         refreshAll()
+        observePendingOcrIfNeeded()
 
         val params = baseOverlayParams(focusable = true).apply {
             width = (screenW * 0.92f).toInt()
@@ -1641,9 +1819,9 @@ class FloatingAssistantService : Service() {
         addOverlay(root, params)
     }
 
-    private fun showResultSheet(result: ChatAnalysisResult, frameCount: Int, usedOcr: Boolean = false) {
+    private fun showResultSheet(result: ChatAnalysisResult, frameCount: Int, modeTag: String = "") {
         removeOverlay()
-        activeOverlayRebuilder = { showResultSheet(result, frameCount, usedOcr) }
+        activeOverlayRebuilder = { showResultSheet(result, frameCount, modeTag) }
         val palette = OverlayTheme.resolve(this)
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -1658,8 +1836,8 @@ class FloatingAssistantService : Service() {
             gravity = Gravity.CENTER_VERTICAL
         }
         val title = TextView(this).apply {
-            val ocrTag = if (usedOcr) " · OCR" else ""
-            text = "总结 · $frameCount 屏$ocrTag"
+            val tagSuffix = if (modeTag.isNotBlank()) " · $modeTag" else ""
+            text = "总结 · $frameCount 屏$tagSuffix"
             setTextColor(palette.textPrimary)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
             typeface = Typeface.DEFAULT_BOLD
@@ -1669,7 +1847,7 @@ class FloatingAssistantService : Service() {
         }
         val archiveId = lastArchiveRecordId
         val collapseBtn = makePillButton("收起", palette.neutralBtnBg, palette.neutralBtnFg) {
-            collapseTo("屏语·结果") { showResultSheet(result, frameCount, usedOcr) }
+            collapseTo("屏语·结果") { showResultSheet(result, frameCount, modeTag) }
         }
         val closeBtn = makePillButton("清空", palette.dangerBtnBg, palette.dangerBtnFg) {
             clearMemoryFrames()

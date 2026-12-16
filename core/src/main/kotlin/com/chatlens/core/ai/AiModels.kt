@@ -33,6 +33,12 @@ enum class ImageDetailMode(
     }
 }
 
+data class PreSendModeSummary(
+    val hintText: String,
+    val isWarningHint: Boolean,
+    val sendButtonLabel: String,
+)
+
 enum class RecognitionMode(
     val id: String,
     val label: String,
@@ -65,8 +71,67 @@ enum class RecognitionMode(
     val sendsImages: Boolean
         get() = this != OCR_TEXT_ONLY
 
+    fun describePreSend(
+        frameCount: Int,
+        ocrCompleted: Boolean,
+        ocrCharCount: Int,
+    ): PreSendModeSummary = when (this) {
+        OCR_TEXT_ONLY -> when {
+            ocrCompleted && ocrCharCount == 0 -> PreSendModeSummary(
+                hintText = "未识别到文字，发送时将自动改发 ${frameCount} 屏原图",
+                isWarningHint = true,
+                sendButtonLabel = "发送(${frameCount}图)",
+            )
+            ocrCompleted && ocrCharCount > 0 -> PreSendModeSummary(
+                hintText = "只发本机 OCR 文字（约 ${ocrCharCount} 字），不发图片 · 省流快速",
+                isWarningHint = false,
+                sendButtonLabel = "仅发 OCR",
+            )
+            else -> PreSendModeSummary(
+                hintText = "只发本机 OCR 文字，不发图片 · 省流快速（正在提字…）",
+                isWarningHint = false,
+                sendButtonLabel = "仅发 OCR",
+            )
+        }
+
+        OCR_AND_VISION -> when {
+            ocrCompleted && ocrCharCount > 0 -> PreSendModeSummary(
+                hintText = "发送 OCR 文字（约 ${ocrCharCount} 字）+ 全部 ${frameCount} 屏原图 · 准且能看表情/配图",
+                isWarningHint = false,
+                sendButtonLabel = "发OCR+${frameCount}图",
+            )
+            ocrCompleted && ocrCharCount == 0 -> PreSendModeSummary(
+                hintText = "未识别到文字，将发送全部 ${frameCount} 屏原图给视觉模型",
+                isWarningHint = false,
+                sendButtonLabel = "发OCR+${frameCount}图",
+            )
+            else -> PreSendModeSummary(
+                hintText = "发送 OCR 文字 + 全部 ${frameCount} 屏原图（正在提字…）",
+                isWarningHint = false,
+                sendButtonLabel = "发OCR+${frameCount}图",
+            )
+        }
+
+        VISION_ONLY -> PreSendModeSummary(
+            hintText = "不用 OCR，直接发送全部 ${frameCount} 屏原图给视觉模型",
+            isWarningHint = false,
+            sendButtonLabel = "发全部${frameCount}图",
+        )
+    }
+
     companion object {
         fun byId(id: String?): RecognitionMode = entries.firstOrNull { it.id == id } ?: OCR_AND_VISION
+
+        fun resultHeaderTag(
+            mode: RecognitionMode,
+            hasEffectiveOcr: Boolean,
+            sentImagesCount: Int,
+        ): String = when {
+            hasEffectiveOcr && sentImagesCount == 0 -> "仅OCR"
+            hasEffectiveOcr && sentImagesCount > 0 -> "OCR+图"
+            !hasEffectiveOcr && sentImagesCount > 0 -> "识图"
+            else -> ""
+        }
     }
 }
 
@@ -483,6 +548,16 @@ data class AnalysisRequest(
     fun usesHumorousStyle(): Boolean =
         preferredStyles.any { ChatPresets.isHumorousPrompt(it) } ||
             ChatPresets.isHumorousPrompt(userInstruction)
+
+    fun effectiveOcrTranscript(): String =
+        if (recognitionMode.usesLocalOcr) ocrTranscript.trim() else ""
+
+    fun hasEffectiveOcr(): Boolean = effectiveOcrTranscript().isNotEmpty()
+
+    fun shouldAttachImages(): Boolean =
+        frames.isNotEmpty() && (recognitionMode.sendsImages || !hasEffectiveOcr())
+
+    fun sentImagesCount(): Int = if (shouldAttachImages()) frames.size else 0
 }
 
 @Serializable
@@ -555,7 +630,7 @@ data class AnalysisSession(
     ): Boolean = initialRequest.recognitionMode == recognitionMode && this.imageDetailMode == imageDetailMode
 
     fun selectFollowUpStrategy(fromSettingsEdit: Boolean): FollowUpStrategy =
-        if (!fromSettingsEdit && initialRequest.ocrTranscript.isNotBlank()) {
+        if (!fromSettingsEdit && initialRequest.hasEffectiveOcr()) {
             FollowUpStrategy.LIGHTWEIGHT_TEXT_ONLY
         } else {
             FollowUpStrategy.MULTI_TURN_WITH_CACHE
@@ -564,13 +639,8 @@ data class AnalysisSession(
     fun sentImagesCountFor(strategy: FollowUpStrategy): Int =
         if (strategy == FollowUpStrategy.LIGHTWEIGHT_TEXT_ONLY) {
             0
-        } else if (
-            initialRequest.frames.isNotEmpty() &&
-            (initialRequest.recognitionMode.sendsImages || initialRequest.ocrTranscript.isBlank())
-        ) {
-            initialRequest.frames.size
         } else {
-            0
+            initialRequest.sentImagesCount()
         }
 
     fun recordFollowUp(

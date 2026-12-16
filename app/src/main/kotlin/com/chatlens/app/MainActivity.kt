@@ -489,6 +489,7 @@ private fun ChatLensHomeScreen(
                     personaHint = fresh.personaHint
                     selectedReplyStyleIds = fresh.selectedReplyStyleIds
                     repliesPerStyle = fresh.repliesPerStyle
+                    recognitionMode = fresh.recognitionMode
                     captureMode = fresh.captureMode
                     hasOverlayPermission = Settings.canDrawOverlays(context)
                     hasAccessibilityEnabled = ChatLensAccessibilityService.isEnabledInSettings(context)

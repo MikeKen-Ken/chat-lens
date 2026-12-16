@@ -36,8 +36,8 @@ object PromptBuilder {
     """.trimIndent()
 
     fun buildSystemPromptForRequest(request: AnalysisRequest): String {
-        val hasOcr = request.ocrTranscript.isNotBlank()
-        val attachImages = request.frames.isNotEmpty() && (request.recognitionMode.sendsImages || !hasOcr)
+        val hasOcr = request.hasEffectiveOcr()
+        val attachImages = request.shouldAttachImages()
         return buildSystemPrompt(
             replyCount = request.effectiveReplyCount(),
             hasOcrTranscript = hasOcr,
@@ -100,15 +100,16 @@ replies 数组里同一风格的几条请连续排列。
     }
 
     fun buildStaticContextText(request: AnalysisRequest): String {
-        val hasOcr = request.ocrTranscript.isNotBlank()
-        val attachImages = request.frames.isNotEmpty() && (request.recognitionMode.sendsImages || !hasOcr)
+        val ocrText = request.effectiveOcrTranscript()
+        val hasOcr = ocrText.isNotEmpty()
+        val attachImages = request.shouldAttachImages()
         return when {
             hasOcr && attachImages -> {
-                "以下是本机离线 OCR 去重整理后的聊天记录，并附带 ${request.frames.size} 屏原始截图（用于核对发言方气泡、头像与表情包/配图）：\n【本机 OCR 去重整理后的聊天记录】\n${request.ocrTranscript.trim()}"
+                "以下是本机离线 OCR 去重整理后的聊天记录，并附带 ${request.frames.size} 屏原始截图（用于核对发言方气泡、头像与表情包/配图）：\n【本机 OCR 去重整理后的聊天记录】\n$ocrText"
             }
 
             hasOcr && !attachImages -> {
-                "以下是本机离线 OCR 去重整理后的聊天记录（按从旧到新排列）：\n【本机 OCR 去重整理后的聊天记录】\n${request.ocrTranscript.trim()}"
+                "以下是本机离线 OCR 去重整理后的聊天记录（按从旧到新排列）：\n【本机 OCR 去重整理后的聊天记录】\n$ocrText"
             }
 
             else -> {
@@ -177,7 +178,7 @@ replies 数组里同一风格的几条请连续排列。
         baseResult: ChatAnalysisResult,
     ): String {
         val parts = mutableListOf<String>()
-        parts += "【本机 OCR 去重整理后的聊天记录】\n${baseRequest.ocrTranscript.trim()}"
+        parts += "【本机 OCR 去重整理后的聊天记录】\n${baseRequest.effectiveOcrTranscript()}"
 
         val contextLines = mutableListOf<String>()
         if (baseResult.summary.isNotBlank()) {

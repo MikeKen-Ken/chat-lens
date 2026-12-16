@@ -40,7 +40,7 @@ class OpenAiVisionClient internal constructor(
         request: AnalysisRequest,
     ): Result<ChatAnalysisResult> = withContext(Dispatchers.IO) {
         validateConfig(config)?.let { return@withContext Result.failure(it) }
-        if (request.frames.isEmpty() && request.ocrTranscript.isBlank()) {
+        if (request.frames.isEmpty() && !request.hasEffectiveOcr()) {
             return@withContext Result.failure(IllegalArgumentException("尚未采集到任何聊天画面或文字。"))
         }
 
@@ -70,13 +70,13 @@ class OpenAiVisionClient internal constructor(
     ): Result<FollowUpOutcome> = withContext(Dispatchers.IO) {
         validateConfig(config)?.let { return@withContext Result.failure(it) }
         if (strategy == FollowUpStrategy.LIGHTWEIGHT_TEXT_ONLY &&
-            session.lightweightBaseRequest.ocrTranscript.isBlank()
+            !session.lightweightBaseRequest.hasEffectiveOcr()
         ) {
             return@withContext Result.failure(IllegalArgumentException("缺少本地 OCR 记录，无法执行轻量续写。"))
         }
         if (strategy == FollowUpStrategy.MULTI_TURN_WITH_CACHE &&
             session.initialRequest.frames.isEmpty() &&
-            session.initialRequest.ocrTranscript.isBlank()
+            !session.initialRequest.hasEffectiveOcr()
         ) {
             return@withContext Result.failure(IllegalArgumentException("缺少初始聊天上下文，无法续写对话。"))
         }
@@ -499,8 +499,7 @@ class OpenAiVisionClient internal constructor(
         request: AnalysisRequest,
         imageDetailMode: ImageDetailMode,
     ): JsonObject {
-        val hasOcr = request.ocrTranscript.isNotBlank()
-        val attachImages = request.frames.isNotEmpty() && (request.recognitionMode.sendsImages || !hasOcr)
+        val attachImages = request.shouldAttachImages()
         return buildJsonObject {
             put("role", "user")
             if (!attachImages) {

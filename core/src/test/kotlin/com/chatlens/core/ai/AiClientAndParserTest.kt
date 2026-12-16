@@ -1029,4 +1029,148 @@ class AiClientAndParserTest {
             server.shutdown()
         }
     }
+
+    @Test
+    fun ignoresResidualOcrTranscriptStrictlyWhenVisionOnlySelected() {
+        val client = OpenAiVisionClient()
+        val frames = listOf(
+            CapturedFrame(1, 0L, "IMG_ONLY_1", 1080, 2400),
+            CapturedFrame(2, 500L, "IMG_ONLY_2", 1080, 2400),
+        )
+        val req = AnalysisRequest(
+            frames = frames,
+            ocrTranscript = "[左] 这是上一次缓存的OCR文字不应被发送",
+            recognitionMode = RecognitionMode.VISION_ONLY,
+        )
+
+        assertEquals("", req.effectiveOcrTranscript())
+        assertFalse(req.hasEffectiveOcr())
+        assertTrue(req.shouldAttachImages())
+        assertEquals(2, req.sentImagesCount())
+
+        val payloadStr = client.buildRequestPayload("gpt-4.1-mini", req, ImageDetailMode.STANDARD).toString()
+        assertFalse(payloadStr.contains("不应被发送"))
+        assertFalse(payloadStr.contains("本机 OCR 去重整理后的聊天记录"))
+        assertTrue(payloadStr.contains("data:image/jpeg;base64,IMG_ONLY_1"))
+        assertTrue(payloadStr.contains("data:image/jpeg;base64,IMG_ONLY_2"))
+
+        val session = AnalysisSession.createFromInitial(
+            request = req,
+            imageDetailMode = ImageDetailMode.STANDARD,
+            result = ChatAnalysisResult(summary = "仅识图结果", rawText = "{}"),
+        )
+        assertEquals(
+            FollowUpStrategy.MULTI_TURN_WITH_CACHE,
+            session.selectFollowUpStrategy(fromSettingsEdit = false),
+        )
+        assertEquals(2, session.sentImagesCountFor(FollowUpStrategy.MULTI_TURN_WITH_CACHE))
+    }
+
+    @Test
+    fun sendsZeroImagesForOcrTextOnlyWhenTranscriptPresentAndFallsBackWhenBlank() {
+        val frames = listOf(
+            CapturedFrame(1, 0L, "IMG1", 1080, 2400),
+            CapturedFrame(2, 400L, "IMG2", 1080, 2400),
+        )
+        val withOcr = AnalysisRequest(
+            frames = frames,
+            ocrTranscript = "[左] 周五见",
+            recognitionMode = RecognitionMode.OCR_TEXT_ONLY,
+        )
+        assertTrue(withOcr.hasEffectiveOcr())
+        assertFalse(withOcr.shouldAttachImages())
+        assertEquals(0, withOcr.sentImagesCount())
+
+        val withoutOcr = withOcr.copy(ocrTranscript = "   ")
+        assertFalse(withoutOcr.hasEffectiveOcr())
+        assertTrue(withoutOcr.shouldAttachImages())
+        assertEquals(2, withoutOcr.sentImagesCount())
+    }
+
+    @Test
+    fun formatsPreSendModeSummariesAndResultHeaderTagsAcrossAllStates() {
+        // OCR_TEXT_ONLY
+        val ocrOnlyPending = RecognitionMode.OCR_TEXT_ONLY.describePreSend(
+            frameCount = 3,
+            ocrCompleted = false,
+            ocrCharCount = 0,
+        )
+        assertFalse(ocrOnlyPending.isWarningHint)
+        assertEquals("仅发 OCR", ocrOnlyPending.sendButtonLabel)
+        assertTrue(ocrOnlyPending.hintText.contains("正在提字"))
+
+        val ocrOnlyReady = RecognitionMode.OCR_TEXT_ONLY.describePreSend(
+            frameCount = 3,
+            ocrCompleted = true,
+            ocrCharCount = 128,
+        )
+        assertFalse(ocrOnlyReady.isWarningHint)
+        assertEquals("仅发 OCR", ocrOnlyReady.sendButtonLabel)
+        assertTrue(ocrOnlyReady.hintText.contains("约 128 字"))
+
+        val ocrOnlyEmpty = RecognitionMode.OCR_TEXT_ONLY.describePreSend(
+            frameCount = 3,
+            ocrCompleted = true,
+            ocrCharCount = 0,
+        )
+        assertTrue(ocrOnlyEmpty.isWarningHint)
+        assertEquals("发送(3图)", ocrOnlyEmpty.sendButtonLabel)
+        assertTrue(ocrOnlyEmpty.hintText.contains("自动改发 3 屏原图"))
+
+        // OCR_AND_VISION
+        val hybridPending = RecognitionMode.OCR_AND_VISION.describePreSend(
+            frameCount = 4,
+            ocrCompleted = false,
+            ocrCharCount = 0,
+        )
+        assertFalse(hybridPending.isWarningHint)
+        assertEquals("发OCR+4图", hybridPending.sendButtonLabel)
+        assertTrue(hybridPending.hintText.contains("正在提字"))
+
+        val hybridReady = RecognitionMode.OCR_AND_VISION.describePreSend(
+            frameCount = 4,
+            ocrCompleted = true,
+            ocrCharCount = 86,
+        )
+        assertFalse(hybridReady.isWarningHint)
+        assertEquals("发OCR+4图", hybridReady.sendButtonLabel)
+        assertTrue(hybridReady.hintText.contains("约 86 字"))
+
+        val hybridEmpty = RecognitionMode.OCR_AND_VISION.describePreSend(
+            frameCount = 4,
+            ocrCompleted = true,
+            ocrCharCount = 0,
+        )
+        assertFalse(hybridEmpty.isWarningHint)
+        assertEquals("发OCR+4图", hybridEmpty.sendButtonLabel)
+        assertTrue(hybridEmpty.hintText.contains("未识别到文字"))
+
+        // VISION_ONLY
+        val visionOnly = RecognitionMode.VISION_ONLY.describePreSend(
+            frameCount = 5,
+            ocrCompleted = false,
+            ocrCharCount = 99,
+        )
+        assertFalse(visionOnly.isWarningHint)
+        assertEquals("发全部5图", visionOnly.sendButtonLabel)
+        assertTrue(visionOnly.hintText.contains("直接发送全部 5 屏原图"))
+
+        // Result header tags
+        assertEquals(
+            "仅OCR",
+            RecognitionMode.resultHeaderTag(RecognitionMode.OCR_TEXT_ONLY, hasEffectiveOcr = true, sentImagesCount = 0),
+        )
+        assertEquals(
+            "OCR+图",
+            RecognitionMode.resultHeaderTag(RecognitionMode.OCR_AND_VISION, hasEffectiveOcr = true, sentImagesCount = 3),
+        )
+        assertEquals(
+            "识图",
+            RecognitionMode.resultHeaderTag(RecognitionMode.VISION_ONLY, hasEffectiveOcr = false, sentImagesCount = 3),
+        )
+        assertEquals(
+            "",
+            RecognitionMode.resultHeaderTag(RecognitionMode.VISION_ONLY, hasEffectiveOcr = false, sentImagesCount = 0),
+        )
+    }
 }

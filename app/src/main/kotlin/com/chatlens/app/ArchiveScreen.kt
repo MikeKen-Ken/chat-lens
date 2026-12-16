@@ -529,6 +529,9 @@ private fun ArchiveDetailView(
     val errorColor = if (dark) Color(0xFFF87171) else Color(0xFFCC3B3B)
 
     var previewIndex by remember { mutableIntStateOf(-1) }
+    var showSummary by remember(record.id) { mutableStateOf(record.analysis?.replies.isNullOrEmpty()) }
+    var showKeyPoints by remember(record.id) { mutableStateOf(false) }
+    var showOpenQuestions by remember(record.id) { mutableStateOf(false) }
     var showRawResponse by remember { mutableStateOf(false) }
     var showPrompt by remember { mutableStateOf(false) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
@@ -782,55 +785,128 @@ private fun ArchiveDetailView(
 
                     val analysis = record.analysis
                     if (analysis != null) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(
-                                text = "对话脉络",
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = FontWeight.SemiBold,
-                                color = colors.primary,
-                            )
-                            TextButton(
-                                onClick = { onCopyText("总结", analysis.summary) },
-                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                        if (analysis.summary.isNotBlank()) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable { showSummary = !showSummary }
+                                    .padding(vertical = 4.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                Text("复制总结", style = MaterialTheme.typography.labelSmall)
+                                Text(
+                                    text = "对话脉络",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = colors.primary,
+                                )
+                                Icon(
+                                    imageVector = if (showSummary) {
+                                        Icons.Rounded.KeyboardArrowUp
+                                    } else {
+                                        Icons.Rounded.KeyboardArrowDown
+                                    },
+                                    contentDescription = null,
+                                    tint = colors.onSurfaceVariant,
+                                    modifier = Modifier.size(18.dp),
+                                )
                             }
-                        }
-                        SelectionContainer {
-                            Text(
-                                text = analysis.summary,
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = colors.onSurface,
-                            )
+                            AnimatedVisibility(visible = showSummary) {
+                                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.End,
+                                    ) {
+                                        TextButton(
+                                            onClick = { onCopyText("总结", analysis.summary) },
+                                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                        ) {
+                                            Text("复制总结", style = MaterialTheme.typography.labelSmall)
+                                        }
+                                    }
+                                    SelectionContainer {
+                                        Text(
+                                            text = analysis.summary,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = colors.onSurface,
+                                        )
+                                    }
+                                }
+                            }
                         }
 
                         if (analysis.keyPoints.isNotEmpty()) {
                             HorizontalDivider(color = colors.outline.copy(alpha = 0.5f))
-                            Text(
-                                text = "关键信息",
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = FontWeight.SemiBold,
-                                color = colors.primary,
-                            )
-                            for (kp in analysis.keyPoints) {
-                                Text("• $kp", style = MaterialTheme.typography.bodySmall, color = colors.onSurface)
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable { showKeyPoints = !showKeyPoints }
+                                    .padding(vertical = 4.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = "关键信息（${analysis.keyPoints.size} 条）",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = colors.primary,
+                                )
+                                Icon(
+                                    imageVector = if (showKeyPoints) {
+                                        Icons.Rounded.KeyboardArrowUp
+                                    } else {
+                                        Icons.Rounded.KeyboardArrowDown
+                                    },
+                                    contentDescription = null,
+                                    tint = colors.onSurfaceVariant,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                            AnimatedVisibility(visible = showKeyPoints) {
+                                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    for (kp in analysis.keyPoints) {
+                                        Text("• $kp", style = MaterialTheme.typography.bodySmall, color = colors.onSurface)
+                                    }
+                                }
                             }
                         }
 
                         if (analysis.openQuestions.isNotEmpty()) {
                             HorizontalDivider(color = colors.outline.copy(alpha = 0.5f))
-                            Text(
-                                text = "待确认点",
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = FontWeight.SemiBold,
-                                color = colors.primary,
-                            )
-                            for (oq in analysis.openQuestions) {
-                                Text("• $oq", style = MaterialTheme.typography.bodySmall, color = colors.onSurface)
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable { showOpenQuestions = !showOpenQuestions }
+                                    .padding(vertical = 4.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = "待确认点（${analysis.openQuestions.size} 条）",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = colors.primary,
+                                )
+                                Icon(
+                                    imageVector = if (showOpenQuestions) {
+                                        Icons.Rounded.KeyboardArrowUp
+                                    } else {
+                                        Icons.Rounded.KeyboardArrowDown
+                                    },
+                                    contentDescription = null,
+                                    tint = colors.onSurfaceVariant,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                            AnimatedVisibility(visible = showOpenQuestions) {
+                                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    for (oq in analysis.openQuestions) {
+                                        Text("• $oq", style = MaterialTheme.typography.bodySmall, color = colors.onSurface)
+                                    }
+                                }
                             }
                         }
 

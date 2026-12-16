@@ -1569,26 +1569,55 @@ class FloatingAssistantService : Service() {
             orientation = LinearLayout.VERTICAL
         }
 
-        // Summary block
-        body.addView(sectionLabel("对话脉络", palette))
-        body.addView(
-            TextView(this).apply {
-                text = result.summary
-                setTextColor(palette.textPrimary)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
-                setLineSpacing(dp(3).toFloat(), 1f)
-                setPadding(dp(10), dp(8), dp(10), dp(8))
-                background = roundedBg(palette.cardBg, dp(10).toFloat(), palette.cardBorder)
-            },
-        )
-
+        // Collapsible summary / key points / open questions so suggested replies appear immediately
+        val defaultExpandSummary = result.replies.isEmpty()
+        if (result.summary.isNotBlank()) {
+            body.addView(
+                collapsibleSection(
+                    title = "对话脉络",
+                    titleColor = palette.textSecondary,
+                    initiallyExpanded = defaultExpandSummary,
+                    palette = palette,
+                    contentView = TextView(this).apply {
+                        text = result.summary
+                        setTextColor(palette.textPrimary)
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+                        setLineSpacing(dp(3).toFloat(), 1f)
+                    },
+                ),
+            )
+        }
         if (result.keyPoints.isNotEmpty()) {
-            body.addView(sectionLabel("关键信息", palette))
-            body.addView(bulletCard(result.keyPoints, palette.textSecondary, palette))
+            body.addView(
+                collapsibleSection(
+                    title = "关键信息 · ${result.keyPoints.size} 条",
+                    titleColor = palette.textSecondary,
+                    initiallyExpanded = false,
+                    palette = palette,
+                    contentView = TextView(this).apply {
+                        text = result.keyPoints.joinToString("\n") { "• $it" }
+                        setTextColor(palette.textSecondary)
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                        setLineSpacing(dp(2).toFloat(), 1f)
+                    },
+                ),
+            )
         }
         if (result.openQuestions.isNotEmpty()) {
-            body.addView(sectionLabel("待确认点", palette))
-            body.addView(bulletCard(result.openQuestions, palette.warnFg, palette))
+            body.addView(
+                collapsibleSection(
+                    title = "待确认点 · ${result.openQuestions.size} 条",
+                    titleColor = palette.warnFg,
+                    initiallyExpanded = false,
+                    palette = palette,
+                    contentView = TextView(this).apply {
+                        text = result.openQuestions.joinToString("\n") { "• $it" }
+                        setTextColor(palette.warnFg)
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                        setLineSpacing(dp(2).toFloat(), 1f)
+                    },
+                ),
+            )
         }
 
         if (result.replies.isNotEmpty()) {
@@ -2026,13 +2055,64 @@ class FloatingAssistantService : Service() {
         setPadding(0, dp(10), 0, dp(4))
     }
 
-    private fun bulletCard(items: List<String>, textColor: Int, palette: OverlayPalette): TextView = TextView(this).apply {
-        text = items.joinToString("\n") { "• $it" }
-        setTextColor(textColor)
-        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-        setLineSpacing(dp(2).toFloat(), 1f)
-        setPadding(dp(10), dp(8), dp(10), dp(8))
-        background = roundedBg(palette.cardBg, dp(10).toFloat(), palette.cardBorder)
+    private fun collapsibleSection(
+        title: String,
+        titleColor: Int,
+        initiallyExpanded: Boolean,
+        palette: OverlayPalette,
+        contentView: View,
+    ): LinearLayout {
+        var expanded = initiallyExpanded
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundedBg(palette.cardBg, dp(10).toFloat(), palette.cardBorder)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { bottomMargin = dp(6) }
+        }
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+        }
+        val titleTv = TextView(this).apply {
+            text = title
+            setTextColor(titleColor)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            typeface = Typeface.DEFAULT_BOLD
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val indicatorTv = TextView(this).apply {
+            text = if (expanded) "收起 ▴" else "展开 ▾"
+            setTextColor(palette.textMuted)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+        }
+        header.addView(titleTv)
+        header.addView(indicatorTv)
+
+        val divider = View(this).apply {
+            setBackgroundColor(palette.dividerColor)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(1).coerceAtLeast(1),
+            )
+        }
+        contentView.setPadding(dp(10), dp(8), dp(10), dp(10))
+        val contentWrap = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = if (expanded) View.VISIBLE else View.GONE
+            addView(divider)
+            addView(contentView)
+        }
+        header.setOnClickListener {
+            expanded = !expanded
+            contentWrap.visibility = if (expanded) View.VISIBLE else View.GONE
+            indicatorTv.text = if (expanded) "收起 ▴" else "展开 ▾"
+        }
+        card.addView(header)
+        card.addView(contentWrap)
+        return card
     }
 
     private fun Int.copyAlpha(alphaFraction: Float): Int {

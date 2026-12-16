@@ -1164,7 +1164,7 @@ private fun ChatLensHomeScreen(
                         Column {
                             PreferenceSummaryRow(
                                 title = "回复风格",
-                                badgeText = if (selectedReplyStyleIds.isNotEmpty()) "${selectedReplyStyleIds.size}/5" else null,
+                                badgeText = if (selectedReplyStyleIds.isNotEmpty()) "${selectedReplyStyleIds.size} 种" else null,
                                 summary = ChatPresets.formatSelectedStyleSummary(selectedReplyStyleIds),
                                 onClick = { showReplyStyleSheet = true },
                             )
@@ -1388,18 +1388,15 @@ private fun ChatLensHomeScreen(
                     val current = selectedReplyStyleIds
                     val next = if (styleId in current) {
                         current.filterNot { it == styleId }
-                    } else if (current.size >= 5) {
-                        Toast.makeText(
-                            context,
-                            "最多同时选择 5 种风格/语气，避免结果卡片过长",
-                            Toast.LENGTH_SHORT,
-                        ).show()
-                        current
                     } else {
                         current + styleId
                     }
                     selectedReplyStyleIds = next
                     store.saveReplyStyleIds(next)
+                },
+                onClearReplyStyles = {
+                    selectedReplyStyleIds = emptyList()
+                    store.saveReplyStyleIds(emptyList())
                 },
                 onResetReplyStyles = {
                     selectedReplyStyleIds = ChatPresets.defaultReplyStyleIds

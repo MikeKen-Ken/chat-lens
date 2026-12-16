@@ -217,6 +217,12 @@ data class ReplyStyleOption(
     val id: String,
     val label: String,
     val promptDesc: String,
+    val group: String,
+)
+
+data class PersonaChipGroup(
+    val title: String,
+    val chips: List<Pair<String, String>>,
 )
 
 data class ReplyScenePreset(
@@ -227,18 +233,36 @@ data class ReplyScenePreset(
 )
 
 object ChatPresets {
+    val replyStyleGroups: List<String> = listOf("日常闲聊", "职场办事", "情感关系")
+
     val replyStyleOptions: List<ReplyStyleOption> = listOf(
-        ReplyStyleOption("polite", "稳妥礼貌", "稳妥礼貌：得体客气、分寸感好，适合职场与非熟人沟通"),
-        ReplyStyleOption("concise", "简洁直接", "简洁直接：直给结论、不啰嗦，一句话说清核心意思"),
-        ReplyStyleOption("gentle", "温和委婉", "温和委婉：语气柔和照顾对方情绪，避免生硬冲突"),
-        ReplyStyleOption("buffer", "高情商留余地", "高情商留余地：先接住对方诉求，不轻易把话说死或当场承诺死时间"),
-        ReplyStyleOption("humorous", "轻松幽默", "轻松幽默：自然带一点机智玩笑或俏皮口语，缓和气氛"),
-        ReplyStyleOption("formal", "专业正式", "专业正式：条理清晰、商务感强，适合对接客户或汇报"),
-        ReplyStyleOption("decline", "礼貌婉拒", "礼貌婉拒：明确拒绝或不接受条件，但态度友好不伤和气"),
-        ReplyStyleOption("warm", "热情积极", "热情积极：表达认可、开心或积极配合的态度，拉近距离"),
+        // 日常闲聊
+        ReplyStyleOption("chill", "自然随和", "自然随和：像平时跟熟人发微信一样随口回，口语化、不端着", "日常闲聊"),
+        ReplyStyleOption("concise", "简洁直接", "简洁直接：直给结论不绕弯，一两句说清", "日常闲聊"),
+        ReplyStyleOption("short", "秒回短句", "秒回短句：像秒回一样极短，3~10 个字，比如「行」「好嘞」「哈哈哈可以」", "日常闲聊"),
+        ReplyStyleOption("humorous", "轻松幽默", "轻松幽默：自然带点梗或俏皮话让气氛轻松，但别尬", "日常闲聊"),
+        ReplyStyleOption("warm", "热情积极", "热情积极：开心积极有热情，让对方感受到认可和配合", "日常闲聊"),
+        ReplyStyleOption("emoji", "表情包风", "表情包风：多用 emoji、颜文字或微信表情如 [旺柴][捂脸]，语气活泼", "日常闲聊"),
+        ReplyStyleOption("curious", "好奇追问", "好奇追问：顺着话题追问或抛个新话题，把天聊下去", "日常闲聊"),
+        ReplyStyleOption("teasing", "损友互怼", "损友互怼：熟人之间互损吐槽，嘴上不饶人但透着亲近", "日常闲聊"),
+        // 职场办事
+        ReplyStyleOption("polite", "稳妥礼貌", "稳妥礼貌：客气有分寸但不官方，像靠谱同事说话", "职场办事"),
+        ReplyStyleOption("formal", "专业正式", "专业正式：条理清晰、措辞专业，适合对接客户或正式汇报（这一种可以书面一些）", "职场办事"),
+        ReplyStyleOption("buffer", "高情商留余地", "高情商留余地：先接住对方，不把话说死，不当场承诺具体时间或结果", "职场办事"),
+        ReplyStyleOption("push", "温和推进", "温和推进：客气但明确地推动对方给答复或推进下一步", "职场办事"),
+        ReplyStyleOption("decline", "礼貌婉拒", "礼貌婉拒：明确拒绝但态度友好，不找烂借口也不伤和气", "职场办事"),
+        ReplyStyleOption("firm", "不卑不亢", "不卑不亢：立场坚定、有理有据地把自己的道理说清楚，不被带节奏", "职场办事"),
+        // 情感关系
+        ReplyStyleOption("gentle", "温和委婉", "温和委婉：语气柔和，照顾对方情绪，避免硬碰硬", "情感关系"),
+        ReplyStyleOption("empathetic", "共情安慰", "共情安慰：先接住对方情绪再给点实际的安慰或支持，别讲大道理", "情感关系"),
+        ReplyStyleOption("praise", "夸夸捧场", "夸夸捧场：真诚地夸和捧场，夸到点子上不浮夸", "情感关系"),
+        ReplyStyleOption("apology", "真诚道歉", "真诚道歉：真诚认错并说清怎么补救，不找借口也不卑微", "情感关系"),
+        ReplyStyleOption("sweet", "撒娇亲昵", "撒娇亲昵：亲昵撒娇的语气，适合对象或很亲近的人", "情感关系"),
+        ReplyStyleOption("flirty", "暧昧拉扯", "暧昧拉扯：有点小心机的暧昧感，留点想象空间，不油腻", "情感关系"),
+        ReplyStyleOption("sarcastic", "阴阳怪气", "阴阳怪气：表面客气实则带刺的反讽，点到为止", "情感关系"),
     )
 
-    val defaultReplyStyleIds: List<String> = listOf("polite", "concise", "buffer")
+    val defaultReplyStyleIds: List<String> = listOf("chill", "concise", "buffer")
 
     val scenePresets: List<ReplyScenePreset> = listOf(
         ReplyScenePreset(
@@ -262,7 +286,7 @@ object ChatPresets {
         ReplyScenePreset(
             id = "friend",
             label = "熟人朋友",
-            styleIds = listOf("humorous", "warm", "concise"),
+            styleIds = listOf("chill", "humorous", "teasing"),
             personaHint = "熟人朋友间聊天，自然口语化不端着",
         ),
         ReplyScenePreset(
@@ -270,6 +294,18 @@ object ChatPresets {
             label = "委婉拒绝",
             styleIds = listOf("decline", "gentle", "buffer"),
             personaHint = "礼貌但有边界地拒绝不合理要求，不伤和气也不留模糊承诺",
+        ),
+        ReplyScenePreset(
+            id = "crush",
+            label = "暧昧恋爱",
+            styleIds = listOf("flirty", "humorous", "warm"),
+            personaHint = "对方是我有好感或暧昧中的人，自然有温度，别太刻意也别太油",
+        ),
+        ReplyScenePreset(
+            id = "comfort",
+            label = "安慰朋友",
+            styleIds = listOf("empathetic", "gentle", "chill"),
+            personaHint = "对方情绪不好需要安慰，真诚走心，不说教",
         ),
     )
 
@@ -289,7 +325,7 @@ object ChatPresets {
     fun formatSelectedStyleSummary(ids: List<String>): String {
         val byId = replyStyleOptions.associateBy { it.id }
         val labels = ids.distinct().mapNotNull { byId[it]?.label }
-        return if (labels.isEmpty()) "默认（3 种通用）" else labels.joinToString(" · ")
+        return if (labels.isEmpty()) "默认（AI 按场景挑 3 种）" else labels.joinToString(" · ")
     }
 
     val quickRefineOptions: List<Pair<String, String>> = listOf(
@@ -299,14 +335,57 @@ object ChatPresets {
         "直接婉拒" to "礼貌但明确地婉拒对方，不给模糊承诺",
         "先缓一下" to "先表达收到，不马上答复具体结果，争取缓冲时间",
         "更正式" to "语气更正式专业，适合商务或对接客户",
+        "更像真人" to "去掉所有客套和 AI 味，改成我平时随手打字的口吻，可以用语气词",
+        "更有梗" to "加点网络梗或俏皮话，轻松好笑但别尬",
     )
 
-    val personaStarters: List<Pair<String, String>> = listOf(
-        "职场干练" to "职场沟通，礼貌干练、重点清晰",
-        "项目负责人" to "我是项目负责人，不轻易承诺死时间",
-        "对接客户" to "对方是客户或合作方，注重专业度与分寸感",
-        "熟人朋友" to "熟人朋友间聊天，自然口语化不端着",
+    val personaChipGroups: List<PersonaChipGroup> = listOf(
+        PersonaChipGroup(
+            title = "我是谁",
+            chips = listOf(
+                "职场打工人" to "我是普通职场打工人，说话礼貌但别太官方",
+                "项目负责人" to "我是项目负责人，不轻易承诺死时间",
+                "管理者/老板" to "我是管理者，说话简洁有分量，不用太客气",
+                "销售/客服" to "我做销售或客服，热情有耐心但别油腻",
+                "自由职业/接单" to "我是自由职业者，专业但保持平等，不卑微",
+                "学生党" to "我是学生，语气年轻随意一些",
+                "宝妈宝爸" to "我是宝妈或宝爸，说话家常亲切",
+            ),
+        ),
+        PersonaChipGroup(
+            title = "对方是谁",
+            chips = listOf(
+                "对接客户" to "对方是客户或合作方，注重专业度与分寸感",
+                "领导" to "对方是我的领导，尊重但不卑微，先说结论",
+                "同事" to "对方是平级同事，友好随和，可以适度开玩笑",
+                "熟人朋友" to "熟人朋友间聊天，自然口语化不端着",
+                "暧昧对象" to "对方是我有好感或暧昧中的人，自然有温度，别太刻意也别太油",
+                "对象伴侣" to "对方是我的对象，可以亲昵撒娇",
+                "家人长辈" to "对方是家里长辈，说话尊重温和、通俗易懂",
+                "群聊" to "这是群聊，回复要照顾群里所有人，别太私人化",
+                "陌生人网友" to "对方是不太熟的人或网友，礼貌友好但保持距离",
+            ),
+        ),
+        PersonaChipGroup(
+            title = "额外偏好",
+            chips = listOf(
+                "职场干练" to "职场沟通，礼貌干练、重点清晰",
+                "像真人说话" to "像真人发微信一样说话，别有 AI 味和客服腔",
+                "越短越好" to "回复越短越好，能一句说完就别两句",
+                "多用表情" to "可以适当加 emoji 或微信表情",
+                "不用表情" to "不要加任何 emoji 或表情",
+                "可以玩梗" to "可以适当用网络流行语和梗",
+                "不用您" to "称呼对方用你就好，别用您",
+                "不轻易承诺" to "不要替我做具体承诺，比如时间、金额、结果",
+                "不卑微讨好" to "别过度道歉或讨好对方",
+                "保持边界" to "态度友好但有边界，不被对方带节奏",
+                "带点幽默" to "能自然带点幽默就带一点",
+            ),
+        ),
     )
+
+    val personaStarters: List<Pair<String, String>>
+        get() = personaChipGroups.flatMap { it.chips }
 }
 
 data class AiProviderConfig(
@@ -388,7 +467,7 @@ data class AnalysisRequest(
 ) {
     fun effectiveReplyCount(): Int {
         val nonBlankStyles = preferredStyles.count { it.isNotBlank() }
-        return if (nonBlankStyles > 0) nonBlankStyles.coerceIn(1, 5) else replyCount.coerceIn(1, 5)
+        return if (nonBlankStyles > 0) nonBlankStyles else replyCount.coerceAtLeast(1)
     }
 }
 

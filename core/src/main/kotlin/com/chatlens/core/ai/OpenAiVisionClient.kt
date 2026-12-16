@@ -293,7 +293,7 @@ class OpenAiVisionClient internal constructor(
         return buildJsonObject {
             put("model", trimmedModel)
             if (includeTemperature) {
-                put("temperature", 0.3)
+                put("temperature", 0.7)
             }
             put(
                 "messages",

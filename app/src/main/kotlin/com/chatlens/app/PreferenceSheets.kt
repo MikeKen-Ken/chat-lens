@@ -43,6 +43,7 @@ import com.chatlens.core.capture.ScrollDirection
 internal fun ReplyStyleSheetContent(
     selectedReplyStyleIds: List<String>,
     onToggleReplyStyle: (String) -> Unit,
+    onClearReplyStyles: () -> Unit,
     onResetReplyStyles: () -> Unit,
     onDone: () -> Unit,
 ) {
@@ -50,6 +51,7 @@ internal fun ReplyStyleSheetContent(
     Column(
         modifier = Modifier
             .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
             .navigationBarsPadding()
             .padding(horizontal = 20.dp)
             .padding(bottom = 20.dp),
@@ -67,6 +69,14 @@ internal fun ReplyStyleSheetContent(
                 color = colors.onSurface,
             )
             Row(verticalAlignment = Alignment.CenterVertically) {
+                if (selectedReplyStyleIds.isNotEmpty()) {
+                    TextButton(
+                        onClick = onClearReplyStyles,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                    ) {
+                        Text("清空", style = MaterialTheme.typography.labelMedium)
+                    }
+                }
                 if (selectedReplyStyleIds != ChatPresets.defaultReplyStyleIds) {
                     TextButton(
                         onClick = onResetReplyStyles,
@@ -88,39 +98,52 @@ internal fun ReplyStyleSheetContent(
             }
         }
 
+        val count = selectedReplyStyleIds.size
         Text(
-            text = if (selectedReplyStyleIds.isEmpty()) {
-                "未选时默认生成 3 条通用风格"
-            } else {
-                "已选 ${selectedReplyStyleIds.size}/5 种，每种生成 1 条"
+            text = when {
+                count == 0 -> "未选时由 AI 按场景挑 3 种语气"
+                count > 6 -> "已选 $count 种，每种生成 1 条，选得越多生成越慢"
+                else -> "已选 $count 种，每种生成 1 条"
             },
             style = MaterialTheme.typography.bodySmall,
             color = colors.onSurfaceVariant,
         )
 
-        FlowRow(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
-            for (option in ChatPresets.replyStyleOptions) {
-                val isSelected = option.id in selectedReplyStyleIds
-                FilterChip(
-                    selected = isSelected,
-                    onClick = { onToggleReplyStyle(option.id) },
-                    leadingIcon = if (isSelected) {
-                        {
-                            Icon(
-                                imageVector = Icons.Rounded.Check,
-                                contentDescription = null,
-                                modifier = Modifier.size(16.dp),
-                            )
-                        }
-                    } else {
-                        null
-                    },
-                    label = { Text(option.label, style = MaterialTheme.typography.labelMedium) },
+        for (group in ChatPresets.replyStyleGroups) {
+            val groupOptions = ChatPresets.replyStyleOptions.filter { it.group == group }
+            if (groupOptions.isEmpty()) continue
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(
+                    text = group,
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = colors.onSurfaceVariant,
                 )
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    for (option in groupOptions) {
+                        val isSelected = option.id in selectedReplyStyleIds
+                        FilterChip(
+                            selected = isSelected,
+                            onClick = { onToggleReplyStyle(option.id) },
+                            leadingIcon = if (isSelected) {
+                                {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Check,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                }
+                            } else {
+                                null
+                            },
+                            label = { Text(option.label, style = MaterialTheme.typography.labelMedium) },
+                        )
+                    }
+                }
             }
         }
     }
@@ -137,6 +160,7 @@ internal fun PersonaSheetContent(
     Column(
         modifier = Modifier
             .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
             .navigationBarsPadding()
             .padding(horizontal = 20.dp)
             .padding(bottom = 20.dp),
@@ -176,34 +200,44 @@ internal fun PersonaSheetContent(
         }
 
         Text(
-            text = "点击标签可叠加，也可自由补充你的身份或边界要求",
+            text = "多选叠加，也可以在下方自由补充",
             style = MaterialTheme.typography.bodySmall,
             color = colors.onSurfaceVariant,
         )
 
-        FlowRow(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
-            for ((label, prompt) in ChatPresets.personaStarters) {
-                val contained = hasPersonaSnippet(personaHint, prompt)
-                FilterChip(
-                    selected = contained,
-                    onClick = { onPersonaChange(togglePersonaSnippet(personaHint, prompt)) },
-                    leadingIcon = if (contained) {
-                        {
-                            Icon(
-                                imageVector = Icons.Rounded.Check,
-                                contentDescription = null,
-                                modifier = Modifier.size(16.dp),
-                            )
-                        }
-                    } else {
-                        null
-                    },
-                    label = { Text(label, style = MaterialTheme.typography.labelMedium) },
+        for (group in ChatPresets.personaChipGroups) {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(
+                    text = group.title,
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = colors.onSurfaceVariant,
                 )
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    for ((label, prompt) in group.chips) {
+                        val contained = hasPersonaSnippet(personaHint, prompt)
+                        FilterChip(
+                            selected = contained,
+                            onClick = { onPersonaChange(togglePersonaSnippet(personaHint, prompt)) },
+                            leadingIcon = if (contained) {
+                                {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Check,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                }
+                            } else {
+                                null
+                            },
+                            label = { Text(label, style = MaterialTheme.typography.labelMedium) },
+                        )
+                    }
+                }
             }
         }
 
@@ -212,7 +246,7 @@ internal fun PersonaSheetContent(
             value = personaHint,
             onValueChange = onPersonaChange,
             placeholder = { Text("例如：我是项目负责人，对方是甲方客户，不要轻易承诺死时间") },
-            maxLines = 4,
+            maxLines = 6,
             shape = RoundedCornerShape(12.dp),
         )
     }

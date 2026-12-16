@@ -128,7 +128,7 @@ class AiClientAndParserTest {
 
             val firstReqBody = server.takeRequest().body.readUtf8()
             val secondReqBody = server.takeRequest().body.readUtf8()
-            assertTrue(firstReqBody.contains("\"temperature\":0.3"))
+            assertTrue(firstReqBody.contains("\"temperature\":0.7"))
             assertFalse(secondReqBody.contains("\"temperature\""))
         } finally {
             server.shutdown()
@@ -510,12 +510,68 @@ class AiClientAndParserTest {
             ),
         )
 
-        assertEquals("默认（3 种通用）", ChatPresets.formatSelectedStyleSummary(emptyList()))
-        assertEquals("默认（3 种通用）", ChatPresets.formatSelectedStyleSummary(listOf("unknown")))
+        assertEquals("默认（AI 按场景挑 3 种）", ChatPresets.formatSelectedStyleSummary(emptyList()))
+        assertEquals("默认（AI 按场景挑 3 种）", ChatPresets.formatSelectedStyleSummary(listOf("unknown")))
         assertEquals(
             "稳妥礼貌 · 简洁直接 · 轻松幽默",
             ChatPresets.formatSelectedStyleSummary(listOf("polite", "concise", "polite", "humorous")),
         )
+    }
+
+    @Test
+    fun noCapOnSelectedReplyStyles() {
+        val ids = listOf("chill", "concise", "short", "humorous", "polite", "buffer", "empathetic", "sarcastic")
+        val selected = ChatPresets.resolveStylePrompts(ids)
+        assertEquals(8, selected.size)
+        val req = AnalysisRequest(
+            frames = listOf(CapturedFrame(1, 0L, "AAAA", 720, 1280)),
+            preferredStyles = selected,
+        )
+        assertEquals(8, req.effectiveReplyCount())
+        val prompt = PromptBuilder.buildUserInstruction(req)
+        assertTrue(prompt.contains("8 种回复风格/语气"))
+        assertTrue(prompt.contains("阴阳怪气"))
+        assertTrue(prompt.contains("秒回短句"))
+    }
+
+    @Test
+    fun presetDataIntegrity() {
+        val styleIds = ChatPresets.replyStyleOptions.map { it.id }
+        assertEquals(styleIds.size, styleIds.toSet().size)
+        val groupSet = ChatPresets.replyStyleGroups.toSet()
+        assertTrue(ChatPresets.replyStyleOptions.all { it.group in groupSet })
+        assertTrue(ChatPresets.defaultReplyStyleIds.all { it in styleIds.toSet() })
+
+        val allPrompts = ChatPresets.personaChipGroups.flatMap { it.chips }.map { it.second }
+        assertEquals(allPrompts.size, allPrompts.toSet().size)
+        for (prompt in allPrompts) {
+            assertFalse(prompt.contains('；'))
+            assertFalse(prompt.contains(';'))
+            assertFalse(prompt.contains('\n'))
+        }
+
+        val legacyPrompts = listOf(
+            "职场沟通，礼貌干练、重点清晰",
+            "我是项目负责人，不轻易承诺死时间",
+            "对方是客户或合作方，注重专业度与分寸感",
+            "熟人朋友间聊天，自然口语化不端着",
+        )
+        assertTrue(legacyPrompts.all { it in allPrompts })
+    }
+
+    @Test
+    fun personaSplitIntoBulletLinesAndHumanToneSystemPrompt() {
+        val req = AnalysisRequest(
+            frames = listOf(CapturedFrame(1, 0L, "AAAA", 720, 1280)),
+            personaHint = "我是学生，语气年轻随意一些；对方是我的领导，尊重但不卑微，先说结论",
+        )
+        val userPrompt = PromptBuilder.buildUserInstruction(req)
+        assertTrue(userPrompt.contains("- 我是学生，语气年轻随意一些"))
+        assertTrue(userPrompt.contains("- 对方是我的领导，尊重但不卑微，先说结论"))
+
+        val sysPrompt = PromptBuilder.buildSystemPrompt()
+        assertTrue(sysPrompt.contains("像真人发消息"))
+        assertTrue(sysPrompt.contains("禁止 AI 味"))
     }
 
     @Test

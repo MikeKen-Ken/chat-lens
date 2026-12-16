@@ -447,10 +447,12 @@ class AiClientAndParserTest {
             frames = listOf(CapturedFrame(1, 0L, "AAAA", 720, 1280)),
             preferredStyles = selected,
             personaHint = "项目负责人",
+            repliesPerStyle = 3,
         )
-        assertEquals(4, req.effectiveReplyCount())
+        assertEquals(12, req.effectiveReplyCount())
         val prompt = PromptBuilder.buildUserInstruction(req)
         assertTrue(prompt.contains("4 种回复风格/语气"))
+        assertTrue(prompt.contains("每种各写 3 条"))
         assertTrue(prompt.contains("轻松幽默"))
         assertTrue(prompt.contains("礼貌婉拒"))
         assertTrue(prompt.contains("项目负责人"))
@@ -510,8 +512,8 @@ class AiClientAndParserTest {
             ),
         )
 
-        assertEquals("默认（AI 按场景挑 3 种）", ChatPresets.formatSelectedStyleSummary(emptyList()))
-        assertEquals("默认（AI 按场景挑 3 种）", ChatPresets.formatSelectedStyleSummary(listOf("unknown")))
+        assertEquals("默认（AI 按场景挑 2 种）", ChatPresets.formatSelectedStyleSummary(emptyList()))
+        assertEquals("默认（AI 按场景挑 2 种）", ChatPresets.formatSelectedStyleSummary(listOf("unknown")))
         assertEquals(
             "稳妥礼貌 · 简洁直接 · 轻松幽默",
             ChatPresets.formatSelectedStyleSummary(listOf("polite", "concise", "polite", "humorous")),
@@ -527,7 +529,7 @@ class AiClientAndParserTest {
             frames = listOf(CapturedFrame(1, 0L, "AAAA", 720, 1280)),
             preferredStyles = selected,
         )
-        assertEquals(8, req.effectiveReplyCount())
+        assertEquals(8 * ChatPresets.defaultRepliesPerStyle, req.effectiveReplyCount())
         val prompt = PromptBuilder.buildUserInstruction(req)
         assertTrue(prompt.contains("8 种回复风格/语气"))
         assertTrue(prompt.contains("阴阳怪气"))
@@ -572,6 +574,27 @@ class AiClientAndParserTest {
         val sysPrompt = PromptBuilder.buildSystemPrompt()
         assertTrue(sysPrompt.contains("像真人发消息"))
         assertTrue(sysPrompt.contains("禁止 AI 味"))
+    }
+
+    @Test
+    fun humorousDefaultAndRepliesPerStyle() {
+        assertEquals(listOf("humorous"), ChatPresets.defaultReplyStyleIds)
+        val humorous = ChatPresets.replyStyleOptions.first { it.id == "humorous" }
+        assertTrue(humorous.promptDesc.contains("好笑"))
+        assertTrue(humorous.promptDesc.contains("Funny"))
+
+        assertEquals(3, ChatPresets.normalizeRepliesPerStyle(2))
+        assertEquals(4, ChatPresets.normalizeRepliesPerStyle(4))
+        assertEquals(5, ChatPresets.normalizeRepliesPerStyle(9))
+
+        val req = AnalysisRequest(
+            frames = listOf(CapturedFrame(1, 0L, "AAAA", 720, 1280)),
+            repliesPerStyle = 5,
+        )
+        assertEquals(10, req.effectiveReplyCount())
+        val prompt = PromptBuilder.buildUserInstruction(req)
+        assertTrue(prompt.contains("自己挑 2 种"))
+        assertTrue(prompt.contains("每种各写 5 条"))
     }
 
     @Test

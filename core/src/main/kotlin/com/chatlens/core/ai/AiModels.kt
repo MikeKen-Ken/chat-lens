@@ -240,7 +240,7 @@ object ChatPresets {
         ReplyStyleOption("chill", "自然随和", "自然随和：像平时跟熟人发微信一样随口回，口语化、不端着", "日常闲聊"),
         ReplyStyleOption("concise", "简洁直接", "简洁直接：直给结论不绕弯，一两句说清", "日常闲聊"),
         ReplyStyleOption("short", "秒回短句", "秒回短句：像秒回一样极短，3~10 个字，比如「行」「好嘞」「哈哈哈可以」", "日常闲聊"),
-        ReplyStyleOption("humorous", "轻松幽默", "轻松幽默：自然带点梗或俏皮话让气氛轻松，但别尬", "日常闲聊"),
+        ReplyStyleOption("humorous", "轻松幽默", "轻松幽默：要真的好笑、让人看了想笑出声的 Funny 回复，可以玩梗、夸张、自嘲、反转、谐音、神比喻、一本正经地胡说八道，接住对方的话再抖个包袱，拒绝温吞的「哈哈好的」式假幽默，别尬也别冒犯人", "日常闲聊"),
         ReplyStyleOption("warm", "热情积极", "热情积极：开心积极有热情，让对方感受到认可和配合", "日常闲聊"),
         ReplyStyleOption("emoji", "表情包风", "表情包风：多用 emoji、颜文字或微信表情如 [旺柴][捂脸]，语气活泼", "日常闲聊"),
         ReplyStyleOption("curious", "好奇追问", "好奇追问：顺着话题追问或抛个新话题，把天聊下去", "日常闲聊"),
@@ -262,7 +262,11 @@ object ChatPresets {
         ReplyStyleOption("sarcastic", "阴阳怪气", "阴阳怪气：表面客气实则带刺的反讽，点到为止", "情感关系"),
     )
 
-    val defaultReplyStyleIds: List<String> = listOf("chill", "concise", "buffer")
+    val defaultReplyStyleIds: List<String> = listOf("humorous")
+    val repliesPerStyleOptions: List<Int> = listOf(3, 4, 5)
+    val defaultRepliesPerStyle: Int = 4
+
+    fun normalizeRepliesPerStyle(n: Int): Int = n.coerceIn(3, 5)
 
     val scenePresets: List<ReplyScenePreset> = listOf(
         ReplyScenePreset(
@@ -325,7 +329,7 @@ object ChatPresets {
     fun formatSelectedStyleSummary(ids: List<String>): String {
         val byId = replyStyleOptions.associateBy { it.id }
         val labels = ids.distinct().mapNotNull { byId[it]?.label }
-        return if (labels.isEmpty()) "默认（AI 按场景挑 3 种）" else labels.joinToString(" · ")
+        return if (labels.isEmpty()) "默认（AI 按场景挑 2 种）" else labels.joinToString(" · ")
     }
 
     val quickRefineOptions: List<Pair<String, String>> = listOf(
@@ -462,13 +466,18 @@ data class AnalysisRequest(
     val personaHint: String = "",
     val preferredStyles: List<String> = emptyList(),
     val replyCount: Int = 3,
+    val repliesPerStyle: Int = ChatPresets.defaultRepliesPerStyle,
     val ocrTranscript: String = "",
     val recognitionMode: RecognitionMode = RecognitionMode.OCR_AND_VISION,
 ) {
-    fun effectiveReplyCount(): Int {
-        val nonBlankStyles = preferredStyles.count { it.isNotBlank() }
-        return if (nonBlankStyles > 0) nonBlankStyles else replyCount.coerceAtLeast(1)
+    fun styleCount(): Int {
+        val n = preferredStyles.count { it.isNotBlank() }
+        return if (n > 0) n else 2
     }
+
+    fun perStyleCount(): Int = ChatPresets.normalizeRepliesPerStyle(repliesPerStyle)
+
+    fun effectiveReplyCount(): Int = styleCount() * perStyleCount()
 }
 
 @Serializable

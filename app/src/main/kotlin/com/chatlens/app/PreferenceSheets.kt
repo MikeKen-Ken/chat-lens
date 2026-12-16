@@ -42,6 +42,8 @@ import com.chatlens.core.capture.ScrollDirection
 @Composable
 internal fun ReplyStyleSheetContent(
     selectedReplyStyleIds: List<String>,
+    repliesPerStyle: Int,
+    onRepliesPerStyleChange: (Int) -> Unit,
     onToggleReplyStyle: (String) -> Unit,
     onClearReplyStyles: () -> Unit,
     onResetReplyStyles: () -> Unit,
@@ -98,16 +100,39 @@ internal fun ReplyStyleSheetContent(
             }
         }
 
-        val count = selectedReplyStyleIds.size
+        val n = selectedReplyStyleIds.size
+        val total = n * repliesPerStyle
         Text(
             text = when {
-                count == 0 -> "未选时由 AI 按场景挑 3 种语气"
-                count > 6 -> "已选 $count 种，每种生成 1 条，选得越多生成越慢"
-                else -> "已选 $count 种，每种生成 1 条"
+                n == 0 -> "未选时由 AI 按场景挑 2 种语气，每种 $repliesPerStyle 条"
+                total > 15 -> "已选 $n 种 × 每种 $repliesPerStyle 条 = 共 $total 条，条数多生成会慢一些"
+                else -> "已选 $n 种 × 每种 $repliesPerStyle 条 = 共 $total 条"
             },
             style = MaterialTheme.typography.bodySmall,
             color = colors.onSurfaceVariant,
         )
+
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(
+                text = "每种风格生成",
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = colors.onSurfaceVariant,
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                for (optionCount in ChatPresets.repliesPerStyleOptions) {
+                    OptionPill(
+                        modifier = Modifier.weight(1f),
+                        label = "$optionCount 条",
+                        selected = repliesPerStyle == optionCount,
+                        onClick = { onRepliesPerStyleChange(optionCount) },
+                    )
+                }
+            }
+        }
 
         for (group in ChatPresets.replyStyleGroups) {
             val groupOptions = ChatPresets.replyStyleOptions.filter { it.group == group }

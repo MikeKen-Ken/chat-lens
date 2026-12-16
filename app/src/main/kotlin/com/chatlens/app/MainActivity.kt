@@ -245,6 +245,7 @@ private fun ChatLensHomeScreen(
     var model by remember { mutableStateOf(initial.model) }
     var personaHint by remember { mutableStateOf(initial.personaHint) }
     var selectedReplyStyleIds by remember { mutableStateOf(initial.selectedReplyStyleIds) }
+    var repliesPerStyle by remember { mutableIntStateOf(initial.repliesPerStyle) }
     var maxFrames by remember { mutableIntStateOf(initial.maxFrames) }
     var imageDetailMode by remember { mutableStateOf(initial.imageDetailMode) }
     var recognitionMode by remember { mutableStateOf(initial.recognitionMode) }
@@ -1164,7 +1165,11 @@ private fun ChatLensHomeScreen(
                         Column {
                             PreferenceSummaryRow(
                                 title = "回复风格",
-                                badgeText = if (selectedReplyStyleIds.isNotEmpty()) "${selectedReplyStyleIds.size} 种" else null,
+                                badgeText = if (selectedReplyStyleIds.isNotEmpty()) {
+                                    "${selectedReplyStyleIds.size} 种 × $repliesPerStyle"
+                                } else {
+                                    "× $repliesPerStyle"
+                                },
                                 summary = ChatPresets.formatSelectedStyleSummary(selectedReplyStyleIds),
                                 onClick = { showReplyStyleSheet = true },
                             )
@@ -1384,6 +1389,11 @@ private fun ChatLensHomeScreen(
         ) {
             ReplyStyleSheetContent(
                 selectedReplyStyleIds = selectedReplyStyleIds,
+                repliesPerStyle = repliesPerStyle,
+                onRepliesPerStyleChange = { count ->
+                    repliesPerStyle = count
+                    store.saveRepliesPerStyle(count)
+                },
                 onToggleReplyStyle = { styleId ->
                     val current = selectedReplyStyleIds
                     val next = if (styleId in current) {

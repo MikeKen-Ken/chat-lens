@@ -435,6 +435,7 @@ class FloatingAssistantService : Service() {
             userInstruction = extraInstruction,
             personaHint = settings.personaHint,
             preferredStyles = ChatPresets.resolveStylePrompts(settings.selectedReplyStyleIds),
+            repliesPerStyle = settings.repliesPerStyle,
             ocrTranscript = ocrTranscript,
             recognitionMode = settings.recognitionMode,
         )
@@ -869,76 +870,92 @@ class FloatingAssistantService : Service() {
         }
 
         if (result.replies.isNotEmpty()) {
-            body.addView(sectionLabel("建议回复（点卡片复制，不关闭面板）"))
+            body.addView(sectionLabel("建议回复（点任意一条一键复制，不关闭面板）"))
             val cardViews = mutableListOf<Pair<LinearLayout, TextView>>()
-            for (reply in result.replies) {
-                val card = LinearLayout(this).apply {
-                    orientation = LinearLayout.VERTICAL
-                    setPadding(dp(12), dp(10), dp(12), dp(10))
-                    background = roundedBg(Color.parseColor("#242B45"), dp(12).toFloat(), Color.parseColor("#554B57D1"))
-                    layoutParams = LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.MATCH_PARENT,
-                        LinearLayout.LayoutParams.WRAP_CONTENT,
-                    ).apply { bottomMargin = dp(8) }
-                }
-                val topRow = LinearLayout(this).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    gravity = Gravity.CENTER_VERTICAL
-                }
-                val styleRow = TextView(this).apply {
-                    val intentSuffix = if (reply.intent.isNotBlank()) " · ${reply.intent}" else ""
-                    text = "${reply.style}$intentSuffix"
-                    setTextColor(Color.parseColor("#95A4FF"))
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-                    typeface = Typeface.DEFAULT_BOLD
-                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-                }
-                val copyBadge = TextView(this).apply {
-                    text = "复制"
-                    setTextColor(Color.parseColor("#9AA3BA"))
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-                    typeface = Typeface.DEFAULT_BOLD
-                }
-                topRow.addView(styleRow)
-                topRow.addView(copyBadge)
-
-                val replyText = TextView(this).apply {
-                    text = reply.text
-                    setTextColor(Color.WHITE)
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
-                    setPadding(0, dp(4), 0, 0)
-                    setLineSpacing(dp(2).toFloat(), 1f)
-                }
-                card.addView(topRow)
-                card.addView(replyText)
-                cardViews += card to copyBadge
-
-                card.setOnClickListener {
-                    copyToClipboard(reply.text)
-                    vibrateSubtleTick()
-                    for ((otherCard, otherBadge) in cardViews) {
-                        otherCard.background = roundedBg(
-                            Color.parseColor("#242B45"),
-                            dp(12).toFloat(),
-                            Color.parseColor("#554B57D1"),
-                        )
-                        otherBadge.text = "复制"
-                        otherBadge.setTextColor(Color.parseColor("#9AA3BA"))
+            val grouped = result.replies.groupBy { it.style.ifBlank { "回复" } }
+            for ((styleName, list) in grouped) {
+                body.addView(
+                    TextView(this).apply {
+                        text = "$styleName · ${list.size} 条"
+                        setTextColor(Color.parseColor("#95A4FF"))
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                        typeface = Typeface.DEFAULT_BOLD
+                        setPadding(dp(2), dp(6), dp(2), dp(4))
+                    },
+                )
+                for (reply in list) {
+                    val card = LinearLayout(this).apply {
+                        orientation = LinearLayout.VERTICAL
+                        setPadding(dp(12), dp(10), dp(12), dp(10))
+                        background = roundedBg(Color.parseColor("#242B45"), dp(12).toFloat(), Color.parseColor("#554B57D1"))
+                        layoutParams = LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.MATCH_PARENT,
+                            LinearLayout.LayoutParams.WRAP_CONTENT,
+                        ).apply { bottomMargin = dp(8) }
                     }
-                    card.background = roundedBg(
-                        Color.parseColor("#1D3435"),
-                        dp(12).toFloat(),
-                        Color.parseColor("#22C58B"),
-                    )
-                    copyBadge.text = "✓ 已复制"
-                    copyBadge.setTextColor(Color.parseColor("#22C58B"))
-                    Toast.makeText(
-                        this@FloatingAssistantService,
-                        "已复制「${reply.style}」回复，可直接粘贴",
-                        Toast.LENGTH_SHORT,
-                    ).show()
+                    val topRow = LinearLayout(this).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                    }
+                    val intentRow = TextView(this).apply {
+                        text = reply.intent
+                        setTextColor(Color.parseColor("#9AA3BA"))
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                        layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                    }
+                    val copyBadge = TextView(this).apply {
+                        text = "复制"
+                        setTextColor(Color.parseColor("#CBD6FF"))
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                        typeface = Typeface.DEFAULT_BOLD
+                        background = roundedBg(Color.parseColor("#33415FD1"), dp(8).toFloat())
+                        setPadding(dp(8), dp(3), dp(8), dp(3))
+                    }
+                    topRow.addView(intentRow)
+                    topRow.addView(copyBadge)
+
+                    val replyText = TextView(this).apply {
+                        text = reply.text
+                        setTextColor(Color.WHITE)
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+                        setPadding(0, dp(4), 0, 0)
+                        setLineSpacing(dp(2).toFloat(), 1f)
+                    }
+                    card.addView(topRow)
+                    card.addView(replyText)
+                    cardViews += card to copyBadge
+
+                    val onCopyClick = View.OnClickListener {
+                        copyToClipboard(reply.text)
+                        vibrateSubtleTick()
+                        for ((otherCard, otherBadge) in cardViews) {
+                            otherCard.background = roundedBg(
+                                Color.parseColor("#242B45"),
+                                dp(12).toFloat(),
+                                Color.parseColor("#554B57D1"),
+                            )
+                            otherBadge.text = "复制"
+                            otherBadge.setTextColor(Color.parseColor("#CBD6FF"))
+                            otherBadge.background = roundedBg(Color.parseColor("#33415FD1"), dp(8).toFloat())
+                        }
+                        card.background = roundedBg(
+                            Color.parseColor("#1D3435"),
+                            dp(12).toFloat(),
+                            Color.parseColor("#22C58B"),
+                        )
+                        copyBadge.text = "✓ 已复制"
+                        copyBadge.setTextColor(Color.parseColor("#22C58B"))
+                        copyBadge.background = roundedBg(Color.parseColor("#2622C58B"), dp(8).toFloat())
+                        Toast.makeText(
+                            this@FloatingAssistantService,
+                            "已复制，可直接粘贴",
+                            Toast.LENGTH_SHORT,
+                        ).show()
+                    }
+                    card.setOnClickListener(onCopyClick)
+                    copyBadge.setOnClickListener(onCopyClick)
+                    body.addView(card)
                 }
-                body.addView(card)
             }
         }
 

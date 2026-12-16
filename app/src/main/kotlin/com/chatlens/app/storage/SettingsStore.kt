@@ -42,6 +42,7 @@ data class AppSettings(
     val model: String = ProviderPresets.all.first().defaultModel,
     val personaHint: String = "",
     val selectedReplyStyleIds: List<String> = ChatPresets.defaultReplyStyleIds,
+    val repliesPerStyle: Int = ChatPresets.defaultRepliesPerStyle,
     val maxFrames: Int = ScrollSamplerConfig().maxFramesPerSession,
     val imageDetailMode: ImageDetailMode = ImageDetailMode.STANDARD,
     val recognitionMode: RecognitionMode = RecognitionMode.OCR_AND_VISION,
@@ -77,6 +78,9 @@ class SettingsStore(context: Context) {
             model = profile.model,
             personaHint = prefs.getString(KEY_PERSONA, "").orEmpty(),
             selectedReplyStyleIds = loadReplyStyleIds(),
+            repliesPerStyle = ChatPresets.normalizeRepliesPerStyle(
+                prefs.getInt(KEY_REPLIES_PER_STYLE, ChatPresets.defaultRepliesPerStyle),
+            ),
             maxFrames = prefs.getInt(KEY_MAX_FRAMES, 12).coerceIn(4, 20),
             imageDetailMode = ImageDetailMode.byId(prefs.getString(KEY_IMAGE_DETAIL_MODE, null)),
             recognitionMode = RecognitionMode.byId(prefs.getString(KEY_RECOGNITION_MODE, null)),
@@ -145,6 +149,7 @@ class SettingsStore(context: Context) {
             .putString(providerModelKey(settings.presetId), trimmedModel)
             .putString(KEY_PERSONA, settings.personaHint.trim())
             .putString(KEY_REPLY_STYLE_IDS, settings.selectedReplyStyleIds.distinct().joinToString(","))
+            .putInt(KEY_REPLIES_PER_STYLE, ChatPresets.normalizeRepliesPerStyle(settings.repliesPerStyle))
             .putInt(KEY_MAX_FRAMES, settings.maxFrames.coerceIn(4, 20))
             .putString(KEY_IMAGE_DETAIL_MODE, settings.imageDetailMode.id)
             .putString(KEY_RECOGNITION_MODE, settings.recognitionMode.id)
@@ -209,16 +214,43 @@ class SettingsStore(context: Context) {
     }
 
     fun loadReplyStyleIds(): List<String> {
+        val migrated = prefs.getBoolean(KEY_STYLE_DEFAULT_MIGRATED_V2, false)
         if (!prefs.contains(KEY_REPLY_STYLE_IDS)) {
+            if (!migrated) {
+                prefs.edit().putBoolean(KEY_STYLE_DEFAULT_MIGRATED_V2, true).apply()
+            }
             return ChatPresets.defaultReplyStyleIds
         }
         val raw = prefs.getString(KEY_REPLY_STYLE_IDS, "").orEmpty()
-        return raw.split(',').map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        val loaded = raw.split(',').map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        if (!migrated) {
+            val loadedSet = loaded.toSet()
+            val legacyDefaults = setOf(
+                setOf("polite", "concise", "buffer"),
+                setOf("chill", "concise", "buffer"),
+            )
+            if (loadedSet in legacyDefaults) {
+                prefs.edit()
+                    .putString(KEY_REPLY_STYLE_IDS, ChatPresets.defaultReplyStyleIds.joinToString(","))
+                    .putBoolean(KEY_STYLE_DEFAULT_MIGRATED_V2, true)
+                    .apply()
+                return ChatPresets.defaultReplyStyleIds
+            }
+            prefs.edit().putBoolean(KEY_STYLE_DEFAULT_MIGRATED_V2, true).apply()
+        }
+        return loaded
     }
 
     fun saveReplyStyleIds(ids: List<String>) {
         prefs.edit()
             .putString(KEY_REPLY_STYLE_IDS, ids.distinct().joinToString(","))
+            .putBoolean(KEY_STYLE_DEFAULT_MIGRATED_V2, true)
+            .apply()
+    }
+
+    fun saveRepliesPerStyle(n: Int) {
+        prefs.edit()
+            .putInt(KEY_REPLIES_PER_STYLE, ChatPresets.normalizeRepliesPerStyle(n))
             .apply()
     }
 
@@ -332,6 +364,8 @@ class SettingsStore(context: Context) {
         private const val KEY_MODEL = "model"
         private const val KEY_PERSONA = "persona_hint"
         private const val KEY_REPLY_STYLE_IDS = "reply_style_ids"
+        private const val KEY_REPLIES_PER_STYLE = "replies_per_style"
+        private const val KEY_STYLE_DEFAULT_MIGRATED_V2 = "style_default_migrated_v2"
         private const val KEY_MAX_FRAMES = "max_frames"
         private const val KEY_IMAGE_DETAIL_MODE = "image_detail_mode"
         private const val KEY_RECOGNITION_MODE = "recognition_mode"

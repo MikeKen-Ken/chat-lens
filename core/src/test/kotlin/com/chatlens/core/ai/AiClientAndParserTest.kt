@@ -1173,4 +1173,51 @@ class AiClientAndParserTest {
             RecognitionMode.resultHeaderTag(RecognitionMode.VISION_ONLY, hasEffectiveOcr = false, sentImagesCount = 0),
         )
     }
+
+    @Test
+    fun injectsLatestSessionFocusRuleAcrossAllModesAndPreservesPrefixCaching() {
+        val modes = listOf(
+            true to true,
+            true to false,
+            false to true,
+        )
+        for ((hasOcr, sendsImages) in modes) {
+            val sysPrompt = PromptBuilder.buildSystemPrompt(
+                replyCount = 4,
+                hasOcrTranscript = hasOcr,
+                sendsImages = sendsImages,
+            )
+            assertTrue(sysPrompt.contains("聚焦最新一段对话"))
+            assertTrue(sysPrompt.contains("只分析最下方最新这段对话"))
+            assertTrue(sysPrompt.contains("严禁把上方无关的旧对话硬拼或整合"))
+        }
+
+        val refineSysPrompt = PromptBuilder.buildLightweightRefineSystemPrompt()
+        assertTrue(refineSysPrompt.contains("只针对最新这段对话重写回复"))
+
+        val client = OpenAiVisionClient()
+        val frames = listOf(CapturedFrame(1, 0L, "IMG_SEG", 1080, 2400))
+        val segmentedOcr = """
+            【较早的历史对话（时间间隔较久，默认忽略；仅当下方最新消息明确回指或延续其中事项时才参考）】
+            [系统] 昨天 15:00
+            [左] 报销单发你了
+
+            【当前最新对话（请默认只针对此段做总结、提取要点并生成回复）】
+            [系统] 19:30
+            [左] 今晚一起吃火锅吗
+        """.trimIndent()
+        val req1 = AnalysisRequest(
+            frames = frames,
+            ocrTranscript = segmentedOcr,
+            recognitionMode = RecognitionMode.OCR_AND_VISION,
+            userInstruction = "语气轻松点",
+        )
+        val req2 = req1.copy(userInstruction = "礼貌婉拒")
+        val c1 = client.buildRequestPayload("gpt-4.1-mini", req1)["messages"]!!.jsonArray[1].jsonObject["content"]!!.jsonArray
+        val c2 = client.buildRequestPayload("gpt-4.1-mini", req2)["messages"]!!.jsonArray[1].jsonObject["content"]!!.jsonArray
+        assertEquals(c1[0].toString(), c2[0].toString())
+        assertEquals(c1[1].toString(), c2[1].toString())
+        assertTrue(c1[0].toString().contains("【较早的历史对话"))
+        assertTrue(c1[0].toString().contains("【当前最新对话"))
+    }
 }

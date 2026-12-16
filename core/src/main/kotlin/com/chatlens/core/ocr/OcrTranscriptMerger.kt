@@ -36,6 +36,7 @@ data class MergedOcrTranscript(
     val chatTitle: String,
     val messages: List<MergedChatMessage>,
     val formattedText: String,
+    val hasLongGapSplit: Boolean = false,
 )
 
 /**
@@ -45,9 +46,6 @@ data class MergedOcrTranscript(
 object OcrTranscriptMerger {
 
     private val TIME_ONLY_REGEX = Regex("""^\d{1,2}:\d{2}(:\d{2})?$""")
-    private val DATE_TIME_REGEX = Regex(
-        """^(昨天|前天|今天|星期[一二三四五六日天]|周[一二三四五六日天]|\d{4}[-/年]\d{1,2}[-/月]\d{1,2}日?|\d{1,2}[-/月]\d{1,2}日?)(\s*(早上|上午|中午|下午|晚上|凌晨)?\s*\d{1,2}:\d{2})?$""",
-    )
     private val BATTERY_OR_SIGNAL_REGEX = Regex("""^(\d{1,3}%|[45]G|Wi-?Fi|HD\d?|KB/s|MB/s|\d+(\.\d+)?\s*[KM]B/s)$""", RegexOption.IGNORE_CASE)
     private val PUNCT_OR_SPACE_REGEX = Regex("""[\s，。！？、,.!?:;"'“”‘’()（）\[\]【】·\-_~…]+""")
 
@@ -151,11 +149,13 @@ object OcrTranscriptMerger {
             }
         }
 
-        val formatted = formatTranscript(detectedTitle, merged)
+        val segmented = ChatSessionSegmenter.segment(merged)
+        val formatted = formatTranscript(detectedTitle, segmented)
         return MergedOcrTranscript(
             chatTitle = detectedTitle,
             messages = merged,
             formattedText = formatted,
+            hasLongGapSplit = segmented.hasLongGapSplit,
         )
     }
 
@@ -235,11 +235,9 @@ object OcrTranscriptMerger {
         val width = (line.rightRatio - line.leftRatio).coerceAtLeast(0f)
         val centerX = (line.leftRatio + line.rightRatio) * 0.5f
 
-        if (TIME_ONLY_REGEX.matches(text) ||
-            DATE_TIME_REGEX.matches(text) ||
+        if (ChatSessionSegmenter.isNewSessionDividerText(text) ||
             text.contains("撤回了一条消息") ||
-            text.contains("以下为新消息") ||
-            text.contains("以上是历史消息") ||
+            (ChatSessionSegmenter.isTimestampText(text) && centerX in 0.22f..0.78f) ||
             (centerX in 0.35f..0.65f && width < 0.45f && line.leftRatio > 0.25f && line.rightRatio < 0.75f)
         ) {
             return OcrSpeakerSide.SYSTEM
@@ -343,15 +341,28 @@ object OcrTranscriptMerger {
         return prev[b.length]
     }
 
-    private fun formatTranscript(title: String, messages: List<MergedChatMessage>): String {
-        if (messages.isEmpty() && title.isBlank()) return ""
+    private fun formatTranscript(title: String, segmented: SegmentedChatTranscript): String {
+        val hasMessages = segmented.earlierMessages.isNotEmpty() || segmented.latestMessages.isNotEmpty()
+        if (!hasMessages && title.isBlank()) return ""
         val lines = mutableListOf<String>()
         if (title.isNotBlank()) {
             lines.add("对话对象/群名：$title")
-            if (messages.isNotEmpty()) lines.add("---")
+            if (hasMessages) lines.add("---")
         }
-        for (msg in messages) {
-            lines.add("${msg.side.label} ${msg.text}")
+        if (segmented.hasLongGapSplit) {
+            lines.add("【较早的历史对话（时间间隔较久，默认忽略；仅当下方最新消息明确回指或延续其中事项时才参考）】")
+            for (msg in segmented.earlierMessages) {
+                lines.add("${msg.side.label} ${msg.text}")
+            }
+            lines.add("")
+            lines.add("【当前最新对话（请默认只针对此段做总结、提取要点并生成回复）】")
+            for (msg in segmented.latestMessages) {
+                lines.add("${msg.side.label} ${msg.text}")
+            }
+        } else {
+            for (msg in segmented.latestMessages) {
+                lines.add("${msg.side.label} ${msg.text}")
+            }
         }
         return lines.joinToString("\n")
     }

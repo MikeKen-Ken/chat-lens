@@ -40,20 +40,22 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -243,6 +245,8 @@ private fun ChatLensHomeScreen(
     var baseUrl by remember { mutableStateOf(initial.baseUrl) }
     var apiKey by remember { mutableStateOf(initial.apiKey) }
     var model by remember { mutableStateOf(initial.model) }
+    var relationId by remember { mutableStateOf(initial.relationId) }
+    var goalId by remember { mutableStateOf(initial.goalId) }
     var personaHint by remember { mutableStateOf(initial.personaHint) }
     var selectedReplyStyleIds by remember { mutableStateOf(initial.selectedReplyStyleIds) }
     var repliesPerStyle by remember { mutableIntStateOf(initial.repliesPerStyle) }
@@ -348,6 +352,8 @@ private fun ChatLensHomeScreen(
         baseUrl = baseUrl,
         apiKey = apiKey,
         model = model,
+        relationId = relationId,
+        goalId = goalId,
         personaHint = personaHint,
         selectedReplyStyleIds = selectedReplyStyleIds,
         repliesPerStyle = repliesPerStyle,
@@ -478,6 +484,8 @@ private fun ChatLensHomeScreen(
             when (event) {
                 Lifecycle.Event.ON_RESUME -> {
                     val fresh = store.load()
+                    relationId = fresh.relationId
+                    goalId = fresh.goalId
                     personaHint = fresh.personaHint
                     selectedReplyStyleIds = fresh.selectedReplyStyleIds
                     repliesPerStyle = fresh.repliesPerStyle
@@ -893,9 +901,6 @@ private fun ChatLensHomeScreen(
                 val dark = isSystemInDarkTheme()
                 val activeGreen = if (dark) Color(0xFF34D399) else Color(0xFF18A974)
                 val warnAmber = if (dark) Color(0xFFFBBF24) else Color(0xFFD97706)
-                val activeSceneId = remember(selectedReplyStyleIds, personaHint) {
-                    ChatPresets.matchScenePresetId(selectedReplyStyleIds, personaHint)
-                }
 
                 Column(
                     modifier = Modifier
@@ -1107,70 +1112,41 @@ private fun ChatLensHomeScreen(
                         }
                     }
 
-                    // 4. Quick Scene Presets Strip (1-tap switch for style + persona)
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 2.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(
-                                text = "快捷场景",
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = FontWeight.SemiBold,
-                                color = colors.onSurfaceVariant,
-                            )
-                            if (activeSceneId == null) {
-                                Text(
-                                    text = "自定义组合",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = colors.primary,
+                    // 4. Orthogonal Reply Settings Card: Relation × Goal Dropdowns + Tone + Persona
+                    FlatCard(contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp)) {
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(bottom = 8.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                CompactDropdownField(
+                                    modifier = Modifier.weight(1f),
+                                    caption = "对方关系",
+                                    selectedId = relationId,
+                                    defaultId = ChatPresets.defaultRelationId,
+                                    options = ChatPresets.relationOptions.map { it.id to it.label },
+                                    onSelect = { chosen ->
+                                        relationId = chosen
+                                        store.saveRelationId(chosen)
+                                    },
+                                )
+                                CompactDropdownField(
+                                    modifier = Modifier.weight(1f),
+                                    caption = "沟通目的",
+                                    selectedId = goalId,
+                                    defaultId = ChatPresets.defaultGoalId,
+                                    options = ChatPresets.goalOptions.map { it.id to it.label },
+                                    onSelect = { chosen ->
+                                        goalId = chosen
+                                        store.saveGoalId(chosen)
+                                    },
                                 )
                             }
-                        }
-                        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            items(ChatPresets.scenePresets, key = { it.id }) { scene ->
-                                val selected = activeSceneId == scene.id
-                                Surface(
-                                    modifier = Modifier
-                                        .height(34.dp)
-                                        .clip(RoundedCornerShape(10.dp))
-                                        .clickable {
-                                            selectedReplyStyleIds = scene.styleIds
-                                            personaHint = scene.personaHint
-                                            store.saveReplyStyleIds(scene.styleIds)
-                                            store.savePersonaHint(scene.personaHint)
-                                        },
-                                    color = if (selected) colors.primaryContainer else colors.surface,
-                                    border = BorderStroke(
-                                        width = if (selected) 1.5.dp else 1.dp,
-                                        color = if (selected) colors.primary else colors.outline,
-                                    ),
-                                    shape = RoundedCornerShape(10.dp),
-                                ) {
-                                    Box(
-                                        modifier = Modifier.padding(horizontal = 12.dp),
-                                        contentAlignment = Alignment.Center,
-                                    ) {
-                                        Text(
-                                            text = scene.label,
-                                            style = MaterialTheme.typography.labelMedium,
-                                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                                            color = if (selected) colors.onPrimaryContainer else colors.onSurface,
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    // 5. Compact Reply Preferences Card (2 clickable summary rows -> BottomSheet)
-                    FlatCard(contentPadding = PaddingValues(horizontal = 14.dp, vertical = 2.dp)) {
-                        Column {
+                            HorizontalDivider(color = colors.outline.copy(alpha = 0.55f))
                             PreferenceSummaryRow(
-                                title = "回复风格",
+                                title = "表达语气",
                                 badgeText = if (selectedReplyStyleIds.isNotEmpty()) {
                                     "${selectedReplyStyleIds.size} 种 × $repliesPerStyle"
                                 } else {
@@ -1181,9 +1157,9 @@ private fun ChatLensHomeScreen(
                             )
                             HorizontalDivider(color = colors.outline.copy(alpha = 0.55f))
                             PreferenceSummaryRow(
-                                title = "身份背景",
+                                title = "我的身份与偏好",
                                 badgeText = null,
-                                summary = personaHint.ifBlank { "未设置，点击补充身份或边界" },
+                                summary = personaHint.ifBlank { "未设置，点击补充自身身份或说话习惯" },
                                 isPlaceholder = personaHint.isBlank(),
                                 onClick = { showPersonaSheet = true },
                             )
@@ -1680,6 +1656,106 @@ private fun CompactBannerRow(
                 fontWeight = FontWeight.Bold,
                 color = tint,
             )
+        }
+    }
+}
+
+@Composable
+private fun CompactDropdownField(
+    caption: String,
+    selectedId: String,
+    defaultId: String,
+    options: List<Pair<String, String>>,
+    onSelect: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = MaterialTheme.colorScheme
+    var expanded by remember { mutableStateOf(false) }
+    val selectedLabel = options.firstOrNull { it.first == selectedId }?.second
+        ?: options.firstOrNull()?.second.orEmpty()
+    val highlighted = selectedId != defaultId
+
+    Box(modifier = modifier) {
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(10.dp))
+                .clickable { expanded = true },
+            color = if (highlighted) colors.primaryContainer.copy(alpha = 0.55f) else colors.surfaceVariant.copy(alpha = 0.6f),
+            border = BorderStroke(
+                width = 1.dp,
+                color = if (highlighted) colors.primary.copy(alpha = 0.6f) else colors.outline,
+            ),
+            shape = RoundedCornerShape(10.dp),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(1.dp),
+                ) {
+                    Text(
+                        text = caption,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.onSurfaceVariant,
+                    )
+                    Text(
+                        text = selectedLabel,
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (highlighted) colors.onPrimaryContainer else colors.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Icon(
+                    imageVector = Icons.Rounded.KeyboardArrowDown,
+                    contentDescription = "选择$caption",
+                    tint = if (highlighted) colors.primary else colors.onSurfaceVariant,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+        }
+
+        DropdownMenu(
+            expanded = expanded,
+            onDismissRequest = { expanded = false },
+            containerColor = colors.surface,
+        ) {
+            for ((optId, optLabel) in options) {
+                val isSelected = optId == selectedId
+                DropdownMenuItem(
+                    text = {
+                        Text(
+                            text = optLabel,
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                            color = if (isSelected) colors.primary else colors.onSurface,
+                        )
+                    },
+                    trailingIcon = if (isSelected) {
+                        {
+                            Icon(
+                                imageVector = Icons.Rounded.Check,
+                                contentDescription = null,
+                                tint = colors.primary,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        }
+                    } else {
+                        null
+                    },
+                    onClick = {
+                        onSelect(optId)
+                        expanded = false
+                    },
+                )
+            }
         }
     }
 }

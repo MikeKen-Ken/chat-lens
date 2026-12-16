@@ -213,11 +213,22 @@ object ProviderPresets {
     fun byId(id: String): ProviderPreset = all.firstOrNull { it.id == id } ?: all.first()
 }
 
+data class RelationOption(
+    val id: String,
+    val label: String,
+    val promptDesc: String,
+)
+
+data class GoalOption(
+    val id: String,
+    val label: String,
+    val promptDesc: String,
+)
+
 data class ReplyStyleOption(
     val id: String,
     val label: String,
     val promptDesc: String,
-    val group: String,
 )
 
 data class PersonaChipGroup(
@@ -225,111 +236,102 @@ data class PersonaChipGroup(
     val chips: List<Pair<String, String>>,
 )
 
-data class ReplyScenePreset(
-    val id: String,
-    val label: String,
-    val styleIds: List<String>,
-    val personaHint: String,
-)
-
 object ChatPresets {
-    val replyStyleGroups: List<String> = listOf("日常闲聊", "职场办事", "情感关系")
+    const val defaultRelationId: String = "auto"
+    const val defaultGoalId: String = "auto"
+
+    val relationOptions: List<RelationOption> = listOf(
+        RelationOption("auto", "自动识别", ""),
+        RelationOption("friend", "熟人朋友", "对方是熟人朋友，相处自然熟悉，不用太拘谨"),
+        RelationOption("partner", "对象/伴侣", "对方是我的对象或伴侣，语气可以亲近宠溺或撒娇"),
+        RelationOption("crush", "暧昧对象", "对方是我有好感或暧昧中的人，自然有温度，别太刻意也别太油"),
+        RelationOption("colleague", "同事", "对方是平级同事，友好随和、配合度高，但保持职场基本边界"),
+        RelationOption("boss", "领导", "对方是我的领导，尊重但不卑微，沟通先说结论再补充情况"),
+        RelationOption("client", "客户/甲方", "对方是客户或合作方，注重专业度与分寸感，不轻易承诺死时间"),
+        RelationOption("family", "家人长辈", "对方是家里长辈或亲戚，说话尊重温和、通俗接地气"),
+        RelationOption("group", "群聊", "这是群聊场景，回复要照顾群内氛围与众人感受，别太私人化"),
+        RelationOption("stranger", "陌生人/网友", "对方是不太熟的人或网友，礼貌友好但保持适当距离"),
+    )
+
+    val goalOptions: List<GoalOption> = listOf(
+        GoalOption("auto", "顺着聊", ""),
+        GoalOption("buffer", "先缓一缓", "先友好接住对方，不把话说死，不当场承诺具体时间、金额或结果，争取确认和缓冲时间"),
+        GoalOption("decline", "礼貌婉拒", "明确且有边界地拒绝对方请求，态度友好不伤和气，也不找烂借口或留模糊承诺"),
+        GoalOption("push", "温和推进", "礼貌但明确地推动对方给出答复、确认节点或推进下一步事项"),
+        GoalOption("comfort", "共情安慰", "先接住对方情绪再给实际的安慰或支持，真诚走心，别讲大道理或说教"),
+        GoalOption("praise", "夸夸捧场", "真诚地夸奖、鼓励或捧场，夸到具体点子上，热情但不浮夸"),
+        GoalOption("apology", "真诚道歉", "真诚认错并说明后续怎么补救或处理，不找借口也不卑微讨好"),
+        GoalOption("followup", "追问续聊", "顺着对方的话题好奇追问或自然抛个新切入点，把天继续聊下去"),
+        GoalOption("firm", "不卑不亢", "立场坚定、有理有据地把自己的原则和道理说清楚，不被对方带节奏"),
+    )
 
     val replyStyleOptions: List<ReplyStyleOption> = listOf(
-        // 日常闲聊
-        ReplyStyleOption("chill", "自然随和", "自然随和：像平时跟熟人发微信一样随口回，口语化、不端着", "日常闲聊"),
-        ReplyStyleOption("concise", "简洁直接", "简洁直接：直给结论不绕弯，一两句说清", "日常闲聊"),
-        ReplyStyleOption("short", "秒回短句", "秒回短句：像秒回一样极短，3~10 个字，比如「行」「好嘞」「哈哈哈可以」", "日常闲聊"),
-        ReplyStyleOption("humorous", "轻松幽默", "轻松幽默：要真的好笑、让人看了想笑出声的 Funny 回复，可以玩梗、夸张、自嘲、反转、谐音、神比喻、一本正经地胡说八道，接住对方的话再抖个包袱，拒绝温吞的「哈哈好的」式假幽默，别尬也别冒犯人", "日常闲聊"),
-        ReplyStyleOption("warm", "热情积极", "热情积极：开心积极有热情，让对方感受到认可和配合", "日常闲聊"),
-        ReplyStyleOption("emoji", "表情包风", "表情包风：多用 emoji、颜文字或微信表情如 [旺柴][捂脸]，语气活泼", "日常闲聊"),
-        ReplyStyleOption("curious", "好奇追问", "好奇追问：顺着话题追问或抛个新话题，把天聊下去", "日常闲聊"),
-        ReplyStyleOption("teasing", "损友互怼", "损友互怼：熟人之间互损吐槽，嘴上不饶人但透着亲近", "日常闲聊"),
-        // 职场办事
-        ReplyStyleOption("polite", "稳妥礼貌", "稳妥礼貌：客气有分寸但不官方，像靠谱同事说话", "职场办事"),
-        ReplyStyleOption("formal", "专业正式", "专业正式：条理清晰、措辞专业，适合对接客户或正式汇报（这一种可以书面一些）", "职场办事"),
-        ReplyStyleOption("buffer", "高情商留余地", "高情商留余地：先接住对方，不把话说死，不当场承诺具体时间或结果", "职场办事"),
-        ReplyStyleOption("push", "温和推进", "温和推进：客气但明确地推动对方给答复或推进下一步", "职场办事"),
-        ReplyStyleOption("decline", "礼貌婉拒", "礼貌婉拒：明确拒绝但态度友好，不找烂借口也不伤和气", "职场办事"),
-        ReplyStyleOption("firm", "不卑不亢", "不卑不亢：立场坚定、有理有据地把自己的道理说清楚，不被带节奏", "职场办事"),
-        // 情感关系
-        ReplyStyleOption("gentle", "温和委婉", "温和委婉：语气柔和，照顾对方情绪，避免硬碰硬", "情感关系"),
-        ReplyStyleOption("empathetic", "共情安慰", "共情安慰：先接住对方情绪再给点实际的安慰或支持，别讲大道理", "情感关系"),
-        ReplyStyleOption("praise", "夸夸捧场", "夸夸捧场：真诚地夸和捧场，夸到点子上不浮夸", "情感关系"),
-        ReplyStyleOption("apology", "真诚道歉", "真诚道歉：真诚认错并说清怎么补救，不找借口也不卑微", "情感关系"),
-        ReplyStyleOption("sweet", "撒娇亲昵", "撒娇亲昵：亲昵撒娇的语气，适合对象或很亲近的人", "情感关系"),
-        ReplyStyleOption("flirty", "暧昧拉扯", "暧昧拉扯：有点小心机的暧昧感，留点想象空间，不油腻", "情感关系"),
-        ReplyStyleOption("sarcastic", "阴阳怪气", "阴阳怪气：表面客气实则带刺的反讽，点到为止", "情感关系"),
+        ReplyStyleOption("humorous", "轻松幽默", "轻松幽默：要真的好笑、让人看了想笑出声的 Funny 回复，可以玩梗、夸张、自嘲、反转、谐音、神比喻、一本正经地胡说八道，接住对方的话再抖个包袱，拒绝温吞的「哈哈好的」式假幽默，别尬也别冒犯人"),
+        ReplyStyleOption("chill", "自然随和", "自然随和：像平时随手发微信一样口语化、放松不端着"),
+        ReplyStyleOption("concise", "简洁直接", "简洁直接：直给核心结论不绕弯，一两句说清"),
+        ReplyStyleOption("short", "秒回短句", "秒回短句：像秒回一样极短，3~10 个字，比如「行」「好嘞」「哈哈哈可以」"),
+        ReplyStyleOption("warm", "热情积极", "热情积极：开心积极有热情，让对方感受到认可和配合"),
+        ReplyStyleOption("gentle", "温和委婉", "温和委婉：语气柔和，照顾对方情绪，避免硬碰硬"),
+        ReplyStyleOption("polite", "稳妥礼貌", "稳妥礼貌：客气有分寸但不官方，像靠谱又好相处的人说话"),
+        ReplyStyleOption("formal", "专业正式", "专业正式：条理清晰、措辞规范，适合商务对接或正式场合（这一种可以书面一些）"),
+        ReplyStyleOption("emoji", "表情包风", "表情包风：多用 emoji、颜文字或微信表情如 [旺柴][捂脸]，语气活泼"),
+        ReplyStyleOption("teasing", "互怼吐槽", "互怼吐槽：嘴上互相打趣吐槽，带着熟稔和玩笑感但不过线"),
+        ReplyStyleOption("sweet", "撒娇亲昵", "撒娇亲昵：亲昵撒娇、软萌一点的语气"),
+        ReplyStyleOption("flirty", "暧昧拉扯", "暧昧拉扯：带点小心机的撩拨和留白感，让人心痒但不油腻"),
+        ReplyStyleOption("sarcastic", "阴阳怪气", "阴阳怪气：表面客气实则带刺的反讽，点到为止"),
     )
 
     val defaultReplyStyleIds: List<String> = listOf("humorous")
     val repliesPerStyleOptions: List<Int> = listOf(3, 4, 5)
     val defaultRepliesPerStyle: Int = 4
 
+    val legacyGoalStyleIdToGoalId: Map<String, String> = mapOf(
+        "buffer" to "buffer",
+        "decline" to "decline",
+        "push" to "push",
+        "firm" to "firm",
+        "empathetic" to "comfort",
+        "praise" to "praise",
+        "apology" to "apology",
+        "curious" to "followup",
+    )
+
+    fun relationById(id: String?): RelationOption =
+        relationOptions.firstOrNull { it.id == id } ?: relationOptions.first()
+
+    fun goalById(id: String?): GoalOption =
+        goalOptions.firstOrNull { it.id == id } ?: goalOptions.first()
+
     fun normalizeRepliesPerStyle(n: Int): Int = n.coerceIn(3, 5)
 
-    val scenePresets: List<ReplyScenePreset> = listOf(
-        ReplyScenePreset(
-            id = "workplace",
-            label = "职场通用",
-            styleIds = listOf("polite", "concise", "buffer"),
-            personaHint = "职场沟通，礼貌干练、重点清晰",
-        ),
-        ReplyScenePreset(
-            id = "client",
-            label = "甲方客户",
-            styleIds = listOf("formal", "buffer", "gentle"),
-            personaHint = "对方是客户或合作方，注重专业度与分寸感，不轻易承诺死时间",
-        ),
-        ReplyScenePreset(
-            id = "boss",
-            label = "领导汇报",
-            styleIds = listOf("concise", "formal", "warm"),
-            personaHint = "向领导汇报或对接工作，先给结论再说进度，态度积极稳妥",
-        ),
-        ReplyScenePreset(
-            id = "friend",
-            label = "熟人朋友",
-            styleIds = listOf("chill", "humorous", "teasing"),
-            personaHint = "熟人朋友间聊天，自然口语化不端着",
-        ),
-        ReplyScenePreset(
-            id = "decline",
-            label = "委婉拒绝",
-            styleIds = listOf("decline", "gentle", "buffer"),
-            personaHint = "礼貌但有边界地拒绝不合理要求，不伤和气也不留模糊承诺",
-        ),
-        ReplyScenePreset(
-            id = "crush",
-            label = "暧昧恋爱",
-            styleIds = listOf("flirty", "humorous", "warm"),
-            personaHint = "对方是我有好感或暧昧中的人，自然有温度，别太刻意也别太油",
-        ),
-        ReplyScenePreset(
-            id = "comfort",
-            label = "安慰朋友",
-            styleIds = listOf("empathetic", "gentle", "chill"),
-            personaHint = "对方情绪不好需要安慰，真诚走心，不说教",
-        ),
-    )
+    fun migrateLegacyStyleIds(
+        savedStyleIds: List<String>,
+        savedGoalId: String?,
+    ): Pair<List<String>, String> {
+        val validStyleIds = replyStyleOptions.map { it.id }.toSet()
+        val cleaned = savedStyleIds
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+        val filteredStyles = cleaned.filter { it in validStyleIds }
+
+        val resolvedGoalId = if (!savedGoalId.isNullOrBlank()) {
+            goalById(savedGoalId).id
+        } else {
+            cleaned.firstNotNullOfOrNull { legacyGoalStyleIdToGoalId[it] } ?: defaultGoalId
+        }
+        return filteredStyles to resolvedGoalId
+    }
 
     fun resolveStylePrompts(ids: List<String>): List<String> {
         val byId = replyStyleOptions.associateBy { it.id }
         return ids.distinct().mapNotNull { byId[it]?.promptDesc }
     }
 
-    fun matchScenePresetId(selectedStyleIds: List<String>, personaHint: String): String? {
-        val selectedSet = selectedStyleIds.filter { it.isNotBlank() }.toSet()
-        val trimmedPersona = personaHint.trim()
-        return scenePresets.firstOrNull { preset ->
-            preset.styleIds.toSet() == selectedSet && trimmedPersona == preset.personaHint.trim()
-        }?.id
-    }
-
     fun formatSelectedStyleSummary(ids: List<String>): String {
         val byId = replyStyleOptions.associateBy { it.id }
         val labels = ids.distinct().mapNotNull { byId[it]?.label }
-        return if (labels.isEmpty()) "默认（AI 按场景挑 2 种）" else labels.joinToString(" · ")
+        return if (labels.isEmpty()) "默认（AI 自动挑 2 种）" else labels.joinToString(" · ")
     }
 
     val quickRefineOptions: List<Pair<String, String>> = listOf(
@@ -354,20 +356,6 @@ object ChatPresets {
                 "自由职业/接单" to "我是自由职业者，专业但保持平等，不卑微",
                 "学生党" to "我是学生，语气年轻随意一些",
                 "宝妈宝爸" to "我是宝妈或宝爸，说话家常亲切",
-            ),
-        ),
-        PersonaChipGroup(
-            title = "对方是谁",
-            chips = listOf(
-                "对接客户" to "对方是客户或合作方，注重专业度与分寸感",
-                "领导" to "对方是我的领导，尊重但不卑微，先说结论",
-                "同事" to "对方是平级同事，友好随和，可以适度开玩笑",
-                "熟人朋友" to "熟人朋友间聊天，自然口语化不端着",
-                "暧昧对象" to "对方是我有好感或暧昧中的人，自然有温度，别太刻意也别太油",
-                "对象伴侣" to "对方是我的对象，可以亲昵撒娇",
-                "家人长辈" to "对方是家里长辈，说话尊重温和、通俗易懂",
-                "群聊" to "这是群聊，回复要照顾群里所有人，别太私人化",
-                "陌生人网友" to "对方是不太熟的人或网友，礼貌友好但保持距离",
             ),
         ),
         PersonaChipGroup(
@@ -464,6 +452,8 @@ data class AnalysisRequest(
     val frames: List<CapturedFrame>,
     val userInstruction: String = "",
     val personaHint: String = "",
+    val relationHint: String = "",
+    val goalHint: String = "",
     val preferredStyles: List<String> = emptyList(),
     val replyCount: Int = 3,
     val repliesPerStyle: Int = ChatPresets.defaultRepliesPerStyle,

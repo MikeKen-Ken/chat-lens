@@ -441,7 +441,7 @@ class AiClientAndParserTest {
 
     @Test
     fun injectsMultiSelectedReplyStylesIntoPromptAndReplyCount() {
-        val selected = ChatPresets.resolveStylePrompts(listOf("polite", "humorous", "decline", "warm"))
+        val selected = ChatPresets.resolveStylePrompts(listOf("polite", "humorous", "gentle", "warm"))
         assertEquals(4, selected.size)
         val req = AnalysisRequest(
             frames = listOf(CapturedFrame(1, 0L, "AAAA", 720, 1280)),
@@ -451,10 +451,10 @@ class AiClientAndParserTest {
         )
         assertEquals(12, req.effectiveReplyCount())
         val prompt = PromptBuilder.buildUserInstruction(req)
-        assertTrue(prompt.contains("4 种回复风格/语气"))
+        assertTrue(prompt.contains("4 种表达语气"))
         assertTrue(prompt.contains("每种各写 3 条"))
         assertTrue(prompt.contains("轻松幽默"))
-        assertTrue(prompt.contains("礼貌婉拒"))
+        assertTrue(prompt.contains("温和委婉"))
         assertTrue(prompt.contains("项目负责人"))
     }
 
@@ -481,39 +481,28 @@ class AiClientAndParserTest {
     }
 
     @Test
-    fun validatesScenePresetsMatchingAndStyleSummaryFormatting() {
-        val knownStyleIds = ChatPresets.replyStyleOptions.map { it.id }.toSet()
-        val seenIds = mutableSetOf<String>()
-        for (preset in ChatPresets.scenePresets) {
-            assertTrue(preset.id.isNotBlank())
-            assertTrue(seenIds.add(preset.id))
-            assertTrue(preset.styleIds.size in 1..5)
-            assertTrue(preset.styleIds.all { it in knownStyleIds })
-        }
+    fun validatesOrthogonalTaxonomyAndStyleSummaryFormatting() {
+        val relationIds = ChatPresets.relationOptions.map { it.id }
+        assertEquals(relationIds.size, relationIds.toSet().size)
+        assertEquals(ChatPresets.defaultRelationId, ChatPresets.relationOptions.first().id)
+        assertEquals("", ChatPresets.relationOptions.first().promptDesc)
+        assertTrue(ChatPresets.relationOptions.drop(1).all { it.promptDesc.isNotBlank() })
+        assertEquals(ChatPresets.defaultRelationId, ChatPresets.relationById("unknown").id)
 
-        val clientPreset = ChatPresets.scenePresets.first { it.id == "client" }
-        assertEquals(
-            "client",
-            ChatPresets.matchScenePresetId(
-                selectedStyleIds = clientPreset.styleIds.reversed(),
-                personaHint = "  ${clientPreset.personaHint}  ",
-            ),
-        )
-        assertNull(
-            ChatPresets.matchScenePresetId(
-                selectedStyleIds = clientPreset.styleIds + "warm",
-                personaHint = clientPreset.personaHint,
-            ),
-        )
-        assertNull(
-            ChatPresets.matchScenePresetId(
-                selectedStyleIds = clientPreset.styleIds,
-                personaHint = "${clientPreset.personaHint}，补充限制",
-            ),
-        )
+        val goalIds = ChatPresets.goalOptions.map { it.id }
+        assertEquals(goalIds.size, goalIds.toSet().size)
+        assertEquals(ChatPresets.defaultGoalId, ChatPresets.goalOptions.first().id)
+        assertEquals("", ChatPresets.goalOptions.first().promptDesc)
+        assertTrue(ChatPresets.goalOptions.drop(1).all { it.promptDesc.isNotBlank() })
+        assertEquals(ChatPresets.defaultGoalId, ChatPresets.goalById("unknown").id)
 
-        assertEquals("默认（AI 按场景挑 2 种）", ChatPresets.formatSelectedStyleSummary(emptyList()))
-        assertEquals("默认（AI 按场景挑 2 种）", ChatPresets.formatSelectedStyleSummary(listOf("unknown")))
+        val styleIds = ChatPresets.replyStyleOptions.map { it.id }
+        assertEquals(styleIds.size, styleIds.toSet().size)
+        assertTrue(ChatPresets.defaultReplyStyleIds.all { it in styleIds.toSet() })
+        assertTrue(ChatPresets.legacyGoalStyleIdToGoalId.values.all { it in goalIds.toSet() })
+
+        assertEquals("默认（AI 自动挑 2 种）", ChatPresets.formatSelectedStyleSummary(emptyList()))
+        assertEquals("默认（AI 自动挑 2 种）", ChatPresets.formatSelectedStyleSummary(listOf("unknown")))
         assertEquals(
             "稳妥礼貌 · 简洁直接 · 轻松幽默",
             ChatPresets.formatSelectedStyleSummary(listOf("polite", "concise", "polite", "humorous")),
@@ -521,8 +510,60 @@ class AiClientAndParserTest {
     }
 
     @Test
+    fun migratesLegacyGoalStyleIdsWithoutCorruptingTones() {
+        val (styles1, goal1) = ChatPresets.migrateLegacyStyleIds(
+            savedStyleIds = listOf("chill", "empathetic", "humorous"),
+            savedGoalId = null,
+        )
+        assertEquals(listOf("chill", "humorous"), styles1)
+        assertEquals("comfort", goal1)
+
+        val (styles2, goal2) = ChatPresets.migrateLegacyStyleIds(
+            savedStyleIds = listOf("decline", "gentle", "unknown"),
+            savedGoalId = "push",
+        )
+        assertEquals(listOf("gentle"), styles2)
+        assertEquals("push", goal2)
+
+        val (styles3, goal3) = ChatPresets.migrateLegacyStyleIds(
+            savedStyleIds = listOf("humorous"),
+            savedGoalId = null,
+        )
+        assertEquals(listOf("humorous"), styles3)
+        assertEquals("auto", goal3)
+    }
+
+    @Test
+    fun injectsRelationAndGoalIntoUserInstructionOnlyWhenPresent() {
+        val fullReq = AnalysisRequest(
+            frames = listOf(CapturedFrame(1, 0L, "AAAA", 720, 1280)),
+            relationHint = ChatPresets.relationById("friend").promptDesc,
+            goalHint = ChatPresets.goalById("comfort").promptDesc,
+            preferredStyles = ChatPresets.resolveStylePrompts(listOf("humorous")),
+            personaHint = "我是学生",
+            userInstruction = "今晚一起吃饭",
+        )
+        val fullPrompt = PromptBuilder.buildUserInstruction(fullReq)
+        assertTrue(fullPrompt.contains("【对方关系】"))
+        assertTrue(fullPrompt.contains("熟人朋友"))
+        assertTrue(fullPrompt.contains("【本次沟通目的"))
+        assertTrue(fullPrompt.contains("共情安慰").not())
+        assertTrue(fullPrompt.contains("先接住对方情绪"))
+        assertTrue(fullPrompt.contains("轻松幽默"))
+        assertTrue(fullPrompt.contains("【我的身份与额外偏好"))
+        assertTrue(fullPrompt.contains("今晚一起吃饭"))
+
+        val autoReq = AnalysisRequest(
+            frames = listOf(CapturedFrame(1, 0L, "AAAA", 720, 1280)),
+        )
+        val autoPrompt = PromptBuilder.buildUserInstruction(autoReq)
+        assertFalse(autoPrompt.contains("【对方关系】"))
+        assertFalse(autoPrompt.contains("【本次沟通目的"))
+    }
+
+    @Test
     fun noCapOnSelectedReplyStyles() {
-        val ids = listOf("chill", "concise", "short", "humorous", "polite", "buffer", "empathetic", "sarcastic")
+        val ids = listOf("chill", "concise", "short", "humorous", "polite", "warm", "gentle", "sarcastic")
         val selected = ChatPresets.resolveStylePrompts(ids)
         assertEquals(8, selected.size)
         val req = AnalysisRequest(
@@ -531,7 +572,7 @@ class AiClientAndParserTest {
         )
         assertEquals(8 * ChatPresets.defaultRepliesPerStyle, req.effectiveReplyCount())
         val prompt = PromptBuilder.buildUserInstruction(req)
-        assertTrue(prompt.contains("8 种回复风格/语气"))
+        assertTrue(prompt.contains("8 种表达语气"))
         assertTrue(prompt.contains("阴阳怪气"))
         assertTrue(prompt.contains("秒回短句"))
     }
@@ -540,9 +581,10 @@ class AiClientAndParserTest {
     fun presetDataIntegrity() {
         val styleIds = ChatPresets.replyStyleOptions.map { it.id }
         assertEquals(styleIds.size, styleIds.toSet().size)
-        val groupSet = ChatPresets.replyStyleGroups.toSet()
-        assertTrue(ChatPresets.replyStyleOptions.all { it.group in groupSet })
         assertTrue(ChatPresets.defaultReplyStyleIds.all { it in styleIds.toSet() })
+
+        val groupTitles = ChatPresets.personaChipGroups.map { it.title }
+        assertEquals(listOf("我是谁", "额外偏好"), groupTitles)
 
         val allPrompts = ChatPresets.personaChipGroups.flatMap { it.chips }.map { it.second }
         assertEquals(allPrompts.size, allPrompts.toSet().size)
@@ -555,8 +597,6 @@ class AiClientAndParserTest {
         val legacyPrompts = listOf(
             "职场沟通，礼貌干练、重点清晰",
             "我是项目负责人，不轻易承诺死时间",
-            "对方是客户或合作方，注重专业度与分寸感",
-            "熟人朋友间聊天，自然口语化不端着",
         )
         assertTrue(legacyPrompts.all { it in allPrompts })
     }

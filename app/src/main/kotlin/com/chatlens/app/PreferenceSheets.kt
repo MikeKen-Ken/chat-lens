@@ -65,7 +65,7 @@ internal fun ReplyStyleSheetContent(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                text = "回复风格与语气",
+                text = "表达语气",
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.Bold,
                 color = colors.onSurface,
@@ -104,9 +104,9 @@ internal fun ReplyStyleSheetContent(
         val total = n * repliesPerStyle
         Text(
             text = when {
-                n == 0 -> "未选时由 AI 按场景挑 2 种语气，每种 $repliesPerStyle 条"
+                n == 0 -> "未选时由 AI 结合关系与目的挑 2 种语气，每种 $repliesPerStyle 条"
                 total > 15 -> "已选 $n 种 × 每种 $repliesPerStyle 条 = 共 $total 条，条数多生成会慢一些"
-                else -> "已选 $n 种 × 每种 $repliesPerStyle 条 = 共 $total 条"
+                else -> "可与上方「对方关系」「沟通目的」自由组合（已选 $n 种 × $repliesPerStyle = 共 $total 条）"
             },
             style = MaterialTheme.typography.bodySmall,
             color = colors.onSurfaceVariant,
@@ -114,7 +114,7 @@ internal fun ReplyStyleSheetContent(
 
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Text(
-                text = "每种风格生成",
+                text = "每种语气生成",
                 style = MaterialTheme.typography.labelMedium,
                 fontWeight = FontWeight.SemiBold,
                 color = colors.onSurfaceVariant,
@@ -134,40 +134,36 @@ internal fun ReplyStyleSheetContent(
             }
         }
 
-        for (group in ChatPresets.replyStyleGroups) {
-            val groupOptions = ChatPresets.replyStyleOptions.filter { it.group == group }
-            if (groupOptions.isEmpty()) continue
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(
-                    text = group,
-                    style = MaterialTheme.typography.labelMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    color = colors.onSurfaceVariant,
-                )
-                FlowRow(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    for (option in groupOptions) {
-                        val isSelected = option.id in selectedReplyStyleIds
-                        FilterChip(
-                            selected = isSelected,
-                            onClick = { onToggleReplyStyle(option.id) },
-                            leadingIcon = if (isSelected) {
-                                {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Check,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(16.dp),
-                                    )
-                                }
-                            } else {
-                                null
-                            },
-                            label = { Text(option.label, style = MaterialTheme.typography.labelMedium) },
-                        )
-                    }
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(
+                text = "表达语气（可多选）",
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = colors.onSurfaceVariant,
+            )
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                for (option in ChatPresets.replyStyleOptions) {
+                    val isSelected = option.id in selectedReplyStyleIds
+                    FilterChip(
+                        selected = isSelected,
+                        onClick = { onToggleReplyStyle(option.id) },
+                        leadingIcon = if (isSelected) {
+                            {
+                                Icon(
+                                    imageVector = Icons.Rounded.Check,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            }
+                        } else {
+                            null
+                        },
+                        label = { Text(option.label, style = MaterialTheme.typography.labelMedium) },
+                    )
                 }
             }
         }
@@ -197,7 +193,7 @@ internal fun PersonaSheetContent(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                text = "身份背景与额外偏好",
+                text = "我的身份与额外偏好",
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.Bold,
                 color = colors.onSurface,
@@ -225,7 +221,7 @@ internal fun PersonaSheetContent(
         }
 
         Text(
-            text = "多选叠加，也可以在下方自由补充",
+            text = "对方关系已在首页和弹窗顶部独立选择，这里仅补充自身身份或说话习惯（多选叠加）",
             style = MaterialTheme.typography.bodySmall,
             color = colors.onSurfaceVariant,
         )

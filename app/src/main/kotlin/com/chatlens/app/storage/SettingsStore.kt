@@ -40,6 +40,8 @@ data class AppSettings(
     val baseUrl: String = ProviderPresets.all.first().baseUrl,
     val apiKey: String = "",
     val model: String = ProviderPresets.all.first().defaultModel,
+    val relationId: String = ChatPresets.defaultRelationId,
+    val goalId: String = ChatPresets.defaultGoalId,
     val personaHint: String = "",
     val selectedReplyStyleIds: List<String> = ChatPresets.defaultReplyStyleIds,
     val repliesPerStyle: Int = ChatPresets.defaultRepliesPerStyle,
@@ -68,6 +70,7 @@ class SettingsStore(context: Context) {
     private val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
     fun load(): AppSettings {
+        ensureTaxonomyMigratedV3()
         val defaultPreset = ProviderPresets.all.first()
         val activePresetId = prefs.getString(KEY_PRESET_ID, defaultPreset.id) ?: defaultPreset.id
         val profile = loadProviderProfile(activePresetId, allowLegacyFallback = true)
@@ -76,6 +79,8 @@ class SettingsStore(context: Context) {
             baseUrl = profile.baseUrl,
             apiKey = profile.apiKey,
             model = profile.model,
+            relationId = ChatPresets.relationById(prefs.getString(KEY_RELATION_ID, null)).id,
+            goalId = ChatPresets.goalById(prefs.getString(KEY_GOAL_ID, null)).id,
             personaHint = prefs.getString(KEY_PERSONA, "").orEmpty(),
             selectedReplyStyleIds = loadReplyStyleIds(),
             repliesPerStyle = ChatPresets.normalizeRepliesPerStyle(
@@ -147,8 +152,11 @@ class SettingsStore(context: Context) {
             .putString(KEY_MODEL, trimmedModel)
             .putString(providerBaseUrlKey(settings.presetId), trimmedBaseUrl)
             .putString(providerModelKey(settings.presetId), trimmedModel)
+            .putString(KEY_RELATION_ID, ChatPresets.relationById(settings.relationId).id)
+            .putString(KEY_GOAL_ID, ChatPresets.goalById(settings.goalId).id)
             .putString(KEY_PERSONA, settings.personaHint.trim())
             .putString(KEY_REPLY_STYLE_IDS, settings.selectedReplyStyleIds.distinct().joinToString(","))
+            .putBoolean(KEY_TAXONOMY_MIGRATED_V3, true)
             .putInt(KEY_REPLIES_PER_STYLE, ChatPresets.normalizeRepliesPerStyle(settings.repliesPerStyle))
             .putInt(KEY_MAX_FRAMES, settings.maxFrames.coerceIn(4, 20))
             .putString(KEY_IMAGE_DETAIL_MODE, settings.imageDetailMode.id)
@@ -209,11 +217,26 @@ class SettingsStore(context: Context) {
         return updated
     }
 
+    fun saveRelationId(id: String) {
+        prefs.edit()
+            .putString(KEY_RELATION_ID, ChatPresets.relationById(id).id)
+            .putBoolean(KEY_TAXONOMY_MIGRATED_V3, true)
+            .apply()
+    }
+
+    fun saveGoalId(id: String) {
+        prefs.edit()
+            .putString(KEY_GOAL_ID, ChatPresets.goalById(id).id)
+            .putBoolean(KEY_TAXONOMY_MIGRATED_V3, true)
+            .apply()
+    }
+
     fun savePersonaHint(personaHint: String) {
         prefs.edit().putString(KEY_PERSONA, personaHint.trim()).apply()
     }
 
     fun loadReplyStyleIds(): List<String> {
+        ensureTaxonomyMigratedV3()
         val migrated = prefs.getBoolean(KEY_STYLE_DEFAULT_MIGRATED_V2, false)
         if (!prefs.contains(KEY_REPLY_STYLE_IDS)) {
             if (!migrated) {
@@ -241,10 +264,25 @@ class SettingsStore(context: Context) {
         return loaded
     }
 
+    private fun ensureTaxonomyMigratedV3() {
+        if (prefs.getBoolean(KEY_TAXONOMY_MIGRATED_V3, false)) return
+        val editor = prefs.edit()
+        if (prefs.contains(KEY_REPLY_STYLE_IDS)) {
+            val raw = prefs.getString(KEY_REPLY_STYLE_IDS, "").orEmpty()
+            val savedStyles = raw.split(',').map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+            val savedGoal = prefs.getString(KEY_GOAL_ID, null)
+            val (migratedStyles, migratedGoal) = ChatPresets.migrateLegacyStyleIds(savedStyles, savedGoal)
+            editor.putString(KEY_REPLY_STYLE_IDS, migratedStyles.joinToString(","))
+            editor.putString(KEY_GOAL_ID, migratedGoal)
+        }
+        editor.putBoolean(KEY_TAXONOMY_MIGRATED_V3, true).apply()
+    }
+
     fun saveReplyStyleIds(ids: List<String>) {
         prefs.edit()
             .putString(KEY_REPLY_STYLE_IDS, ids.distinct().joinToString(","))
             .putBoolean(KEY_STYLE_DEFAULT_MIGRATED_V2, true)
+            .putBoolean(KEY_TAXONOMY_MIGRATED_V3, true)
             .apply()
     }
 
@@ -362,10 +400,13 @@ class SettingsStore(context: Context) {
         private const val KEY_BASE_URL = "base_url"
         private const val KEY_API_KEY_ENC = "api_key_enc"
         private const val KEY_MODEL = "model"
+        private const val KEY_RELATION_ID = "relation_id"
+        private const val KEY_GOAL_ID = "goal_id"
         private const val KEY_PERSONA = "persona_hint"
         private const val KEY_REPLY_STYLE_IDS = "reply_style_ids"
         private const val KEY_REPLIES_PER_STYLE = "replies_per_style"
         private const val KEY_STYLE_DEFAULT_MIGRATED_V2 = "style_default_migrated_v2"
+        private const val KEY_TAXONOMY_MIGRATED_V3 = "taxonomy_migrated_v3"
         private const val KEY_MAX_FRAMES = "max_frames"
         private const val KEY_IMAGE_DETAIL_MODE = "image_detail_mode"
         private const val KEY_RECOGNITION_MODE = "recognition_mode"

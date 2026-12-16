@@ -1,0 +1,126 @@
+package com.chatlens.app.overlay
+
+import android.content.Context
+import android.content.res.Configuration
+import android.graphics.Color
+
+internal data class OverlayPalette(
+    val isDark: Boolean,
+    val panelBg: Int,
+    val panelBorder: Int,
+    val errorPanelBorder: Int,
+    val cardBg: Int,
+    val cardBorder: Int,
+    val textPrimary: Int,
+    val textSecondary: Int,
+    val textMuted: Int,
+    val textHint: Int,
+    val accent: Int,
+    val accentSoftBg: Int,
+    val accentSoftFg: Int,
+    val chipUnselectedBg: Int,
+    val chipUnselectedFg: Int,
+    val chipUnselectedBorder: Int,
+    val chipSelectedBg: Int,
+    val chipSelectedFg: Int,
+    val neutralBtnBg: Int,
+    val neutralBtnFg: Int,
+    val dangerBtnBg: Int,
+    val dangerBtnFg: Int,
+    val dangerTitleFg: Int,
+    val successBg: Int,
+    val successBorder: Int,
+    val successFg: Int,
+    val warnFg: Int,
+    val modeAutoBg: Int,
+    val modeAutoFg: Int,
+    val dividerColor: Int,
+    val scrimColor: Int,
+    val dropdownPopupBg: Int,
+    val dropdownSelectedBg: Int,
+    val dropdownSelectedFg: Int,
+)
+
+internal object OverlayTheme {
+    private val Light = OverlayPalette(
+        isDark = false,
+        panelBg = Color.parseColor("#FCFFFFFF"),
+        panelBorder = Color.parseColor("#CFD6E8"),
+        errorPanelBorder = Color.parseColor("#E88B98"),
+        cardBg = Color.parseColor("#F2F4FA"),
+        cardBorder = Color.parseColor("#DCE2F0"),
+        textPrimary = Color.parseColor("#141826"),
+        textSecondary = Color.parseColor("#475069"),
+        textMuted = Color.parseColor("#60687E"),
+        textHint = Color.parseColor("#8B92A6"),
+        accent = Color.parseColor("#4B57D1"),
+        accentSoftBg = Color.parseColor("#ECEEFF"),
+        accentSoftFg = Color.parseColor("#25309B"),
+        chipUnselectedBg = Color.parseColor("#EDF0F8"),
+        chipUnselectedFg = Color.parseColor("#2B3245"),
+        chipUnselectedBorder = Color.parseColor("#D4DBE9"),
+        chipSelectedBg = Color.parseColor("#4B57D1"),
+        chipSelectedFg = Color.WHITE,
+        neutralBtnBg = Color.parseColor("#E9EDF6"),
+        neutralBtnFg = Color.parseColor("#25309B"),
+        dangerBtnBg = Color.parseColor("#FDEBED"),
+        dangerBtnFg = Color.parseColor("#C6364B"),
+        dangerTitleFg = Color.parseColor("#C6364B"),
+        successBg = Color.parseColor("#E8F8F2"),
+        successBorder = Color.parseColor("#18A974"),
+        successFg = Color.parseColor("#0F8259"),
+        warnFg = Color.parseColor("#B45309"),
+        modeAutoBg = Color.parseColor("#E6F6EF"),
+        modeAutoFg = Color.parseColor("#0F8259"),
+        dividerColor = Color.parseColor("#E2E6F0"),
+        scrimColor = Color.parseColor("#4D0F121A"),
+        dropdownPopupBg = Color.parseColor("#FFFFFFFF"),
+        dropdownSelectedBg = Color.parseColor("#ECEEFF"),
+        dropdownSelectedFg = Color.parseColor("#25309B"),
+    )
+
+    private val Dark = OverlayPalette(
+        isDark = true,
+        panelBg = Color.parseColor("#FA181C28"),
+        panelBorder = Color.parseColor("#554B57D1"),
+        errorPanelBorder = Color.parseColor("#77DC4C4C"),
+        cardBg = Color.parseColor("#23283B"),
+        cardBorder = Color.parseColor("#554B57D1"),
+        textPrimary = Color.WHITE,
+        textSecondary = Color.parseColor("#DCE2F2"),
+        textMuted = Color.parseColor("#9AA3BA"),
+        textHint = Color.parseColor("#8B92A6"),
+        accent = Color.parseColor("#4B57D1"),
+        accentSoftBg = Color.parseColor("#33415FD1"),
+        accentSoftFg = Color.parseColor("#CBD6FF"),
+        chipUnselectedBg = Color.parseColor("#262D45"),
+        chipUnselectedFg = Color.parseColor("#CBD6FF"),
+        chipUnselectedBorder = Color.parseColor("#334061"),
+        chipSelectedBg = Color.parseColor("#4B57D1"),
+        chipSelectedFg = Color.WHITE,
+        neutralBtnBg = Color.parseColor("#2A3044"),
+        neutralBtnFg = Color.parseColor("#CBD6FF"),
+        dangerBtnBg = Color.parseColor("#3B2830"),
+        dangerBtnFg = Color.parseColor("#FF8A9A"),
+        dangerTitleFg = Color.parseColor("#FF9AA6"),
+        successBg = Color.parseColor("#1D3435"),
+        successBorder = Color.parseColor("#22C58B"),
+        successFg = Color.parseColor("#22C58B"),
+        warnFg = Color.parseColor("#FFD27D"),
+        modeAutoBg = Color.parseColor("#254A42"),
+        modeAutoFg = Color.parseColor("#6EE7B7"),
+        dividerColor = Color.parseColor("#2E364D"),
+        scrimColor = Color.parseColor("#80080A10"),
+        dropdownPopupBg = Color.parseColor("#FF1E2434"),
+        dropdownSelectedBg = Color.parseColor("#323D66"),
+        dropdownSelectedFg = Color.WHITE,
+    )
+
+    fun nightModeBits(context: Context): Int =
+        context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
+
+    fun isDark(context: Context): Boolean =
+        nightModeBits(context) == Configuration.UI_MODE_NIGHT_YES
+
+    fun resolve(context: Context): OverlayPalette = if (isDark(context)) Dark else Light
+}

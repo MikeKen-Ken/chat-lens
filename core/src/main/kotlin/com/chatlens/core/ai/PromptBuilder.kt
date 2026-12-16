@@ -86,22 +86,29 @@ replies 数组里同一风格的几条请连续排列。
             }
         }
 
+        if (request.relationHint.isNotBlank()) {
+            parts += "【对方关系】${request.relationHint.trim()}"
+        }
+        if (request.goalHint.isNotBlank()) {
+            parts += "【本次沟通目的（所有候选回复都必须围绕这个目的展开）】${request.goalHint.trim()}"
+        }
+
         val per = request.perStyleCount()
         val styles = request.preferredStyles.map { it.trim() }.filter { it.isNotEmpty() }
         if (styles.isNotEmpty()) {
-            parts += "这次请按我选的 ${styles.size} 种回复风格/语气，每种各写 $per 条（共 ${styles.size * per} 条，style 字段填冒号前的风格名称）："
+            parts += "这次请按我选的 ${styles.size} 种表达语气，每种各写 $per 条（共 ${styles.size * per} 条，style 字段填冒号前的语气名称）："
             styles.forEachIndexed { idx, desc ->
                 parts += "${idx + 1}. $desc"
             }
         } else {
-            parts += "我没指定风格，你按这段聊天的场景自己挑 2 种最合适、彼此差异明显的语气，每种各写 $per 条，style 填你选的语气名。"
+            parts += "我没指定表达语气，你结合对方关系、沟通目的和这段聊天的氛围，自己挑 2 种最合适、彼此差异明显的语气，每种各写 $per 条，style 填你选的语气名。"
         }
         val personaItems = request.personaHint
             .split("；", ";", "\n")
             .map { it.trim() }
             .filter { it.isNotEmpty() }
         if (personaItems.isNotEmpty()) {
-            parts += "【我的身份、和对方的关系、我的偏好（写回复时务必照顾到）】"
+            parts += "【我的身份与额外偏好（写回复时务必照顾到）】"
             personaItems.forEach { item ->
                 parts += "- $item"
             }

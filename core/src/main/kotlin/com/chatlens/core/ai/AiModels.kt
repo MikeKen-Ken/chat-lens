@@ -494,9 +494,140 @@ data class ReplySuggestion(
 
 @Serializable
 data class ChatAnalysisResult(
-    val summary: String,
+    val summary: String = "",
     val keyPoints: List<String> = emptyList(),
     val openQuestions: List<String> = emptyList(),
     val replies: List<ReplySuggestion> = emptyList(),
     val rawText: String = "",
+)
+
+enum class FollowUpStrategy {
+    LIGHTWEIGHT_TEXT_ONLY,
+    MULTI_TURN_WITH_CACHE,
+}
+
+data class ConversationTurn(
+    val userText: String,
+    val assistantRawText: String,
+)
+
+data class FollowUpRequest(
+    val instruction: String = "",
+    val relationHint: String = "",
+    val goalHint: String = "",
+    val preferredStyles: List<String> = emptyList(),
+    val repliesPerStyle: Int = ChatPresets.defaultRepliesPerStyle,
+    val personaHint: String = "",
+    val fromSettingsEdit: Boolean = false,
+    val loadingLabel: String = "",
+) {
+    val repliesOnly: Boolean
+        get() = !fromSettingsEdit
+
+    fun styleCount(): Int {
+        val n = preferredStyles.count { it.isNotBlank() }
+        return if (n > 0) n else 2
+    }
+
+    fun perStyleCount(): Int = ChatPresets.normalizeRepliesPerStyle(repliesPerStyle)
+
+    fun effectiveReplyCount(): Int = styleCount() * perStyleCount()
+
+    fun usesHumorousStyle(): Boolean =
+        preferredStyles.any { ChatPresets.isHumorousPrompt(it) } ||
+            ChatPresets.isHumorousPrompt(instruction)
+}
+
+data class AnalysisSession(
+    val initialSystemPrompt: String,
+    val initialRequest: AnalysisRequest,
+    val initialResult: ChatAnalysisResult,
+    val imageDetailMode: ImageDetailMode,
+    val lightweightBaseRequest: AnalysisRequest = initialRequest,
+    val lightweightBaseResult: ChatAnalysisResult = initialResult,
+    val latestResult: ChatAnalysisResult = initialResult,
+    val lightweightTurns: List<ConversationTurn> = emptyList(),
+    val cachedMultiTurns: List<ConversationTurn> = emptyList(),
+) {
+    fun canContinueWith(
+        recognitionMode: RecognitionMode,
+        imageDetailMode: ImageDetailMode,
+    ): Boolean = initialRequest.recognitionMode == recognitionMode && this.imageDetailMode == imageDetailMode
+
+    fun selectFollowUpStrategy(fromSettingsEdit: Boolean): FollowUpStrategy =
+        if (!fromSettingsEdit && initialRequest.ocrTranscript.isNotBlank()) {
+            FollowUpStrategy.LIGHTWEIGHT_TEXT_ONLY
+        } else {
+            FollowUpStrategy.MULTI_TURN_WITH_CACHE
+        }
+
+    fun sentImagesCountFor(strategy: FollowUpStrategy): Int =
+        if (strategy == FollowUpStrategy.LIGHTWEIGHT_TEXT_ONLY) {
+            0
+        } else if (
+            initialRequest.frames.isNotEmpty() &&
+            (initialRequest.recognitionMode.sendsImages || initialRequest.ocrTranscript.isBlank())
+        ) {
+            initialRequest.frames.size
+        } else {
+            0
+        }
+
+    fun recordFollowUp(
+        strategy: FollowUpStrategy,
+        userPrompt: String,
+        rawAssistantText: String,
+        mergedResult: ChatAnalysisResult,
+        updatedSettingsRequest: AnalysisRequest? = null,
+    ): AnalysisSession {
+        val turn = ConversationTurn(userText = userPrompt, assistantRawText = rawAssistantText)
+        return when (strategy) {
+            FollowUpStrategy.LIGHTWEIGHT_TEXT_ONLY -> copy(
+                latestResult = mergedResult,
+                lightweightTurns = (lightweightTurns + turn).takeLast(MAX_LIGHTWEIGHT_TURNS),
+            )
+
+            FollowUpStrategy.MULTI_TURN_WITH_CACHE -> {
+                val updatedCached = (cachedMultiTurns + turn).takeLast(MAX_CACHED_MULTI_TURNS)
+                if (updatedSettingsRequest != null) {
+                    copy(
+                        latestResult = mergedResult,
+                        cachedMultiTurns = updatedCached,
+                        lightweightBaseRequest = updatedSettingsRequest,
+                        lightweightBaseResult = mergedResult,
+                        lightweightTurns = emptyList(),
+                    )
+                } else {
+                    copy(
+                        latestResult = mergedResult,
+                        cachedMultiTurns = updatedCached,
+                    )
+                }
+            }
+        }
+    }
+
+    companion object {
+        const val MAX_LIGHTWEIGHT_TURNS = 3
+        const val MAX_CACHED_MULTI_TURNS = 2
+
+        fun createFromInitial(
+            request: AnalysisRequest,
+            imageDetailMode: ImageDetailMode,
+            result: ChatAnalysisResult,
+        ): AnalysisSession = AnalysisSession(
+            initialSystemPrompt = PromptBuilder.buildSystemPromptForRequest(request),
+            initialRequest = request,
+            initialResult = result,
+            imageDetailMode = imageDetailMode,
+        )
+    }
+}
+
+data class FollowUpOutcome(
+    val result: ChatAnalysisResult,
+    val updatedSession: AnalysisSession,
+    val strategy: FollowUpStrategy,
+    val sentPrompt: String,
+    val sentImagesCount: Int,
 )

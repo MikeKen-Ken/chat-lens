@@ -45,28 +45,13 @@ class OpenAiVisionClient internal constructor(
         }
 
         try {
-            val initialIncludeTemp = supportsCustomTemperature(config.model)
-            val httpClient = buildClient(config.timeoutSeconds)
-            val bodyText = try {
-                val payload = buildRequestPayload(
+            val bodyText = executeChatWithTempFallback(config) { includeTemperature ->
+                buildRequestPayload(
                     model = config.model,
                     request = request,
                     imageDetailMode = config.imageDetailMode,
-                    includeTemperature = initialIncludeTemp,
+                    includeTemperature = includeTemperature,
                 )
-                executeCancellable(httpClient.newCall(buildHttpRequest(config, payload)))
-            } catch (apiErr: HttpApiException) {
-                if (initialIncludeTemp && isUnsupportedTemperatureError(apiErr.code, apiErr.rawBody, apiErr.message)) {
-                    val fallbackPayload = buildRequestPayload(
-                        model = config.model,
-                        request = request,
-                        imageDetailMode = config.imageDetailMode,
-                        includeTemperature = false,
-                    )
-                    executeCancellable(httpClient.newCall(buildHttpRequest(config, fallbackPayload)))
-                } else {
-                    throw apiErr
-                }
             }
             val content = extractAssistantContent(bodyText)
             Result.success(ResponseParser.parse(content))
@@ -74,6 +59,105 @@ class OpenAiVisionClient internal constructor(
             throw ce
         } catch (t: Throwable) {
             Result.failure(t)
+        }
+    }
+
+    suspend fun analyzeFollowUp(
+        config: AiProviderConfig,
+        session: AnalysisSession,
+        followUp: FollowUpRequest,
+        strategy: FollowUpStrategy = session.selectFollowUpStrategy(followUp.fromSettingsEdit),
+    ): Result<FollowUpOutcome> = withContext(Dispatchers.IO) {
+        validateConfig(config)?.let { return@withContext Result.failure(it) }
+        if (strategy == FollowUpStrategy.LIGHTWEIGHT_TEXT_ONLY &&
+            session.lightweightBaseRequest.ocrTranscript.isBlank()
+        ) {
+            return@withContext Result.failure(IllegalArgumentException("缺少本地 OCR 记录，无法执行轻量续写。"))
+        }
+        if (strategy == FollowUpStrategy.MULTI_TURN_WITH_CACHE &&
+            session.initialRequest.frames.isEmpty() &&
+            session.initialRequest.ocrTranscript.isBlank()
+        ) {
+            return@withContext Result.failure(IllegalArgumentException("缺少初始聊天上下文，无法续写对话。"))
+        }
+
+        try {
+            val alreadyHasHumorousPlaybook = when (strategy) {
+                FollowUpStrategy.LIGHTWEIGHT_TEXT_ONLY ->
+                    session.lightweightTurns.any { it.userText.contains("「机智幽默」专属临场接话心法") }
+                FollowUpStrategy.MULTI_TURN_WITH_CACHE ->
+                    session.initialRequest.usesHumorousStyle() ||
+                        session.cachedMultiTurns.any { it.userText.contains("「机智幽默」专属临场接话心法") }
+            }
+            val followUpUserPrompt = PromptBuilder.buildFollowUpUserPrompt(
+                followUp = followUp,
+                alreadyHasHumorousPlaybook = alreadyHasHumorousPlaybook,
+            )
+            val bodyText = executeChatWithTempFallback(config) { includeTemperature ->
+                buildFollowUpPayload(
+                    model = config.model,
+                    session = session,
+                    followUp = followUp,
+                    strategy = strategy,
+                    followUpUserPrompt = followUpUserPrompt,
+                    includeTemperature = includeTemperature,
+                )
+            }
+            val rawContent = extractAssistantContent(bodyText)
+            val merged = ResponseParser.parseFollowUp(
+                rawContent = rawContent,
+                previousResult = session.latestResult,
+                repliesOnly = followUp.repliesOnly,
+            )
+            val updatedSettingsRequest = if (followUp.fromSettingsEdit) {
+                session.initialRequest.copy(
+                    userInstruction = followUp.instruction,
+                    personaHint = followUp.personaHint,
+                    relationHint = followUp.relationHint,
+                    goalHint = followUp.goalHint,
+                    preferredStyles = followUp.preferredStyles,
+                    repliesPerStyle = followUp.repliesPerStyle,
+                )
+            } else {
+                null
+            }
+            val updatedSession = session.recordFollowUp(
+                strategy = strategy,
+                userPrompt = followUpUserPrompt,
+                rawAssistantText = rawContent,
+                mergedResult = merged,
+                updatedSettingsRequest = updatedSettingsRequest,
+            )
+            Result.success(
+                FollowUpOutcome(
+                    result = merged,
+                    updatedSession = updatedSession,
+                    strategy = strategy,
+                    sentPrompt = followUpUserPrompt,
+                    sentImagesCount = session.sentImagesCountFor(strategy),
+                ),
+            )
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Result.failure(t)
+        }
+    }
+
+    private suspend fun executeChatWithTempFallback(
+        config: AiProviderConfig,
+        buildPayload: (includeTemperature: Boolean) -> JsonObject,
+    ): String {
+        val initialIncludeTemp = supportsCustomTemperature(config.model)
+        val httpClient = buildClient(config.timeoutSeconds)
+        return try {
+            executeCancellable(httpClient.newCall(buildHttpRequest(config, buildPayload(initialIncludeTemp))))
+        } catch (apiErr: HttpApiException) {
+            if (initialIncludeTemp && isUnsupportedTemperatureError(apiErr.code, apiErr.rawBody, apiErr.message)) {
+                executeCancellable(httpClient.newCall(buildHttpRequest(config, buildPayload(false))))
+            } else {
+                throw apiErr
+            }
         }
     }
 
@@ -285,15 +369,11 @@ class OpenAiVisionClient internal constructor(
         imageDetailMode: ImageDetailMode = ImageDetailMode.STANDARD,
         includeTemperature: Boolean = supportsCustomTemperature(model),
     ): JsonObject {
-        val hasOcr = request.ocrTranscript.isNotBlank()
-        val attachImages = request.frames.isNotEmpty() && (request.recognitionMode.sendsImages || !hasOcr)
-        val promptText = PromptBuilder.buildUserInstruction(request)
-
         val trimmedModel = model.trim()
         return buildJsonObject {
             put("model", trimmedModel)
             if (includeTemperature) {
-                put("temperature", resolveTemperature(request))
+                put("temperature", resolveTemperature(request.usesHumorousStyle()))
             }
             put(
                 "messages",
@@ -301,46 +381,113 @@ class OpenAiVisionClient internal constructor(
                     add(
                         buildJsonObject {
                             put("role", "system")
-                            put(
-                                "content",
-                                PromptBuilder.buildSystemPrompt(
-                                    replyCount = request.effectiveReplyCount(),
-                                    hasOcrTranscript = hasOcr,
-                                    sendsImages = attachImages,
-                                ),
-                            )
+                            put("content", PromptBuilder.buildSystemPromptForRequest(request))
                         },
                     )
+                    add(buildInitialUserMessage(request, imageDetailMode))
+                },
+            )
+        }
+    }
+
+    internal fun buildFollowUpPayload(
+        model: String,
+        session: AnalysisSession,
+        followUp: FollowUpRequest,
+        strategy: FollowUpStrategy,
+        followUpUserPrompt: String,
+        includeTemperature: Boolean = supportsCustomTemperature(model),
+    ): JsonObject {
+        val trimmedModel = model.trim()
+        return buildJsonObject {
+            put("model", trimmedModel)
+            if (includeTemperature) {
+                put("temperature", resolveTemperature(followUp.usesHumorousStyle()))
+            }
+            put(
+                "messages",
+                buildJsonArray {
+                    when (strategy) {
+                        FollowUpStrategy.LIGHTWEIGHT_TEXT_ONLY -> {
+                            add(
+                                buildJsonObject {
+                                    put("role", "system")
+                                    put("content", PromptBuilder.buildLightweightRefineSystemPrompt())
+                                },
+                            )
+                            add(
+                                buildJsonObject {
+                                    put("role", "user")
+                                    put(
+                                        "content",
+                                        PromptBuilder.buildLightweightBaseUserPrompt(
+                                            baseRequest = session.lightweightBaseRequest,
+                                            baseResult = session.lightweightBaseResult,
+                                        ),
+                                    )
+                                },
+                            )
+                            val baseAssistantText = if (session.lightweightBaseResult.replies.isNotEmpty()) {
+                                PromptBuilder.formatRepliesAsJson(session.lightweightBaseResult.replies)
+                            } else {
+                                session.lightweightBaseResult.rawText
+                            }
+                            add(
+                                buildJsonObject {
+                                    put("role", "assistant")
+                                    put("content", baseAssistantText)
+                                },
+                            )
+                            for (turn in session.lightweightTurns) {
+                                add(
+                                    buildJsonObject {
+                                        put("role", "user")
+                                        put("content", turn.userText)
+                                    },
+                                )
+                                add(
+                                    buildJsonObject {
+                                        put("role", "assistant")
+                                        put("content", turn.assistantRawText)
+                                    },
+                                )
+                            }
+                        }
+
+                        FollowUpStrategy.MULTI_TURN_WITH_CACHE -> {
+                            add(
+                                buildJsonObject {
+                                    put("role", "system")
+                                    put("content", session.initialSystemPrompt)
+                                },
+                            )
+                            add(buildInitialUserMessage(session.initialRequest, session.imageDetailMode))
+                            add(
+                                buildJsonObject {
+                                    put("role", "assistant")
+                                    put("content", session.initialResult.rawText)
+                                },
+                            )
+                            for (turn in session.cachedMultiTurns) {
+                                add(
+                                    buildJsonObject {
+                                        put("role", "user")
+                                        put("content", turn.userText)
+                                    },
+                                )
+                                add(
+                                    buildJsonObject {
+                                        put("role", "assistant")
+                                        put("content", turn.assistantRawText)
+                                    },
+                                )
+                            }
+                        }
+                    }
                     add(
                         buildJsonObject {
                             put("role", "user")
-                            if (!attachImages) {
-                                put("content", promptText)
-                            } else {
-                                val userContent: JsonArray = buildJsonArray {
-                                    add(
-                                        buildJsonObject {
-                                            put("type", "text")
-                                            put("text", promptText)
-                                        },
-                                    )
-                                    for (frame in request.frames) {
-                                        add(
-                                            buildJsonObject {
-                                                put("type", "image_url")
-                                                put(
-                                                    "image_url",
-                                                    buildJsonObject {
-                                                        put("url", "data:image/jpeg;base64,${frame.jpegBase64}")
-                                                        put("detail", imageDetailMode.apiValue)
-                                                    },
-                                                )
-                                            },
-                                        )
-                                    }
-                                }
-                                put("content", userContent)
-                            }
+                            put("content", followUpUserPrompt)
                         },
                     )
                 },
@@ -348,8 +495,59 @@ class OpenAiVisionClient internal constructor(
         }
     }
 
+    private fun buildInitialUserMessage(
+        request: AnalysisRequest,
+        imageDetailMode: ImageDetailMode,
+    ): JsonObject {
+        val hasOcr = request.ocrTranscript.isNotBlank()
+        val attachImages = request.frames.isNotEmpty() && (request.recognitionMode.sendsImages || !hasOcr)
+        return buildJsonObject {
+            put("role", "user")
+            if (!attachImages) {
+                put("content", PromptBuilder.buildUserInstruction(request))
+            } else {
+                // Keep static context and image_url frames strictly before dynamic task instructions
+                // so providers with automatic prefix KV caching reuse the expensive image prefix.
+                val staticContext = PromptBuilder.buildStaticContextText(request)
+                val taskInstruction = PromptBuilder.buildTaskInstructionText(request)
+                val userContent: JsonArray = buildJsonArray {
+                    add(
+                        buildJsonObject {
+                            put("type", "text")
+                            put("text", staticContext)
+                        },
+                    )
+                    for (frame in request.frames) {
+                        add(
+                            buildJsonObject {
+                                put("type", "image_url")
+                                put(
+                                    "image_url",
+                                    buildJsonObject {
+                                        put("url", "data:image/jpeg;base64,${frame.jpegBase64}")
+                                        put("detail", imageDetailMode.apiValue)
+                                    },
+                                )
+                            },
+                        )
+                    }
+                    add(
+                        buildJsonObject {
+                            put("type", "text")
+                            put("text", taskInstruction)
+                        },
+                    )
+                }
+                put("content", userContent)
+            }
+        }
+    }
+
+    internal fun resolveTemperature(usesHumorousStyle: Boolean): Double =
+        if (usesHumorousStyle) 0.85 else 0.7
+
     internal fun resolveTemperature(request: AnalysisRequest): Double =
-        if (request.usesHumorousStyle()) 0.85 else 0.7
+        resolveTemperature(request.usesHumorousStyle())
 
     internal fun supportsCustomTemperature(model: String): Boolean {
         val normalized = model.trim().substringAfterLast('/').lowercase()

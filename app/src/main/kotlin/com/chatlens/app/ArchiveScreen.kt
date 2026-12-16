@@ -643,8 +643,13 @@ private fun ArchiveDetailView(
                         color = colors.onSurface,
                     )
                     if (record.sentImagesCount == 0 && record.frames.isNotEmpty()) {
+                        val noImageHint = if (record.recognitionModeId == RecognitionMode.OCR_TEXT_ONLY.id) {
+                            "本次使用「仅本地 OCR」，未上传图片到 AI（此处保留原图方便对照）。"
+                        } else {
+                            "本次为二次润色续写，直接复用上下文未重传截图（此处保留原图方便对照）。"
+                        }
                         Text(
-                            text = "本次使用「仅本地 OCR」，未上传图片到 AI（此处保留原图方便对照）。",
+                            text = noImageHint,
                             style = MaterialTheme.typography.bodySmall,
                             color = colors.onSurfaceVariant,
                         )

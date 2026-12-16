@@ -1,6 +1,10 @@
 package com.chatlens.core.ai
 
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.jupiter.api.Assertions.assertEquals
@@ -703,5 +707,326 @@ class AiClientAndParserTest {
         val emptyOcrFallbackReq = ocrOnlyReq.copy(ocrTranscript = "")
         val fallbackPayload = client.buildRequestPayload("gpt-4.1-mini", emptyOcrFallbackReq, ImageDetailMode.STANDARD)
         assertTrue(fallbackPayload.toString().contains("data:image/jpeg;base64,AAAA"))
+    }
+
+    @Test
+    fun placesStaticContextAndImagesStrictlyBeforeDynamicInstructionsForPrefixCaching() {
+        val client = OpenAiVisionClient()
+        val frames = listOf(
+            CapturedFrame(1, 0L, "IMG1", 1080, 2400),
+            CapturedFrame(2, 500L, "IMG2", 1080, 2400),
+        )
+        val req1 = AnalysisRequest(
+            frames = frames,
+            ocrTranscript = "[左] 今晚加班吗",
+            recognitionMode = RecognitionMode.OCR_AND_VISION,
+            preferredStyles = ChatPresets.resolveStylePrompts(listOf("polite")),
+            userInstruction = "礼貌拒绝",
+        )
+        val req2 = req1.copy(
+            preferredStyles = ChatPresets.resolveStylePrompts(listOf("humorous")),
+            userInstruction = "幽默一点",
+        )
+
+        val p1 = client.buildRequestPayload("gpt-4.1-mini", req1, ImageDetailMode.STANDARD)
+        val p2 = client.buildRequestPayload("gpt-4.1-mini", req2, ImageDetailMode.STANDARD)
+
+        val c1 = p1["messages"]!!.jsonArray[1].jsonObject["content"]!!.jsonArray
+        val c2 = p2["messages"]!!.jsonArray[1].jsonObject["content"]!!.jsonArray
+
+        // [0] = static OCR text, [1..2] = image_url frames, [3] = dynamic task instructions
+        assertEquals(4, c1.size)
+        assertEquals("text", c1[0].jsonObject["type"]!!.jsonPrimitive.content)
+        assertEquals("image_url", c1[1].jsonObject["type"]!!.jsonPrimitive.content)
+        assertEquals("image_url", c1[2].jsonObject["type"]!!.jsonPrimitive.content)
+        assertEquals("text", c1[3].jsonObject["type"]!!.jsonPrimitive.content)
+
+        // Byte-identical prefix across different dynamic instructions
+        assertEquals(c1[0].toString(), c2[0].toString())
+        assertEquals(c1[1].toString(), c2[1].toString())
+        assertEquals(c1[2].toString(), c2[2].toString())
+        assertFalse(c1[0].toString().contains("礼貌拒绝"))
+        assertTrue(c1[3].toString().contains("礼貌拒绝"))
+        assertTrue(c2[3].toString().contains("幽默一点"))
+
+        // Also holds for VISION_ONLY (no OCR)
+        val visionReq = req1.copy(ocrTranscript = "", recognitionMode = RecognitionMode.VISION_ONLY)
+        val visionContent = client.buildRequestPayload("gpt-4.1-mini", visionReq)["messages"]!!
+            .jsonArray[1].jsonObject["content"]!!.jsonArray
+        assertEquals("text", visionContent[0].jsonObject["type"]!!.jsonPrimitive.content)
+        assertEquals("image_url", visionContent[1].jsonObject["type"]!!.jsonPrimitive.content)
+        assertEquals("image_url", visionContent[2].jsonObject["type"]!!.jsonPrimitive.content)
+        assertEquals("text", visionContent[3].jsonObject["type"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun selectsHybridFollowUpStrategyAndInvalidatesOnModeOrDetailChange() {
+        val frames = listOf(CapturedFrame(1, 0L, "IMG1", 1080, 2400))
+        val initialResult = ChatAnalysisResult(
+            summary = "对方问周末去不去露营",
+            replies = listOf(ReplySuggestion("稳妥礼貌", "确认", "我看下安排再回你")),
+            rawText = """{"summary":"对方问周末去不去露营","keyPoints":[],"openQuestions":[],"replies":[{"style":"稳妥礼貌","intent":"确认","text":"我看下安排再回你"}]}""",
+        )
+
+        val ocrSession = AnalysisSession.createFromInitial(
+            request = AnalysisRequest(
+                frames = frames,
+                ocrTranscript = "[左] 周末去露营吗",
+                recognitionMode = RecognitionMode.OCR_AND_VISION,
+            ),
+            imageDetailMode = ImageDetailMode.STANDARD,
+            result = initialResult,
+        )
+        assertEquals(FollowUpStrategy.LIGHTWEIGHT_TEXT_ONLY, ocrSession.selectFollowUpStrategy(fromSettingsEdit = false))
+        assertEquals(0, ocrSession.sentImagesCountFor(FollowUpStrategy.LIGHTWEIGHT_TEXT_ONLY))
+        assertEquals(FollowUpStrategy.MULTI_TURN_WITH_CACHE, ocrSession.selectFollowUpStrategy(fromSettingsEdit = true))
+        assertEquals(1, ocrSession.sentImagesCountFor(FollowUpStrategy.MULTI_TURN_WITH_CACHE))
+
+        assertTrue(ocrSession.canContinueWith(RecognitionMode.OCR_AND_VISION, ImageDetailMode.STANDARD))
+        assertFalse(ocrSession.canContinueWith(RecognitionMode.VISION_ONLY, ImageDetailMode.STANDARD))
+        assertFalse(ocrSession.canContinueWith(RecognitionMode.OCR_AND_VISION, ImageDetailMode.HIGH))
+
+        val visionOnlySession = AnalysisSession.createFromInitial(
+            request = AnalysisRequest(
+                frames = frames,
+                ocrTranscript = "",
+                recognitionMode = RecognitionMode.VISION_ONLY,
+            ),
+            imageDetailMode = ImageDetailMode.HIGH,
+            result = initialResult,
+        )
+        assertEquals(FollowUpStrategy.MULTI_TURN_WITH_CACHE, visionOnlySession.selectFollowUpStrategy(fromSettingsEdit = false))
+        assertEquals(1, visionOnlySession.sentImagesCountFor(FollowUpStrategy.MULTI_TURN_WITH_CACHE))
+    }
+
+    @Test
+    fun buildsLightweightAndCachedMultiTurnPayloadsAndCapsHistory() {
+        val client = OpenAiVisionClient()
+        val frames = listOf(CapturedFrame(1, 0L, "IMG1", 1080, 2400))
+        val initReq = AnalysisRequest(
+            frames = frames,
+            ocrTranscript = "[左] 昨晚又熬夜了\n[右] 是啊",
+            recognitionMode = RecognitionMode.OCR_AND_VISION,
+            preferredStyles = ChatPresets.resolveStylePrompts(listOf("polite")),
+        )
+        val initResult = ChatAnalysisResult(
+            summary = "对方说起昨晚熬夜",
+            keyPoints = listOf("昨晚熬夜"),
+            replies = listOf(ReplySuggestion("稳妥礼貌", "关心", "今天早点休息呀")),
+            rawText = """{"summary":"对方说起昨晚熬夜","keyPoints":["昨晚熬夜"],"openQuestions":[],"replies":[{"style":"稳妥礼貌","intent":"关心","text":"今天早点休息呀"}]}""",
+        )
+        var session = AnalysisSession.createFromInitial(initReq, ImageDetailMode.STANDARD, initResult)
+
+        // 1. Lightweight follow-up with "更幽默": zero images, carries OCR + summary + Turn 1 replies, injects playbook & temp 0.85
+        val humorousInstr = ChatPresets.quickRefineOptions.first { it.first == "更幽默" }.second
+        val followUpHumorous = FollowUpRequest(
+            instruction = humorousInstr,
+            preferredStyles = ChatPresets.resolveStylePrompts(listOf("polite")),
+            fromSettingsEdit = false,
+        )
+        val humorousPrompt = PromptBuilder.buildFollowUpUserPrompt(followUpHumorous, alreadyHasHumorousPlaybook = false)
+        val lightweightPayload = client.buildFollowUpPayload(
+            model = "gpt-4.1-mini",
+            session = session,
+            followUp = followUpHumorous,
+            strategy = FollowUpStrategy.LIGHTWEIGHT_TEXT_ONLY,
+            followUpUserPrompt = humorousPrompt,
+        )
+        val lightStr = lightweightPayload.toString()
+        assertFalse(lightStr.contains("image_url"))
+        assertFalse(lightStr.contains("data:image/jpeg"))
+        assertTrue(lightStr.contains("昨晚又熬夜了"))
+        assertTrue(lightStr.contains("对方说起昨晚熬夜"))
+        assertTrue(lightStr.contains("今天早点休息呀"))
+        assertTrue(lightStr.contains("「机智幽默」专属临场接话心法"))
+        assertTrue(lightStr.contains("\"temperature\":0.85"))
+
+        val lightMsgs = lightweightPayload["messages"]!!.jsonArray
+        assertEquals("system", lightMsgs[0].jsonObject["role"]!!.jsonPrimitive.content)
+        assertEquals("user", lightMsgs[1].jsonObject["role"]!!.jsonPrimitive.content)
+        assertEquals("assistant", lightMsgs[2].jsonObject["role"]!!.jsonPrimitive.content)
+        assertEquals("user", lightMsgs[3].jsonObject["role"]!!.jsonPrimitive.content)
+        assertEquals(4, lightMsgs.size)
+
+        // Record 4 lightweight turns and verify history is capped at MAX_LIGHTWEIGHT_TURNS (3)
+        repeat(4) { idx ->
+            session = session.recordFollowUp(
+                strategy = FollowUpStrategy.LIGHTWEIGHT_TEXT_ONLY,
+                userPrompt = "要求-$idx",
+                rawAssistantText = """{"replies":[{"style":"机智幽默","intent":"接梗","text":"第$idx 版幽默回复"}]}""",
+                mergedResult = initResult.copy(replies = listOf(ReplySuggestion("机智幽默", "接梗", "第$idx 版幽默回复"))),
+            )
+        }
+        assertEquals(AnalysisSession.MAX_LIGHTWEIGHT_TURNS, session.lightweightTurns.size)
+        assertEquals("要求-1", session.lightweightTurns.first().userText)
+        assertEquals("要求-3", session.lightweightTurns.last().userText)
+
+        // 2. Cached multi-turn payload preserves byte-identical Turn-1 system & user (with image) & assistant
+        val turn1Payload = client.buildRequestPayload("gpt-4.1-mini", initReq, ImageDetailMode.STANDARD)
+        val turn1Messages = turn1Payload["messages"]!!.jsonArray
+
+        val settingsFollowUp = FollowUpRequest(
+            instruction = "改约明天下午",
+            relationHint = ChatPresets.relationById("friend").promptDesc,
+            preferredStyles = ChatPresets.resolveStylePrompts(listOf("chill")),
+            fromSettingsEdit = true,
+        )
+        val settingsPrompt = PromptBuilder.buildFollowUpUserPrompt(settingsFollowUp, alreadyHasHumorousPlaybook = false)
+        val cachedPayload = client.buildFollowUpPayload(
+            model = "gpt-4.1-mini",
+            session = session,
+            followUp = settingsFollowUp,
+            strategy = FollowUpStrategy.MULTI_TURN_WITH_CACHE,
+            followUpUserPrompt = settingsPrompt,
+        )
+        val cachedMsgs = cachedPayload["messages"]!!.jsonArray
+        assertEquals(turn1Messages[0].toString(), cachedMsgs[0].toString())
+        assertEquals(turn1Messages[1].toString(), cachedMsgs[1].toString())
+        assertEquals("assistant", cachedMsgs[2].jsonObject["role"]!!.jsonPrimitive.content)
+        assertEquals(initResult.rawText, cachedMsgs[2].jsonObject["content"]!!.jsonPrimitive.content)
+        assertEquals(settingsPrompt, cachedMsgs[3].jsonObject["content"]!!.jsonPrimitive.content)
+
+        // Recording a settings edit resets lightweight base and clears lightweight turns
+        val updatedReq = initReq.copy(relationHint = settingsFollowUp.relationHint)
+        val updatedRes = initResult.copy(
+            summary = "已按新设定重新整理",
+            replies = listOf(ReplySuggestion("自然随和", "约定时间", "明天下午三点见")),
+        )
+        session = session.recordFollowUp(
+            strategy = FollowUpStrategy.MULTI_TURN_WITH_CACHE,
+            userPrompt = settingsPrompt,
+            rawAssistantText = """{"summary":"已按新设定重新整理","keyPoints":[],"openQuestions":[],"replies":[{"style":"自然随和","intent":"约定时间","text":"明天下午三点见"}]}""",
+            mergedResult = updatedRes,
+            updatedSettingsRequest = updatedReq,
+        )
+        assertTrue(session.lightweightTurns.isEmpty())
+        assertEquals(updatedReq, session.lightweightBaseRequest)
+        assertEquals(updatedRes, session.lightweightBaseResult)
+
+        // Cap cachedMultiTurns at MAX_CACHED_MULTI_TURNS (2)
+        repeat(3) { idx ->
+            session = session.recordFollowUp(
+                strategy = FollowUpStrategy.MULTI_TURN_WITH_CACHE,
+                userPrompt = "续聊-$idx",
+                rawAssistantText = "raw-$idx",
+                mergedResult = updatedRes,
+            )
+        }
+        assertEquals(AnalysisSession.MAX_CACHED_MULTI_TURNS, session.cachedMultiTurns.size)
+        assertEquals("续聊-1", session.cachedMultiTurns.first().userText)
+        assertEquals("续聊-2", session.cachedMultiTurns.last().userText)
+    }
+
+    @Test
+    fun parsesRepliesOnlyFollowUpResponseAndPreservesSummary() {
+        val prev = ChatAnalysisResult(
+            summary = "对方询问周报什么时候交",
+            keyPoints = listOf("本周五下班前"),
+            openQuestions = listOf("是否包含下周计划"),
+            replies = listOf(ReplySuggestion("稳妥礼貌", "确认", "今晚发你")),
+            rawText = "old",
+        )
+        val repliesOnlyRaw = """{"replies":[{"style":"机智幽默","intent":"轻松接话","text":"正在给周报做最后一次灵魂抛光"}]}"""
+        val merged = ResponseParser.parseFollowUp(repliesOnlyRaw, prev, repliesOnly = true)
+        assertEquals("对方询问周报什么时候交", merged.summary)
+        assertEquals(listOf("本周五下班前"), merged.keyPoints)
+        assertEquals(listOf("是否包含下周计划"), merged.openQuestions)
+        assertEquals(1, merged.replies.size)
+        assertEquals("正在给周报做最后一次灵魂抛光", merged.replies.first().text)
+
+        val plainFallback = ResponseParser.parseFollowUp("可直接回复：收到，马上发。", prev, repliesOnly = true)
+        assertTrue(plainFallback.summary.contains("马上发"))
+        assertTrue(plainFallback.replies.isEmpty())
+    }
+
+    @Test
+    fun executesEndToEndMultiTurnFollowUpAndTempFallbackWithMockWebServer() = runTest {
+        val server = MockWebServer()
+        // Turn 1: initial vision + OCR
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "application/json")
+                .setBody(
+                    """{"choices":[{"message":{"content":"{\"summary\":\"对方问晚上吃什么\",\"keyPoints\":[\"晚饭未定\"],\"openQuestions\":[],\"replies\":[{\"style\":\"自然随和\",\"intent\":\"随口提议\",\"text\":\"要不去吃火锅\"}]}"}}]}""",
+                ),
+        )
+        // Turn 2: lightweight follow-up ("更幽默")
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "application/json")
+                .setBody(
+                    """{"choices":[{"message":{"content":"{\"replies\":[{\"style\":\"机智幽默\",\"intent\":\"歪理接梗\",\"text\":\"减肥最怕突击断粮，今晚火锅算温和过渡\"}]}"}}]}""",
+                ),
+        )
+        // Turn 3: temperature rejected -> fallback retry without temperature
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(400)
+                .setHeader("Content-Type", "application/json")
+                .setBody("""{"error":{"message":"Unsupported value: 'temperature' is not allowed"}}"""),
+        )
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "application/json")
+                .setBody(
+                    """{"choices":[{"message":{"content":"{\"replies\":[{\"style\":\"机智幽默\",\"intent\":\"更短\",\"text\":\"吃火锅，温和过渡一下\"}]}"}}]}""",
+                ),
+        )
+        server.start()
+        try {
+            val client = OpenAiVisionClient()
+            val config = AiProviderConfig(
+                baseUrl = server.url("/v1").toString(),
+                apiKey = "sk-test",
+                model = "custom-model",
+            )
+            val initReq = AnalysisRequest(
+                frames = listOf(CapturedFrame(1, 0L, "AAAA", 1080, 2400)),
+                ocrTranscript = "[左] 晚上吃什么呀",
+                recognitionMode = RecognitionMode.OCR_AND_VISION,
+            )
+
+            val turn1Res = client.analyze(config, initReq).getOrThrow()
+            val req1Body = server.takeRequest().body.readUtf8()
+            assertTrue(req1Body.contains("data:image/jpeg;base64,AAAA"))
+
+            val session1 = AnalysisSession.createFromInitial(initReq, ImageDetailMode.STANDARD, turn1Res)
+
+            val humorousFollowUp = FollowUpRequest(
+                instruction = ChatPresets.quickRefineOptions.first { it.first == "更幽默" }.second,
+                fromSettingsEdit = false,
+            )
+            val turn2Outcome = client.analyzeFollowUp(config, session1, humorousFollowUp).getOrThrow()
+            assertEquals(FollowUpStrategy.LIGHTWEIGHT_TEXT_ONLY, turn2Outcome.strategy)
+            assertEquals(0, turn2Outcome.sentImagesCount)
+            assertEquals("对方问晚上吃什么", turn2Outcome.result.summary)
+            assertEquals("减肥最怕突击断粮，今晚火锅算温和过渡", turn2Outcome.result.replies.first().text)
+
+            val req2Body = server.takeRequest().body.readUtf8()
+            assertFalse(req2Body.contains("data:image/jpeg"))
+            assertFalse(req2Body.contains("image_url"))
+            assertTrue(req2Body.contains("要不去吃火锅"))
+
+            // Round 3: asks to shorten Round 2's reply -> sees Round 2 reply & handles temp 400 fallback
+            val round3FollowUp = FollowUpRequest(
+                instruction = "把刚才那条再改短一点",
+                fromSettingsEdit = false,
+            )
+            val turn3Outcome = client.analyzeFollowUp(config, turn2Outcome.updatedSession, round3FollowUp).getOrThrow()
+            assertEquals("吃火锅，温和过渡一下", turn3Outcome.result.replies.first().text)
+            assertEquals("对方问晚上吃什么", turn3Outcome.result.summary)
+
+            val req3First = server.takeRequest().body.readUtf8()
+            val req3Retry = server.takeRequest().body.readUtf8()
+            val parsedReq3 = Json.parseToJsonElement(req3First).jsonObject
+            assertTrue(parsedReq3.containsKey("temperature"))
+            assertTrue(req3First.contains("今晚火锅算温和过渡"))
+            assertFalse(Json.parseToJsonElement(req3Retry).jsonObject.containsKey("temperature"))
+        } finally {
+            server.shutdown()
+        }
     }
 }

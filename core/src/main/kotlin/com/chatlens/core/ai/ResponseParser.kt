@@ -31,6 +31,29 @@ object ResponseParser {
         )
     }
 
+    fun parseFollowUp(
+        rawContent: String,
+        previousResult: ChatAnalysisResult,
+        repliesOnly: Boolean,
+    ): ChatAnalysisResult {
+        val parsed = parse(rawContent)
+        return if (repliesOnly) {
+            if (parsed.replies.isNotEmpty()) {
+                previousResult.copy(replies = parsed.replies, rawText = rawContent)
+            } else {
+                previousResult.copy(
+                    summary = parsed.summary.ifBlank { previousResult.summary },
+                    replies = emptyList(),
+                    rawText = rawContent,
+                )
+            }
+        } else if (parsed.summary.isBlank() && parsed.replies.isNotEmpty()) {
+            previousResult.copy(replies = parsed.replies, rawText = rawContent)
+        } else {
+            parsed
+        }
+    }
+
     internal fun extractJsonObject(raw: String): String? {
         val trimmed = raw.trim()
         val unfenced = if (trimmed.startsWith("```")) {

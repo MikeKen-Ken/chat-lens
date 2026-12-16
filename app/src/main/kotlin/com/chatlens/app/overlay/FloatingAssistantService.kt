@@ -58,9 +58,12 @@ import com.chatlens.app.storage.AnalysisArchiveStore
 import com.chatlens.app.storage.BubbleAnchor
 import com.chatlens.app.storage.SettingsStore
 import com.chatlens.core.ai.AnalysisRequest
+import com.chatlens.core.ai.AnalysisSession
 import com.chatlens.core.ai.CapturedFrame
 import com.chatlens.core.ai.ChatAnalysisResult
 import com.chatlens.core.ai.ChatPresets
+import com.chatlens.core.ai.FollowUpRequest
+import com.chatlens.core.ai.FollowUpStrategy
 import com.chatlens.core.ai.OpenAiVisionClient
 import com.chatlens.core.ai.PromptBuilder
 import com.chatlens.core.ai.ProviderPresets
@@ -115,7 +118,10 @@ class FloatingAssistantService : Service() {
     private var lastOcrTranscript: String = ""
     private var lastArchiveRecordId: String? = null
     private var lastExtraInstruction: String = ""
+    private var lastAttemptLoadingLabel: String = ""
+    private var lastAttemptFromSettingsEdit: Boolean = false
     private var lastResult: ChatAnalysisResult? = null
+    private var activeAnalysisSession: AnalysisSession? = null
     private var lastResultUsedOcr: Boolean = false
     private var lastErrorMessage: String = ""
     private var pendingOcrJob: Deferred<String>? = null
@@ -435,9 +441,12 @@ class FloatingAssistantService : Service() {
             lastFrames = frames
             lastOcrTranscript = ""
             lastResult = null
+            activeAnalysisSession = null
             lastResultUsedOcr = false
             lastArchiveRecordId = null
             lastExtraInstruction = ""
+            lastAttemptLoadingLabel = ""
+            lastAttemptFromSettingsEdit = false
             draftExtraInstruction = ""
 
             if (frames.isEmpty()) {
@@ -462,7 +471,11 @@ class FloatingAssistantService : Service() {
         }
     }
 
-    private fun analyzeCachedFrames(extraInstruction: String = "") {
+    private fun analyzeCachedFrames(
+        extraInstruction: String = "",
+        loadingLabel: String = "",
+        fromSettingsEdit: Boolean = false,
+    ) {
         cancelAnalysis()
         val ocrJob = pendingOcrJob
         if (ocrJob != null && !ocrJob.isCompleted) {
@@ -486,7 +499,13 @@ class FloatingAssistantService : Service() {
             } else {
                 lastOcrTranscript
             }
-            runAnalysisInCurrentJob(lastFrames, transcript, extraInstruction)
+            runAnalysisInCurrentJob(
+                frames = lastFrames,
+                ocrTranscript = transcript,
+                extraInstruction = extraInstruction,
+                loadingLabel = loadingLabel,
+                fromSettingsEdit = fromSettingsEdit,
+            )
         }
     }
 
@@ -494,6 +513,8 @@ class FloatingAssistantService : Service() {
         frames: List<CapturedFrame>,
         ocrTranscript: String,
         extraInstruction: String = "",
+        loadingLabel: String = "",
+        fromSettingsEdit: Boolean = false,
     ) {
         if (frames.isEmpty() && ocrTranscript.isBlank()) {
             Toast.makeText(this, "还没有采到聊天画面，请滑屏后再点总结", Toast.LENGTH_SHORT).show()
@@ -504,6 +525,8 @@ class FloatingAssistantService : Service() {
         lastFrames = frames
         lastOcrTranscript = ocrTranscript
         lastExtraInstruction = extraInstruction
+        lastAttemptLoadingLabel = loadingLabel
+        lastAttemptFromSettingsEdit = fromSettingsEdit
 
         val settings = settingsStore.load()
         if (settings.baseUrl.isBlank() || settings.apiKey.isBlank() || settings.model.isBlank()) {
@@ -511,6 +534,105 @@ class FloatingAssistantService : Service() {
             return
         }
 
+        val providerName = ProviderPresets.byId(settings.presetId).shortName
+        val existingSession = activeAnalysisSession
+        val canContinue = existingSession != null &&
+            existingSession.canContinueWith(settings.recognitionMode, settings.imageDetailMode)
+
+        if (canContinue && existingSession != null) {
+            val strategy = existingSession.selectFollowUpStrategy(fromSettingsEdit)
+            val loadingText = when (strategy) {
+                FollowUpStrategy.LIGHTWEIGHT_TEXT_ONLY ->
+                    if (loadingLabel.isNotBlank()) "正在按「$loadingLabel」重新润色…" else "正在按新要求重写回复…"
+
+                FollowUpStrategy.MULTI_TURN_WITH_CACHE ->
+                    when {
+                        loadingLabel.isNotBlank() -> "正在延续对话按「$loadingLabel」重写…"
+                        fromSettingsEdit -> "正在按新设定续写回复…"
+                        else -> "正在延续对话重写回复…"
+                    }
+            }
+            showLoadingPill(loadingText)
+
+            val followUp = FollowUpRequest(
+                instruction = extraInstruction,
+                relationHint = ChatPresets.relationById(settings.relationId).promptDesc,
+                goalHint = ChatPresets.goalById(settings.goalId).promptDesc,
+                preferredStyles = ChatPresets.resolveStylePrompts(settings.selectedReplyStyleIds),
+                repliesPerStyle = settings.repliesPerStyle,
+                personaHint = settings.personaHint,
+                fromSettingsEdit = fromSettingsEdit,
+                loadingLabel = loadingLabel,
+            )
+            val startedAtMs = SystemClock.elapsedRealtime()
+            try {
+                val result = withContext(Dispatchers.IO) {
+                    aiClient.analyzeFollowUp(
+                        config = settings.toAiProviderConfig(),
+                        session = existingSession,
+                        followUp = followUp,
+                        strategy = strategy,
+                    )
+                }
+                val latencyMs = (SystemClock.elapsedRealtime() - startedAtMs).coerceAtLeast(1L)
+                val outcome = result.getOrNull()
+                val sentImagesCount = outcome?.sentImagesCount ?: existingSession.sentImagesCountFor(strategy)
+                val strategyTag = if (strategy == FollowUpStrategy.LIGHTWEIGHT_TEXT_ONLY) {
+                    "[轻量续写 · 不重传截图]"
+                } else {
+                    "[多轮续聊 · 复用对话缓存]"
+                }
+                val recordedPrompt = outcome?.sentPrompt ?: PromptBuilder.buildFollowUpUserPrompt(
+                    followUp = followUp,
+                    alreadyHasHumorousPlaybook = false,
+                )
+
+                if (settings.autoSaveArchive) {
+                    val savedRecord = withContext(Dispatchers.IO) {
+                        runCatching {
+                            archiveStore.saveRecord(
+                                providerName = providerName,
+                                model = settings.model.trim(),
+                                captureModeId = sessionMode.id,
+                                recognitionModeId = settings.recognitionMode.id,
+                                imageDetailModeId = settings.imageDetailMode.id,
+                                sentImagesCount = sentImagesCount,
+                                frames = frames,
+                                ocrTranscript = ocrTranscript,
+                                sentUserPrompt = "$strategyTag\n$recordedPrompt",
+                                extraInstruction = extraInstruction,
+                                latencyMs = latencyMs,
+                                succeeded = result.isSuccess,
+                                errorMessage = result.exceptionOrNull()?.message.orEmpty(),
+                                analysis = outcome?.result,
+                            )
+                        }.getOrNull()
+                    }
+                    if (savedRecord != null) {
+                        lastArchiveRecordId = savedRecord.id
+                    }
+                }
+
+                result.fold(
+                    onSuccess = { followUpOutcome ->
+                        activeAnalysisSession = followUpOutcome.updatedSession
+                        lastResult = followUpOutcome.result
+                        val usedOcr = existingSession.initialRequest.ocrTranscript.isNotBlank()
+                        lastResultUsedOcr = usedOcr
+                        settingsStore.markVisionModelVerified(settings.presetId, settings.model)
+                        showResultSheet(followUpOutcome.result, frames.size, usedOcr = usedOcr)
+                    },
+                    onFailure = { err ->
+                        showRetryCard(err.message ?: "AI 续写失败，请检查网络或模型配置")
+                    },
+                )
+            } catch (_: CancellationException) {
+                // User explicitly cancelled the request.
+            }
+            return
+        }
+
+        activeAnalysisSession = null
         val loadingText = when {
             ocrTranscript.isNotBlank() && settings.recognitionMode.sendsImages ->
                 "正在结合 OCR 与 ${frames.size} 屏画面分析…"
@@ -539,7 +661,6 @@ class FloatingAssistantService : Service() {
             0
         }
         val sentPrompt = PromptBuilder.buildUserInstruction(request)
-        val providerName = ProviderPresets.byId(settings.presetId).shortName
         val startedAtMs = SystemClock.elapsedRealtime()
 
         try {
@@ -579,6 +700,11 @@ class FloatingAssistantService : Service() {
 
             result.fold(
                 onSuccess = { analysis ->
+                    activeAnalysisSession = AnalysisSession.createFromInitial(
+                        request = request,
+                        imageDetailMode = settings.imageDetailMode,
+                        result = analysis,
+                    )
                     lastResult = analysis
                     lastResultUsedOcr = hasOcr
                     settingsStore.markVisionModelVerified(settings.presetId, settings.model)
@@ -612,7 +738,10 @@ class FloatingAssistantService : Service() {
         lastOcrTranscript = ""
         lastArchiveRecordId = null
         lastExtraInstruction = ""
+        lastAttemptLoadingLabel = ""
+        lastAttemptFromSettingsEdit = false
         lastResult = null
+        activeAnalysisSession = null
         lastResultUsedOcr = false
         lastErrorMessage = ""
         draftExtraInstruction = ""
@@ -912,7 +1041,11 @@ class FloatingAssistantService : Service() {
             startActivity(intent)
         }
         val retryBtn = makePillButton("重试分析", palette.accent, Color.WHITE) {
-            analyzeCachedFrames(extraInstruction = lastExtraInstruction)
+            analyzeCachedFrames(
+                extraInstruction = lastExtraInstruction,
+                loadingLabel = lastAttemptLoadingLabel,
+                fromSettingsEdit = lastAttemptFromSettingsEdit,
+            )
         }
         actions.addView(dismissBtn)
         actions.addView(space(dp(6)))
@@ -1452,7 +1585,10 @@ class FloatingAssistantService : Service() {
             collapseTo("屏语·待发送") { showPreSendPanel(fromResult) }
         }
         val sendBtn = makePillButton("发送分析", palette.accent, Color.WHITE) {
-            analyzeCachedFrames(extraInstruction = draftExtraInstruction.trim())
+            analyzeCachedFrames(
+                extraInstruction = draftExtraInstruction.trim(),
+                fromSettingsEdit = fromResult,
+            )
         }
         actions.addView(leftBtn)
         actions.addView(space(dp(6)))
@@ -1735,7 +1871,11 @@ class FloatingAssistantService : Service() {
             quickRow.addView(space(dp(6)))
             quickRow.addView(
                 makePillButton(label, palette.chipUnselectedBg, palette.chipUnselectedFg) {
-                    analyzeCachedFrames(extraInstruction = prompt)
+                    analyzeCachedFrames(
+                        extraInstruction = prompt,
+                        loadingLabel = label,
+                        fromSettingsEdit = false,
+                    )
                 },
             )
         }
@@ -1764,7 +1904,11 @@ class FloatingAssistantService : Service() {
         val refineBtn = makePillButton("重写", palette.accent, Color.WHITE) {
             val instruction = refineInput.text.toString().trim()
             if (instruction.isNotEmpty()) {
-                analyzeCachedFrames(extraInstruction = instruction)
+                analyzeCachedFrames(
+                    extraInstruction = instruction,
+                    loadingLabel = "",
+                    fromSettingsEdit = false,
+                )
             }
         }
         refineRow.addView(refineInput)

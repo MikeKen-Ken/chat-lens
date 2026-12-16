@@ -17,7 +17,6 @@ class AnalysisArchiveCodecTest {
             providerName = "OpenAI 官方",
             model = "gpt-4.1-mini",
             captureModeId = "auto",
-            recognitionModeId = "ocr_vision",
             imageDetailModeId = "standard",
             sentImagesCount = 2,
             capturedFramesCount = 2,
@@ -25,7 +24,6 @@ class AnalysisArchiveCodecTest {
                 ArchivedFrameMeta(1, "frame_01.jpg", 1080, 2400, 120_000L),
                 ArchivedFrameMeta(2, "frame_02.jpg", 1080, 2400, 118_000L),
             ),
-            ocrTranscript = "[右] 你好\n[左] 在吗",
             sentUserPrompt = "prompt text",
             extraInstruction = "短一点",
             latencyMs = 1450L,
@@ -64,7 +62,6 @@ class AnalysisArchiveCodecTest {
                 providerName = "OpenAI",
                 model = "gpt-4.1-mini",
                 captureModeId = "auto",
-                recognitionModeId = "ocr_vision",
                 imageDetailModeId = "standard",
                 sentImagesCount = 1,
                 capturedFramesCount = 1,
@@ -73,5 +70,27 @@ class AnalysisArchiveCodecTest {
 
         assertEquals(emptyList<String>(), AnalysisArchiveCodec.selectIdsToPrune(records, maxKeep = 5))
         assertEquals(listOf("rec_2", "rec_1"), AnalysisArchiveCodec.selectIdsToPrune(records, maxKeep = 3))
+    }
+
+    @Test
+    fun decodesLegacyArchiveJsonWithOcrFieldsGracefully() {
+        val legacyJson = """
+            {
+              "id": "rec_legacy",
+              "createdAtMs": 1730000000000,
+              "providerName": "OpenAI 官方",
+              "model": "gpt-4.1-mini",
+              "captureModeId": "auto",
+              "recognitionModeId": "ocr_vision",
+              "imageDetailModeId": "standard",
+              "sentImagesCount": 2,
+              "capturedFramesCount": 2,
+              "ocrTranscript": "[左] 旧记录"
+            }
+        """.trimIndent()
+        val decoded = AnalysisArchiveCodec.decode(legacyJson)
+        assertNotNull(decoded)
+        assertEquals("rec_legacy", decoded!!.id)
+        assertEquals(2, decoded.sentImagesCount)
     }
 }

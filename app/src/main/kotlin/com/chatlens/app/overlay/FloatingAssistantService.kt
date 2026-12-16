@@ -12,7 +12,6 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.content.res.Configuration
-import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.Rect
@@ -30,7 +29,6 @@ import android.text.Editable
 import android.text.InputType
 import android.text.TextUtils
 import android.text.TextWatcher
-import android.util.Base64
 import android.util.DisplayMetrics
 import android.util.TypedValue
 import android.view.Display
@@ -41,7 +39,6 @@ import android.view.WindowInsets
 import android.view.WindowManager
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
-import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -53,7 +50,6 @@ import com.chatlens.app.R
 import com.chatlens.app.accessibility.ChatLensAccessibilityService
 import com.chatlens.app.capture.AutoLongCaptureRunner
 import com.chatlens.app.capture.CaptureProgress
-import com.chatlens.app.capture.LocalChatOcrEngine
 import com.chatlens.app.capture.ProjectionConsentActivity
 import com.chatlens.app.capture.ScreenCaptureSession
 import com.chatlens.app.storage.AnalysisArchiveStore
@@ -65,31 +61,23 @@ import com.chatlens.core.ai.CapturedFrame
 import com.chatlens.core.ai.ChatAnalysisResult
 import com.chatlens.core.ai.ChatPresets
 import com.chatlens.core.ai.FollowUpRequest
-import com.chatlens.core.ai.FollowUpStrategy
 import com.chatlens.core.ai.OpenAiVisionClient
 import com.chatlens.core.ai.PromptBuilder
 import com.chatlens.core.ai.ProviderPresets
-import com.chatlens.core.ai.RecognitionMode
 import com.chatlens.core.capture.AutoStep
 import com.chatlens.core.capture.CaptureMode
 import com.chatlens.core.capture.ScrollDirection
 import com.chatlens.core.capture.ScrollSamplerConfig
-import com.chatlens.core.ocr.FrameOcrResult
-import com.chatlens.core.ocr.OcrTranscriptMerger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.abs
@@ -106,7 +94,6 @@ class FloatingAssistantService : Service() {
     private lateinit var windowManager: WindowManager
     private lateinit var settingsStore: SettingsStore
     private lateinit var archiveStore: AnalysisArchiveStore
-    private var ocrEngine: LocalChatOcrEngine? = null
 
     private var currentView: View? = null
     private var currentParams: WindowManager.LayoutParams? = null
@@ -120,22 +107,16 @@ class FloatingAssistantService : Service() {
     private var idleDimJob: Job? = null
 
     private var sessionMode: CaptureMode = CaptureMode.AUTO_SCROLL
-    private var captureUsedLocalOcr: Boolean = false
     private var lastFrames: List<CapturedFrame> = emptyList()
-    private var lastOcrTranscript: String = ""
-    private var lastOcrCompleted: Boolean = false
     private var lastArchiveRecordId: String? = null
     private var lastExtraInstruction: String = ""
     private var lastAttemptLoadingLabel: String = ""
     private var lastAttemptFromSettingsEdit: Boolean = false
     private var lastResult: ChatAnalysisResult? = null
     private var activeAnalysisSession: AnalysisSession? = null
-    private var lastResultHeaderTag: String = ""
     private var lastErrorMessage: String = ""
-    private var pendingOcrJob: Deferred<String>? = null
     private var draftExtraInstruction: String = ""
     private var collapsedRestore: (() -> Unit)? = null
-    private var panelStatusJob: Job? = null
 
     private var pillCountView: TextView? = null
     private var pillHintView: TextView? = null
@@ -165,9 +146,6 @@ class FloatingAssistantService : Service() {
             }
         }
     }
-
-    private fun getOrCreateOcrEngine(): LocalChatOcrEngine =
-        ocrEngine ?: LocalChatOcrEngine(applicationContext).also { ocrEngine = it }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (!Settings.canDrawOverlays(this)) {
@@ -225,8 +203,6 @@ class FloatingAssistantService : Service() {
         stopCaptureSession()
         removeOverlay()
         clearMemoryFrames()
-        runCatching { ocrEngine?.close() }
-        ocrEngine = null
         serviceScope.cancel()
         super.onDestroy()
     }
@@ -261,20 +237,11 @@ class FloatingAssistantService : Service() {
         showCapturingPill()
 
         val samplerConfig = ScrollSamplerConfig(maxFramesPerSession = settings.maxFrames)
-        val activeOcrEngine = if (settings.recognitionMode.usesLocalOcr) getOrCreateOcrEngine() else null
-        captureUsedLocalOcr = (activeOcrEngine != null)
-        if (activeOcrEngine != null) {
-            serviceScope.launch(Dispatchers.Default) {
-                activeOcrEngine.warmUp()
-            }
-        }
         val session = ScreenCaptureSession(
             context = this,
             scope = serviceScope,
             config = samplerConfig,
             imageDetailMode = settings.imageDetailMode,
-            recognitionMode = settings.recognitionMode,
-            ocrEngine = activeOcrEngine,
             excludeOverlayRect = { overlayScreenRect },
             onProgress = { progress ->
                 serviceScope.launch { updateCapturingPill(progress) }
@@ -443,18 +410,12 @@ class FloatingAssistantService : Service() {
                 promoteForeground(capturing = false)
                 throw ce
             }
-            val sessionRanOcr = captureUsedLocalOcr
-            activeSession.stop(cancelOcr = !sessionRanOcr)
+            activeSession.stop()
             promoteForeground(capturing = false)
 
-            pendingOcrJob?.cancel()
-            pendingOcrJob = null
             lastFrames = frames
-            lastOcrTranscript = ""
-            lastOcrCompleted = false
             lastResult = null
             activeAnalysisSession = null
-            lastResultHeaderTag = ""
             lastArchiveRecordId = null
             lastExtraInstruction = ""
             lastAttemptLoadingLabel = ""
@@ -462,7 +423,6 @@ class FloatingAssistantService : Service() {
             draftExtraInstruction = ""
 
             if (frames.isEmpty()) {
-                activeSession.cancelOcrJobs()
                 Toast.makeText(
                     this@FloatingAssistantService,
                     "还没有采到聊天画面，请滑屏后再点总结",
@@ -472,68 +432,8 @@ class FloatingAssistantService : Service() {
                 return@launch
             }
 
-            if (sessionRanOcr) {
-                pendingOcrJob = serviceScope.async {
-                    try {
-                        val merged = activeSession.awaitOcrTranscript()
-                        if (lastFrames === frames) {
-                            lastOcrTranscript = merged
-                            lastOcrCompleted = true
-                        }
-                        merged
-                    } finally {
-                        activeSession.cancelOcrJobs()
-                    }
-                }
-            } else {
-                activeSession.cancelOcrJobs()
-            }
             showPreSendPanel(fromResult = false)
         }
-    }
-
-    private fun ensureOcrStartedForCachedFrames(): Deferred<String>? {
-        val framesSnapshot = lastFrames
-        if (framesSnapshot.isEmpty() || lastOcrCompleted) return null
-        val existing = pendingOcrJob
-        if (existing != null && !existing.isCancelled) return existing
-
-        val engine = getOrCreateOcrEngine()
-        val job = serviceScope.async {
-            val merged = runOnDemandOcrForFrames(framesSnapshot, engine)
-            if (lastFrames === framesSnapshot) {
-                lastOcrTranscript = merged
-                lastOcrCompleted = true
-            }
-            merged
-        }
-        pendingOcrJob = job
-        return job
-    }
-
-    private suspend fun runOnDemandOcrForFrames(
-        frames: List<CapturedFrame>,
-        engine: LocalChatOcrEngine,
-    ): String = withContext(Dispatchers.Default) {
-        engine.warmUp()
-        val results = mutableListOf<FrameOcrResult>()
-        for ((idx, frame) in frames.withIndex()) {
-            if (!currentCoroutineContext().isActive) break
-            val bytes = runCatching { Base64.decode(frame.jpegBase64, Base64.DEFAULT) }.getOrNull()
-                ?: continue
-            val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: continue
-            try {
-                val res = engine.recognize(bitmap, frameIndex = idx + 1, excludeRect = null)
-                if (res != null) {
-                    results.add(res)
-                }
-            } finally {
-                if (!bitmap.isRecycled) {
-                    bitmap.recycle()
-                }
-            }
-        }
-        OcrTranscriptMerger.merge(results).formattedText
     }
 
     private fun analyzeCachedFrames(
@@ -542,38 +442,9 @@ class FloatingAssistantService : Service() {
         fromSettingsEdit: Boolean = false,
     ) {
         cancelAnalysis()
-        val settings = settingsStore.load()
-        val needsOcr = settings.recognitionMode.usesLocalOcr
-        val ocrJob = if (needsOcr) ensureOcrStartedForCachedFrames() else null
-        if (ocrJob != null && !ocrJob.isCompleted) {
-            showLoadingPill("等待本机 OCR 完成…")
-        }
         analyzeJob = serviceScope.launch {
-            val transcript = if (needsOcr) {
-                if (ocrJob != null) {
-                    val t = try {
-                        ocrJob.await()
-                    } catch (ce: CancellationException) {
-                        if (!isActive) throw ce
-                        lastOcrTranscript
-                    } catch (_: Throwable) {
-                        lastOcrTranscript
-                    }
-                    if (pendingOcrJob === ocrJob) {
-                        pendingOcrJob = null
-                    }
-                    lastOcrTranscript = t
-                    lastOcrCompleted = true
-                    t
-                } else {
-                    lastOcrTranscript
-                }
-            } else {
-                ""
-            }
             runAnalysisInCurrentJob(
                 frames = lastFrames,
-                ocrTranscript = transcript,
                 extraInstruction = extraInstruction,
                 loadingLabel = loadingLabel,
                 fromSettingsEdit = fromSettingsEdit,
@@ -583,21 +454,17 @@ class FloatingAssistantService : Service() {
 
     private suspend fun runAnalysisInCurrentJob(
         frames: List<CapturedFrame>,
-        ocrTranscript: String,
         extraInstruction: String = "",
         loadingLabel: String = "",
         fromSettingsEdit: Boolean = false,
     ) {
-        if (frames.isEmpty() && ocrTranscript.isBlank()) {
+        if (frames.isEmpty()) {
             Toast.makeText(this, "还没有采到聊天画面，请滑屏后再点总结", Toast.LENGTH_SHORT).show()
             showIdleBubble()
             return
         }
 
         lastFrames = frames
-        if (ocrTranscript.isNotBlank()) {
-            lastOcrTranscript = ocrTranscript
-        }
         lastExtraInstruction = extraInstruction
         lastAttemptLoadingLabel = loadingLabel
         lastAttemptFromSettingsEdit = fromSettingsEdit
@@ -608,24 +475,16 @@ class FloatingAssistantService : Service() {
             return
         }
 
-        val effectiveOcr = if (settings.recognitionMode.usesLocalOcr) ocrTranscript.trim() else ""
         val providerName = ProviderPresets.byId(settings.presetId).shortName
         val existingSession = activeAnalysisSession
         val canContinue = existingSession != null &&
-            existingSession.canContinueWith(settings.recognitionMode, settings.imageDetailMode)
+            existingSession.canContinueWith(settings.imageDetailMode)
 
         if (canContinue && existingSession != null) {
-            val strategy = existingSession.selectFollowUpStrategy(fromSettingsEdit)
-            val loadingText = when (strategy) {
-                FollowUpStrategy.LIGHTWEIGHT_TEXT_ONLY ->
-                    if (loadingLabel.isNotBlank()) "正在按「$loadingLabel」重新润色…" else "正在按新要求重写回复…"
-
-                FollowUpStrategy.MULTI_TURN_WITH_CACHE ->
-                    when {
-                        loadingLabel.isNotBlank() -> "正在延续对话按「$loadingLabel」重写…"
-                        fromSettingsEdit -> "正在按新设定续写回复…"
-                        else -> "正在延续对话重写回复…"
-                    }
+            val loadingText = when {
+                loadingLabel.isNotBlank() -> "正在延续对话按「$loadingLabel」重写…"
+                fromSettingsEdit -> "正在按新设定续写回复…"
+                else -> "正在延续对话重写回复…"
             }
             showLoadingPill(loadingText)
 
@@ -646,17 +505,11 @@ class FloatingAssistantService : Service() {
                         config = settings.toAiProviderConfig(),
                         session = existingSession,
                         followUp = followUp,
-                        strategy = strategy,
                     )
                 }
                 val latencyMs = (SystemClock.elapsedRealtime() - startedAtMs).coerceAtLeast(1L)
                 val outcome = result.getOrNull()
-                val sentImagesCount = outcome?.sentImagesCount ?: existingSession.sentImagesCountFor(strategy)
-                val strategyTag = if (strategy == FollowUpStrategy.LIGHTWEIGHT_TEXT_ONLY) {
-                    "[轻量续写 · 不重传截图]"
-                } else {
-                    "[多轮续聊 · 复用对话缓存]"
-                }
+                val sentImagesCount = outcome?.sentImagesCount ?: existingSession.sentImagesCount()
                 val recordedPrompt = outcome?.sentPrompt ?: PromptBuilder.buildFollowUpUserPrompt(
                     followUp = followUp,
                     alreadyHasHumorousPlaybook = false,
@@ -669,12 +522,10 @@ class FloatingAssistantService : Service() {
                                 providerName = providerName,
                                 model = settings.model.trim(),
                                 captureModeId = sessionMode.id,
-                                recognitionModeId = settings.recognitionMode.id,
                                 imageDetailModeId = settings.imageDetailMode.id,
                                 sentImagesCount = sentImagesCount,
                                 frames = frames,
-                                ocrTranscript = effectiveOcr,
-                                sentUserPrompt = "$strategyTag\n$recordedPrompt",
+                                sentUserPrompt = "[多轮续聊 · 复用对话缓存]\n$recordedPrompt",
                                 extraInstruction = extraInstruction,
                                 latencyMs = latencyMs,
                                 succeeded = result.isSuccess,
@@ -692,16 +543,8 @@ class FloatingAssistantService : Service() {
                     onSuccess = { followUpOutcome ->
                         activeAnalysisSession = followUpOutcome.updatedSession
                         lastResult = followUpOutcome.result
-                        val hasEffectiveOcr = existingSession.initialRequest.hasEffectiveOcr()
-                        val initialSentImages = existingSession.initialRequest.sentImagesCount()
-                        val headerTag = RecognitionMode.resultHeaderTag(
-                            mode = existingSession.initialRequest.recognitionMode,
-                            hasEffectiveOcr = hasEffectiveOcr,
-                            sentImagesCount = initialSentImages,
-                        )
-                        lastResultHeaderTag = headerTag
                         settingsStore.markVisionModelVerified(settings.presetId, settings.model)
-                        showResultSheet(followUpOutcome.result, frames.size, modeTag = headerTag)
+                        showResultSheet(followUpOutcome.result, frames.size)
                     },
                     onFailure = { err ->
                         showRetryCard(err.message ?: "AI 续写失败，请检查网络或模型配置")
@@ -722,20 +565,9 @@ class FloatingAssistantService : Service() {
             goalHint = ChatPresets.goalById(settings.goalId).promptDesc,
             preferredStyles = ChatPresets.resolveStylePrompts(settings.selectedReplyStyleIds),
             repliesPerStyle = settings.repliesPerStyle,
-            ocrTranscript = effectiveOcr,
-            recognitionMode = settings.recognitionMode,
         )
-        val hasOcr = request.hasEffectiveOcr()
-        val sentImagesCount = request.sentImagesCount()
-        val loadingText = when {
-            hasOcr && sentImagesCount > 0 ->
-                "正在结合 OCR 与 ${frames.size} 屏画面分析…"
-            hasOcr ->
-                "正在分析本机 OCR 提取的 ${frames.size} 屏对话…"
-            else ->
-                "正在发送 ${frames.size} 屏原图给视觉模型…"
-        }
-        showLoadingPill(loadingText)
+        val sentImagesCount = frames.size
+        showLoadingPill("正在发送 ${frames.size} 屏截图给视觉模型…")
         val sentPrompt = PromptBuilder.buildUserInstruction(request)
         val startedAtMs = SystemClock.elapsedRealtime()
 
@@ -755,11 +587,9 @@ class FloatingAssistantService : Service() {
                             providerName = providerName,
                             model = settings.model.trim(),
                             captureModeId = sessionMode.id,
-                            recognitionModeId = settings.recognitionMode.id,
                             imageDetailModeId = settings.imageDetailMode.id,
                             sentImagesCount = sentImagesCount,
                             frames = frames,
-                            ocrTranscript = effectiveOcr,
                             sentUserPrompt = sentPrompt,
                             extraInstruction = extraInstruction,
                             latencyMs = latencyMs,
@@ -782,14 +612,8 @@ class FloatingAssistantService : Service() {
                         result = analysis,
                     )
                     lastResult = analysis
-                    val headerTag = RecognitionMode.resultHeaderTag(
-                        mode = settings.recognitionMode,
-                        hasEffectiveOcr = hasOcr,
-                        sentImagesCount = sentImagesCount,
-                    )
-                    lastResultHeaderTag = headerTag
                     settingsStore.markVisionModelVerified(settings.presetId, settings.model)
-                    showResultSheet(analysis, frames.size, modeTag = headerTag)
+                    showResultSheet(analysis, frames.size)
                 },
                 onFailure = { err ->
                     showRetryCard(err.message ?: "AI 总结失败，请检查网络或模型配置")
@@ -813,19 +637,13 @@ class FloatingAssistantService : Service() {
     }
 
     private fun clearMemoryFrames() {
-        pendingOcrJob?.cancel()
-        pendingOcrJob = null
-        captureUsedLocalOcr = false
         lastFrames = emptyList()
-        lastOcrTranscript = ""
-        lastOcrCompleted = false
         lastArchiveRecordId = null
         lastExtraInstruction = ""
         lastAttemptLoadingLabel = ""
         lastAttemptFromSettingsEdit = false
         lastResult = null
         activeAnalysisSession = null
-        lastResultHeaderTag = ""
         lastErrorMessage = ""
         draftExtraInstruction = ""
         collapsedRestore = null
@@ -1118,7 +936,7 @@ class FloatingAssistantService : Service() {
         }
         val archiveId = lastArchiveRecordId
         val editModeBtn = makePillButton("换设定", palette.neutralBtnBg, palette.neutralBtnFg) {
-            showPreSendPanel(fromResult = lastResult != null)
+            showPreSendPanel(fromResult = lastResult != null, expandSettingsInitially = true)
         }
         val settingsBtn = makePillButton("去设置", palette.neutralBtnBg, palette.neutralBtnFg) {
             val intent = Intent(this, MainActivity::class.java).apply {
@@ -1166,12 +984,20 @@ class FloatingAssistantService : Service() {
         addOverlay(root, params)
     }
 
-    private fun showPreSendPanel(fromResult: Boolean) {
+    private fun showPreSendPanel(
+        fromResult: Boolean,
+        expandSettingsInitially: Boolean = fromResult,
+    ) {
         removeOverlay()
-        activeOverlayRebuilder = { showPreSendPanel(fromResult) }
+        var settingsExpanded = expandSettingsInitially
+        activeOverlayRebuilder = {
+            showPreSendPanel(
+                fromResult = fromResult,
+                expandSettingsInitially = settingsExpanded,
+            )
+        }
         val palette = OverlayTheme.resolve(this)
         val settings = settingsStore.load()
-        var recognitionMode = settings.recognitionMode
         var relationId = settings.relationId
         var goalId = settings.goalId
         val styles = settings.selectedReplyStyleIds.toMutableList()
@@ -1201,6 +1027,8 @@ class FloatingAssistantService : Service() {
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
         val statusTv = TextView(this).apply {
+            text = settings.imageDetailMode.label
+            setTextColor(palette.textMuted)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
         }
         header.addView(title)
@@ -1211,11 +1039,98 @@ class FloatingAssistantService : Service() {
         val safeInsets = resolveSafeInsets()
         val usableHeight = (screenH - safeInsets.top - safeInsets.bottom).coerceAtLeast(dp(360))
 
-        // 2. Send mode confirmation: 仅发 OCR / OCR + 发图 / 仅发原图
-        val modeSection = LinearLayout(this).apply {
+        val styleChips = mutableListOf<Pair<String, TextView>>()
+        val countChips = mutableListOf<Pair<Int, TextView>>()
+        lateinit var extraInput: EditText
+        lateinit var settingsSummaryTv: TextView
+        lateinit var settingsToggleTv: TextView
+        lateinit var settingsBodyWrap: LinearLayout
+        lateinit var relationTrigger: LinearLayout
+        lateinit var relationValueTv: TextView
+        lateinit var relationArrowTv: TextView
+        lateinit var goalTrigger: LinearLayout
+        lateinit var goalValueTv: TextView
+        lateinit var goalArrowTv: TextView
+        lateinit var dropdownCard: LinearLayout
+        lateinit var clearStylesBtn: TextView
+        lateinit var resetStylesBtn: TextView
+        lateinit var personaRow: LinearLayout
+        lateinit var personaTv: TextView
+        lateinit var clearPersonaBtn: TextView
+        lateinit var sendBtn: TextView
+        lateinit var refreshAll: () -> Unit
+
+        fun hideKeyboard() {
+            runCatching {
+                val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+                imm?.hideSoftInputFromWindow(root.windowToken, 0)
+            }
+        }
+
+        fun applyChipStyle(tv: TextView, selected: Boolean) {
+            tv.background = if (selected) {
+                roundedBg(palette.chipSelectedBg, dp(14).toFloat())
+            } else {
+                roundedBg(palette.chipUnselectedBg, dp(14).toFloat(), palette.chipUnselectedBorder)
+            }
+            tv.setTextColor(if (selected) palette.chipSelectedFg else palette.chipUnselectedFg)
+        }
+
+        fun styleTriggerBox(box: LinearLayout, arrowTv: TextView, active: Boolean, hasNonDefault: Boolean) {
+            val borderColor = when {
+                active -> palette.accent
+                hasNonDefault -> palette.accent.copyAlpha(0.65f)
+                else -> palette.cardBorder
+            }
+            val bgColor = if (active) palette.accentSoftBg else palette.panelBg
+            box.background = roundedBg(bgColor, dp(11).toFloat(), borderColor)
+            arrowTv.text = if (active) "▴" else "▾"
+            arrowTv.setTextColor(if (active) palette.accent else palette.textMuted)
+        }
+
+        // 2. Primary extra instruction input (always visible directly under header)
+        extraInput = EditText(this).apply {
+            hint = "本次额外要求（可选），如：约明天下午 3 点"
+            setHintTextColor(palette.textHint)
+            setTextColor(palette.textPrimary)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+            isSingleLine = false
+            minLines = 2
+            maxLines = 4
+            gravity = Gravity.TOP or Gravity.START
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            background = roundedBg(palette.cardBg, dp(12).toFloat(), palette.accent.copyAlpha(0.55f))
+            setText(draftExtraInstruction)
+            setSelection(text.length)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                topMargin = dp(10)
+            }
+            setOnFocusChangeListener { _, hasFocus ->
+                if (hasFocus && openDropdown != null) {
+                    openDropdown = null
+                    refreshAll()
+                }
+            }
+            addTextChangedListener(
+                object : TextWatcher {
+                    override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+                    override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+                    override fun afterTextChanged(s: Editable?) {
+                        draftExtraInstruction = s?.toString().orEmpty()
+                    }
+                },
+            )
+        }
+        root.addView(extraInput)
+
+        // 3. Collapsible settings card (relation/goal + tones + count + persona)
+        val settingsCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(10), dp(8), dp(10), dp(8))
-            background = roundedBg(palette.cardBg, dp(11).toFloat(), palette.cardBorder)
+            background = roundedBg(palette.cardBg, dp(12).toFloat(), palette.cardBorder)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
@@ -1223,38 +1138,93 @@ class FloatingAssistantService : Service() {
                 topMargin = dp(8)
             }
         }
-        val modeSegmentedRow = LinearLayout(this).apply {
+
+        val settingsHeader = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(11), dp(9), dp(11), dp(9))
         }
-        val modeOptions = listOf(
-            RecognitionMode.OCR_TEXT_ONLY to "仅发 OCR",
-            RecognitionMode.OCR_AND_VISION to "OCR + 发图",
-            RecognitionMode.VISION_ONLY to "仅发原图",
+        val settingsHeaderLeft = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val settingsTitleTv = TextView(this).apply {
+            text = "发送与风格设定"
+            setTextColor(palette.textPrimary)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            typeface = Typeface.DEFAULT_BOLD
+        }
+        settingsSummaryTv = TextView(this).apply {
+            setTextColor(palette.textSecondary)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(0, dp(2), dp(8), 0)
+        }
+        settingsHeaderLeft.addView(settingsTitleTv)
+        settingsHeaderLeft.addView(settingsSummaryTv)
+
+        settingsToggleTv = TextView(this).apply {
+            setTextColor(palette.textMuted)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+        }
+        settingsHeader.addView(settingsHeaderLeft)
+        settingsHeader.addView(settingsToggleTv)
+        settingsCard.addView(settingsHeader)
+
+        settingsBodyWrap = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = if (settingsExpanded) View.VISIBLE else View.GONE
+        }
+        settingsBodyWrap.addView(
+            View(this).apply {
+                setBackgroundColor(palette.dividerColor)
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    dp(1).coerceAtLeast(1),
+                )
+            },
         )
-        val modeSegmentViews = mutableListOf<Pair<RecognitionMode, TextView>>()
-        val modeHintTv = TextView(this).apply {
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            setPadding(dp(2), dp(6), dp(2), 0)
+
+        val maxBodyHeight = (usableHeight * 0.42f).toInt()
+        val scroll = object : ScrollView(this) {
+            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                val incomingMode = MeasureSpec.getMode(heightMeasureSpec)
+                val incomingSize = MeasureSpec.getSize(heightMeasureSpec)
+                val cap = if (incomingMode == MeasureSpec.UNSPECIFIED) {
+                    maxBodyHeight
+                } else {
+                    minOf(maxBodyHeight, incomingSize)
+                }
+                super.onMeasure(widthMeasureSpec, MeasureSpec.makeMeasureSpec(cap, MeasureSpec.AT_MOST))
+            }
+        }.apply {
+            isVerticalScrollBarEnabled = false
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            )
+        }
+        val body = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(10), dp(10), dp(10), dp(10))
         }
 
-        // 3. Side-by-side Dropdown Selectors: 对方关系 × 沟通目的
+        // 3a. Side-by-side Dropdown Selectors: 对方关系 × 沟通目的
         val dropdownRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply {
-                topMargin = dp(8)
-            }
+            )
         }
 
         fun makeDropdownTrigger(caption: String): Triple<LinearLayout, TextView, TextView> {
             val box = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 setPadding(dp(10), dp(7), dp(10), dp(7))
-                background = roundedBg(palette.cardBg, dp(11).toFloat(), palette.cardBorder)
+                background = roundedBg(palette.panelBg, dp(11).toFloat(), palette.cardBorder)
                 layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             }
             val capTv = TextView(this).apply {
@@ -1288,143 +1258,37 @@ class FloatingAssistantService : Service() {
             return Triple(box, valueTv, arrowTv)
         }
 
-        val (relationTrigger, relationValueTv, relationArrowTv) = makeDropdownTrigger("对方关系")
-        val (goalTrigger, goalValueTv, goalArrowTv) = makeDropdownTrigger("沟通目的")
+        val relationTriple = makeDropdownTrigger("对方关系")
+        relationTrigger = relationTriple.first
+        relationValueTv = relationTriple.second
+        relationArrowTv = relationTriple.third
+        val goalTriple = makeDropdownTrigger("沟通目的")
+        goalTrigger = goalTriple.first
+        goalValueTv = goalTriple.second
+        goalArrowTv = goalTriple.third
         dropdownRow.addView(relationTrigger)
         dropdownRow.addView(space(dp(8)))
         dropdownRow.addView(goalTrigger)
+        body.addView(dropdownRow)
 
-        // 4. Layered content area: normal form + in-panel 2-column dropdown popup
-        val contentFrame = FrameLayout(this).apply {
+        // 4c. Inline 2-column dropdown picker
+        dropdownCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+            background = roundedBg(palette.dropdownPopupBg, dp(11).toFloat(), palette.panelBorder)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
             ).apply {
-                topMargin = dp(8)
+                topMargin = dp(6)
             }
         }
-
-        val formWrap = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            layoutParams = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-            )
-        }
-
-        val maxBodyHeight = (usableHeight * 0.38f).toInt()
-        val scroll = object : ScrollView(this) {
-            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-                val cappedHeightSpec = MeasureSpec.makeMeasureSpec(maxBodyHeight, MeasureSpec.AT_MOST)
-                super.onMeasure(widthMeasureSpec, cappedHeightSpec)
-            }
-        }.apply {
-            isVerticalScrollBarEnabled = false
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-            )
-        }
-        val body = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-        }
-
-        val styleChips = mutableListOf<Pair<String, TextView>>()
-        val countChips = mutableListOf<Pair<Int, TextView>>()
-        lateinit var clearStylesBtn: TextView
-        lateinit var resetStylesBtn: TextView
-        lateinit var personaRow: LinearLayout
-        lateinit var personaTv: TextView
-        lateinit var clearPersonaBtn: TextView
-        lateinit var dropdownScrim: FrameLayout
-        lateinit var dropdownCard: LinearLayout
-        lateinit var extraInput: EditText
-        lateinit var sendBtn: TextView
-
-        fun hideKeyboard() {
-            runCatching {
-                val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
-                imm?.hideSoftInputFromWindow(root.windowToken, 0)
-            }
-        }
-
-        fun applyChipStyle(tv: TextView, selected: Boolean) {
-            tv.background = if (selected) {
-                roundedBg(palette.chipSelectedBg, dp(14).toFloat())
-            } else {
-                roundedBg(palette.chipUnselectedBg, dp(14).toFloat(), palette.chipUnselectedBorder)
-            }
-            tv.setTextColor(if (selected) palette.chipSelectedFg else palette.chipUnselectedFg)
-        }
-
-        fun styleTriggerBox(box: LinearLayout, arrowTv: TextView, active: Boolean, hasNonDefault: Boolean) {
-            val borderColor = when {
-                active -> palette.accent
-                hasNonDefault -> palette.accent.copyAlpha(0.65f)
-                else -> palette.cardBorder
-            }
-            val bgColor = if (active) palette.accentSoftBg else palette.cardBg
-            box.background = roundedBg(bgColor, dp(11).toFloat(), borderColor)
-            arrowTv.text = if (active) "▴" else "▾"
-            arrowTv.setTextColor(if (active) palette.accent else palette.textMuted)
-        }
-
-        lateinit var refreshAll: () -> Unit
-
-        fun observePendingOcrIfNeeded() {
-            if (!recognitionMode.usesLocalOcr) return
-            val job = ensureOcrStartedForCachedFrames() ?: return
-            panelStatusJob?.cancel()
-            panelStatusJob = serviceScope.launch {
-                try {
-                    job.await()
-                } catch (ce: CancellationException) {
-                    if (!isActive) throw ce
-                } catch (_: Throwable) {
-                    // Ignore transient OCR error on status badge; fallback happens at send time.
-                }
-                if (currentView === root) {
-                    refreshAll()
-                }
-            }
-        }
-
-        for ((idx, pair) in modeOptions.withIndex()) {
-            val (mode, label) = pair
-            val seg = TextView(this).apply {
-                text = label
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                typeface = Typeface.DEFAULT_BOLD
-                gravity = Gravity.CENTER
-                maxLines = 1
-                ellipsize = TextUtils.TruncateAt.END
-                setPadding(dp(6), dp(6), dp(6), dp(6))
-                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                    if (idx > 0) marginStart = dp(6)
-                }
-                setOnClickListener {
-                    if (recognitionMode == mode) return@setOnClickListener
-                    hideKeyboard()
-                    openDropdown = null
-                    recognitionMode = mode
-                    settingsStore.saveRecognitionMode(mode)
-                    if (mode.usesLocalOcr) {
-                        observePendingOcrIfNeeded()
-                    }
-                    refreshAll()
-                }
-            }
-            modeSegmentViews += mode to seg
-            modeSegmentedRow.addView(seg)
-        }
-        modeSection.addView(modeSegmentedRow)
-        modeSection.addView(modeHintTv)
-        root.addView(modeSection)
-        root.addView(dropdownRow)
+        body.addView(dropdownCard)
 
         fun populateDropdownMenu(kind: String?) {
             if (kind == null) {
-                dropdownScrim.visibility = View.GONE
+                dropdownCard.visibility = View.GONE
                 return
             }
             dropdownCard.removeAllViews()
@@ -1438,7 +1302,7 @@ class FloatingAssistantService : Service() {
                 }
             }
 
-            // 2-column compact grid inside dropdown popup
+            // 2-column compact grid inside inline dropdown picker
             var rowLayout: LinearLayout? = null
             for ((index, item) in items.withIndex()) {
                 val (optId, optLabel, isSelected) = item
@@ -1492,103 +1356,14 @@ class FloatingAssistantService : Service() {
                     )
                 }
             }
-            dropdownScrim.visibility = View.VISIBLE
+            dropdownCard.visibility = View.VISIBLE
         }
 
-        refreshAll = {
-            val ocrChars = lastOcrTranscript.trim().length
-            when {
-                !recognitionMode.usesLocalOcr -> {
-                    statusTv.text = "不用 OCR"
-                    statusTv.setTextColor(palette.textMuted)
-                }
-                lastOcrCompleted && ocrChars > 0 -> {
-                    statusTv.text = "OCR 就绪 · ${ocrChars}字"
-                    statusTv.setTextColor(palette.successFg)
-                }
-                lastOcrCompleted -> {
-                    statusTv.text = "OCR 无文字"
-                    statusTv.setTextColor(palette.warnFg)
-                }
-                else -> {
-                    statusTv.text = "OCR 整理中…"
-                    statusTv.setTextColor(palette.warnFg)
-                }
-            }
-
-            for ((mode, segView) in modeSegmentViews) {
-                val selected = mode == recognitionMode
-                segView.background = if (selected) {
-                    roundedBg(palette.chipSelectedBg, dp(9).toFloat())
-                } else {
-                    roundedBg(palette.panelBg, dp(9).toFloat(), palette.chipUnselectedBorder)
-                }
-                segView.setTextColor(if (selected) palette.chipSelectedFg else palette.textSecondary)
-            }
-            val modeSummary = recognitionMode.describePreSend(
-                frameCount = lastFrames.size,
-                ocrCompleted = lastOcrCompleted,
-                ocrCharCount = ocrChars,
-            )
-            modeHintTv.text = modeSummary.hintText
-            modeHintTv.setTextColor(if (modeSummary.isWarningHint) palette.warnFg else palette.textSecondary)
-            sendBtn.text = modeSummary.sendButtonLabel
-
-            val activeRel = ChatPresets.relationById(relationId)
-            val activeGoal = ChatPresets.goalById(goalId)
-            relationValueTv.text = activeRel.label
-            goalValueTv.text = activeGoal.label
-            styleTriggerBox(
-                relationTrigger,
-                relationArrowTv,
-                active = openDropdown == "relation",
-                hasNonDefault = activeRel.id != ChatPresets.defaultRelationId,
-            )
-            styleTriggerBox(
-                goalTrigger,
-                goalArrowTv,
-                active = openDropdown == "goal",
-                hasNonDefault = activeGoal.id != ChatPresets.defaultGoalId,
-            )
-
-            val selectedSet = styles.toSet()
-            for ((id, tv) in styleChips) {
-                applyChipStyle(tv, id in selectedSet)
-            }
-            clearStylesBtn.visibility = if (styles.isNotEmpty()) View.VISIBLE else View.GONE
-            resetStylesBtn.visibility = if (styles != ChatPresets.defaultReplyStyleIds) View.VISIBLE else View.GONE
-
-            for ((n, tv) in countChips) {
-                applyChipStyle(tv, n == perStyle)
-            }
-
-            if (persona.isBlank()) {
-                personaRow.visibility = View.GONE
-            } else {
-                personaRow.visibility = View.VISIBLE
-                personaTv.text = "偏好：$persona"
-                personaTv.setTextColor(palette.textSecondary)
-                clearPersonaBtn.visibility = View.VISIBLE
-            }
-            populateDropdownMenu(openDropdown)
-        }
-
-        relationTrigger.setOnClickListener {
-            hideKeyboard()
-            openDropdown = if (openDropdown == "relation") null else "relation"
-            refreshAll()
-        }
-        goalTrigger.setOnClickListener {
-            hideKeyboard()
-            openDropdown = if (openDropdown == "goal") null else "goal"
-            refreshAll()
-        }
-
-        // Tone header row
+        // 4d. Tone header row + chip flow
         val styleHeader = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(2), 0, dp(6))
+            setPadding(0, dp(10), 0, dp(6))
         }
         val styleLabel = TextView(this).apply {
             text = "表达语气（可多选，不选由 AI 挑）"
@@ -1648,7 +1423,7 @@ class FloatingAssistantService : Service() {
         }
         body.addView(styleFlow)
 
-        // Compact single-line count selector
+        // 4e. Compact single-line count selector
         val countRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -1675,7 +1450,7 @@ class FloatingAssistantService : Service() {
         }
         body.addView(countRow)
 
-        // Optional persona summary row (only shown when non-empty)
+        // 4f. Optional persona summary row (only shown when non-empty)
         personaRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -1686,7 +1461,7 @@ class FloatingAssistantService : Service() {
             maxLines = 2
             ellipsize = TextUtils.TruncateAt.END
             setPadding(dp(10), dp(7), dp(10), dp(7))
-            background = roundedBg(palette.cardBg, dp(10).toFloat(), palette.cardBorder)
+            background = roundedBg(palette.panelBg, dp(10).toFloat(), palette.cardBorder)
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
         clearPersonaBtn = makePillButton("清除", palette.dangerBtnBg, palette.dangerBtnFg) {
@@ -1706,38 +1481,11 @@ class FloatingAssistantService : Service() {
         body.addView(personaRow)
 
         scroll.addView(body)
-        formWrap.addView(scroll)
+        settingsBodyWrap.addView(scroll)
+        settingsCard.addView(settingsBodyWrap)
+        root.addView(settingsCard)
 
-        // Extra instruction input
-        extraInput = EditText(this).apply {
-            hint = "本次额外要求（可选），如：约明天下午 3 点"
-            setHintTextColor(palette.textHint)
-            setTextColor(palette.textPrimary)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            inputType = InputType.TYPE_CLASS_TEXT
-            setPadding(dp(10), dp(8), dp(10), dp(8))
-            background = roundedBg(palette.cardBg, dp(10).toFloat(), palette.cardBorder)
-            setText(draftExtraInstruction)
-            setSelection(text.length)
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply {
-                topMargin = dp(8)
-            }
-            addTextChangedListener(
-                object : TextWatcher {
-                    override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
-                    override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
-                    override fun afterTextChanged(s: Editable?) {
-                        draftExtraInstruction = s?.toString().orEmpty()
-                    }
-                },
-            )
-        }
-        formWrap.addView(extraInput)
-
-        // Bottom actions
+        // 5. Bottom actions
         val actions = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.END or Gravity.CENTER_VERTICAL
@@ -1750,7 +1498,7 @@ class FloatingAssistantService : Service() {
         }
         val leftBtn = if (fromResult && lastResult != null) {
             makePillButton("返回结果", palette.neutralBtnBg, palette.neutralBtnFg) {
-                showResultSheet(lastResult!!, lastFrames.size, lastResultHeaderTag)
+                showResultSheet(lastResult!!, lastFrames.size)
             }
         } else {
             makePillButton("放弃", palette.dangerBtnBg, palette.dangerBtnFg) {
@@ -1759,7 +1507,9 @@ class FloatingAssistantService : Service() {
             }
         }
         val collapseBtn = makePillButton("收起", palette.neutralBtnBg, palette.neutralBtnFg) {
-            collapseTo("屏语·待发送") { showPreSendPanel(fromResult) }
+            collapseTo("屏语·待发送") {
+                showPreSendPanel(fromResult = fromResult, expandSettingsInitially = settingsExpanded)
+            }
         }
         sendBtn = makePillButton("发送分析", palette.accent, Color.WHITE) {
             analyzeCachedFrames(
@@ -1772,43 +1522,80 @@ class FloatingAssistantService : Service() {
         actions.addView(collapseBtn)
         actions.addView(space(dp(6)))
         actions.addView(sendBtn)
-        formWrap.addView(actions)
+        root.addView(actions)
 
-        // Dropdown popup overlay layer inside contentFrame
-        dropdownScrim = FrameLayout(this).apply {
-            visibility = View.GONE
-            background = roundedBg(palette.scrimColor, dp(12).toFloat())
-            layoutParams = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT,
+        refreshAll = {
+            sendBtn.text = "发送分析 (${lastFrames.size}图)"
+
+            settingsSummaryTv.text = ChatPresets.formatPreSendSettingsSummary(
+                relationId = relationId,
+                goalId = goalId,
+                selectedStyleIds = styles,
+                repliesPerStyle = perStyle,
+                personaHint = persona,
             )
-            setOnClickListener {
-                openDropdown = null
-                refreshAll()
-            }
-        }
-        dropdownCard = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(10), dp(10), dp(10), dp(10))
-            background = roundedBg(palette.dropdownPopupBg, dp(14).toFloat(), palette.panelBorder)
-            elevation = dp(8).toFloat()
-            layoutParams = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.TOP,
-            ).apply {
-                setMargins(dp(2), dp(2), dp(2), dp(2))
-            }
-            setOnClickListener { /* consume click so scrim doesn't close prematurely */ }
-        }
-        dropdownScrim.addView(dropdownCard)
+            settingsToggleTv.text = if (settingsExpanded) "收起 ▴" else "展开 ▾"
+            settingsBodyWrap.visibility = if (settingsExpanded) View.VISIBLE else View.GONE
 
-        contentFrame.addView(formWrap)
-        contentFrame.addView(dropdownScrim)
-        root.addView(contentFrame)
+            val activeRel = ChatPresets.relationById(relationId)
+            val activeGoal = ChatPresets.goalById(goalId)
+            relationValueTv.text = activeRel.label
+            goalValueTv.text = activeGoal.label
+            styleTriggerBox(
+                relationTrigger,
+                relationArrowTv,
+                active = openDropdown == "relation",
+                hasNonDefault = activeRel.id != ChatPresets.defaultRelationId,
+            )
+            styleTriggerBox(
+                goalTrigger,
+                goalArrowTv,
+                active = openDropdown == "goal",
+                hasNonDefault = activeGoal.id != ChatPresets.defaultGoalId,
+            )
+
+            val selectedSet = styles.toSet()
+            for ((id, tv) in styleChips) {
+                applyChipStyle(tv, id in selectedSet)
+            }
+            clearStylesBtn.visibility = if (styles.isNotEmpty()) View.VISIBLE else View.GONE
+            resetStylesBtn.visibility = if (styles != ChatPresets.defaultReplyStyleIds) View.VISIBLE else View.GONE
+
+            for ((n, tv) in countChips) {
+                applyChipStyle(tv, n == perStyle)
+            }
+
+            if (persona.isBlank()) {
+                personaRow.visibility = View.GONE
+            } else {
+                personaRow.visibility = View.VISIBLE
+                personaTv.text = "偏好：$persona"
+                personaTv.setTextColor(palette.textSecondary)
+                clearPersonaBtn.visibility = View.VISIBLE
+            }
+            populateDropdownMenu(if (settingsExpanded) openDropdown else null)
+        }
+
+        settingsHeader.setOnClickListener {
+            hideKeyboard()
+            settingsExpanded = !settingsExpanded
+            if (!settingsExpanded) {
+                openDropdown = null
+            }
+            refreshAll()
+        }
+        relationTrigger.setOnClickListener {
+            hideKeyboard()
+            openDropdown = if (openDropdown == "relation") null else "relation"
+            refreshAll()
+        }
+        goalTrigger.setOnClickListener {
+            hideKeyboard()
+            openDropdown = if (openDropdown == "goal") null else "goal"
+            refreshAll()
+        }
 
         refreshAll()
-        observePendingOcrIfNeeded()
 
         val params = baseOverlayParams(focusable = true).apply {
             width = (screenW * 0.92f).toInt()
@@ -1819,9 +1606,9 @@ class FloatingAssistantService : Service() {
         addOverlay(root, params)
     }
 
-    private fun showResultSheet(result: ChatAnalysisResult, frameCount: Int, modeTag: String = "") {
+    private fun showResultSheet(result: ChatAnalysisResult, frameCount: Int) {
         removeOverlay()
-        activeOverlayRebuilder = { showResultSheet(result, frameCount, modeTag) }
+        activeOverlayRebuilder = { showResultSheet(result, frameCount) }
         val palette = OverlayTheme.resolve(this)
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -1836,8 +1623,7 @@ class FloatingAssistantService : Service() {
             gravity = Gravity.CENTER_VERTICAL
         }
         val title = TextView(this).apply {
-            val tagSuffix = if (modeTag.isNotBlank()) " · $modeTag" else ""
-            text = "总结 · $frameCount 屏$tagSuffix"
+            text = "总结 · $frameCount 屏"
             setTextColor(palette.textPrimary)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
             typeface = Typeface.DEFAULT_BOLD
@@ -1847,7 +1633,7 @@ class FloatingAssistantService : Service() {
         }
         val archiveId = lastArchiveRecordId
         val collapseBtn = makePillButton("收起", palette.neutralBtnBg, palette.neutralBtnFg) {
-            collapseTo("屏语·结果") { showResultSheet(result, frameCount, modeTag) }
+            collapseTo("屏语·结果") { showResultSheet(result, frameCount) }
         }
         val closeBtn = makePillButton("清空", palette.dangerBtnBg, palette.dangerBtnFg) {
             clearMemoryFrames()
@@ -2041,7 +1827,7 @@ class FloatingAssistantService : Service() {
         }
         quickRow.addView(
             makePillButton("换设定", palette.accent, Color.WHITE) {
-                showPreSendPanel(fromResult = true)
+                showPreSendPanel(fromResult = true, expandSettingsInitially = true)
             },
         )
         for (pair in ChatPresets.quickRefineOptions) {
@@ -2284,8 +2070,6 @@ class FloatingAssistantService : Service() {
     private fun removeOverlay() {
         idleDimJob?.cancel()
         idleDimJob = null
-        panelStatusJob?.cancel()
-        panelStatusJob = null
         activeOverlayRebuilder = null
         overlayScreenRect = null
         currentView?.let { runCatching { windowManager.removeView(it) } }

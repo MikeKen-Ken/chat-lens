@@ -678,35 +678,24 @@ class AiClientAndParserTest {
     }
 
     @Test
-    fun buildsHybridOcrVisionAndTextOnlyPayloadsProperly() {
+    fun buildsDirectVisionPayloadAndFailsOnEmptyFrames() = runTest {
         val client = OpenAiVisionClient()
-        val frames = listOf(CapturedFrame(1, 0L, "AAAA", 1080, 2400))
-
-        // 1. OCR + Vision: sends both OCR transcript and image_url, and forbids mentioning frame count in summary
-        val hybridReq = AnalysisRequest(
-            frames = frames,
-            ocrTranscript = "[右] 有新项目应该会好点吧\n[左] 美术不加不行，东西太多了",
-            recognitionMode = RecognitionMode.OCR_AND_VISION,
+        val config = AiProviderConfig(
+            baseUrl = "https://api.openai.com/v1",
+            apiKey = "sk-test",
+            model = "gpt-4.1-mini",
         )
-        val hybridPayload = client.buildRequestPayload("gpt-4.1-mini", hybridReq, ImageDetailMode.STANDARD)
-        val hybridStr = hybridPayload.toString()
-        assertTrue(hybridStr.contains("本机 OCR 去重整理后的聊天记录"))
-        assertTrue(hybridStr.contains("美术不加不行"))
-        assertTrue(hybridStr.contains("data:image/jpeg;base64,AAAA"))
-        assertTrue(hybridStr.contains("严禁在 summary 中提及"))
+        val emptyRes = client.analyze(config, AnalysisRequest(frames = emptyList()))
+        assertTrue(emptyRes.isFailure)
+        assertTrue(emptyRes.exceptionOrNull()?.message.orEmpty().contains("尚未采集到任何聊天画面"))
 
-        // 2. OCR_TEXT_ONLY with transcript: sends pure text user content (no image_url)
-        val ocrOnlyReq = hybridReq.copy(recognitionMode = RecognitionMode.OCR_TEXT_ONLY)
-        val ocrOnlyPayload = client.buildRequestPayload("deepseek-chat", ocrOnlyReq, ImageDetailMode.STANDARD)
-        val ocrOnlyStr = ocrOnlyPayload.toString()
-        assertTrue(ocrOnlyStr.contains("美术不加不行"))
-        assertFalse(ocrOnlyStr.contains("image_url"))
-        assertFalse(ocrOnlyStr.contains("data:image/jpeg"))
-
-        // 3. OCR_TEXT_ONLY with blank OCR falls back to attaching images so analysis still works
-        val emptyOcrFallbackReq = ocrOnlyReq.copy(ocrTranscript = "")
-        val fallbackPayload = client.buildRequestPayload("gpt-4.1-mini", emptyOcrFallbackReq, ImageDetailMode.STANDARD)
-        assertTrue(fallbackPayload.toString().contains("data:image/jpeg;base64,AAAA"))
+        val frames = listOf(CapturedFrame(1, 0L, "AAAA", 1080, 2400))
+        val visionReq = AnalysisRequest(frames = frames)
+        val payload = client.buildRequestPayload("gpt-4.1-mini", visionReq, ImageDetailMode.STANDARD)
+        val payloadStr = payload.toString()
+        assertTrue(payloadStr.contains("data:image/jpeg;base64,AAAA"))
+        assertTrue(payloadStr.contains("严禁在 summary 中提及"))
+        assertFalse(payloadStr.contains("本机 OCR"))
     }
 
     @Test
@@ -718,8 +707,6 @@ class AiClientAndParserTest {
         )
         val req1 = AnalysisRequest(
             frames = frames,
-            ocrTranscript = "[左] 今晚加班吗",
-            recognitionMode = RecognitionMode.OCR_AND_VISION,
             preferredStyles = ChatPresets.resolveStylePrompts(listOf("polite")),
             userInstruction = "礼貌拒绝",
         )
@@ -734,7 +721,7 @@ class AiClientAndParserTest {
         val c1 = p1["messages"]!!.jsonArray[1].jsonObject["content"]!!.jsonArray
         val c2 = p2["messages"]!!.jsonArray[1].jsonObject["content"]!!.jsonArray
 
-        // [0] = static OCR text, [1..2] = image_url frames, [3] = dynamic task instructions
+        // [0] = static context, [1..2] = image_url frames, [3] = dynamic task instructions
         assertEquals(4, c1.size)
         assertEquals("text", c1[0].jsonObject["type"]!!.jsonPrimitive.content)
         assertEquals("image_url", c1[1].jsonObject["type"]!!.jsonPrimitive.content)
@@ -748,19 +735,10 @@ class AiClientAndParserTest {
         assertFalse(c1[0].toString().contains("礼貌拒绝"))
         assertTrue(c1[3].toString().contains("礼貌拒绝"))
         assertTrue(c2[3].toString().contains("幽默一点"))
-
-        // Also holds for VISION_ONLY (no OCR)
-        val visionReq = req1.copy(ocrTranscript = "", recognitionMode = RecognitionMode.VISION_ONLY)
-        val visionContent = client.buildRequestPayload("gpt-4.1-mini", visionReq)["messages"]!!
-            .jsonArray[1].jsonObject["content"]!!.jsonArray
-        assertEquals("text", visionContent[0].jsonObject["type"]!!.jsonPrimitive.content)
-        assertEquals("image_url", visionContent[1].jsonObject["type"]!!.jsonPrimitive.content)
-        assertEquals("image_url", visionContent[2].jsonObject["type"]!!.jsonPrimitive.content)
-        assertEquals("text", visionContent[3].jsonObject["type"]!!.jsonPrimitive.content)
     }
 
     @Test
-    fun selectsHybridFollowUpStrategyAndInvalidatesOnModeOrDetailChange() {
+    fun invalidatesSessionOnImageDetailModeChange() {
         val frames = listOf(CapturedFrame(1, 0L, "IMG1", 1080, 2400))
         val initialResult = ChatAnalysisResult(
             summary = "对方问周末去不去露营",
@@ -768,45 +746,22 @@ class AiClientAndParserTest {
             rawText = """{"summary":"对方问周末去不去露营","keyPoints":[],"openQuestions":[],"replies":[{"style":"稳妥礼貌","intent":"确认","text":"我看下安排再回你"}]}""",
         )
 
-        val ocrSession = AnalysisSession.createFromInitial(
-            request = AnalysisRequest(
-                frames = frames,
-                ocrTranscript = "[左] 周末去露营吗",
-                recognitionMode = RecognitionMode.OCR_AND_VISION,
-            ),
+        val session = AnalysisSession.createFromInitial(
+            request = AnalysisRequest(frames = frames),
             imageDetailMode = ImageDetailMode.STANDARD,
             result = initialResult,
         )
-        assertEquals(FollowUpStrategy.LIGHTWEIGHT_TEXT_ONLY, ocrSession.selectFollowUpStrategy(fromSettingsEdit = false))
-        assertEquals(0, ocrSession.sentImagesCountFor(FollowUpStrategy.LIGHTWEIGHT_TEXT_ONLY))
-        assertEquals(FollowUpStrategy.MULTI_TURN_WITH_CACHE, ocrSession.selectFollowUpStrategy(fromSettingsEdit = true))
-        assertEquals(1, ocrSession.sentImagesCountFor(FollowUpStrategy.MULTI_TURN_WITH_CACHE))
-
-        assertTrue(ocrSession.canContinueWith(RecognitionMode.OCR_AND_VISION, ImageDetailMode.STANDARD))
-        assertFalse(ocrSession.canContinueWith(RecognitionMode.VISION_ONLY, ImageDetailMode.STANDARD))
-        assertFalse(ocrSession.canContinueWith(RecognitionMode.OCR_AND_VISION, ImageDetailMode.HIGH))
-
-        val visionOnlySession = AnalysisSession.createFromInitial(
-            request = AnalysisRequest(
-                frames = frames,
-                ocrTranscript = "",
-                recognitionMode = RecognitionMode.VISION_ONLY,
-            ),
-            imageDetailMode = ImageDetailMode.HIGH,
-            result = initialResult,
-        )
-        assertEquals(FollowUpStrategy.MULTI_TURN_WITH_CACHE, visionOnlySession.selectFollowUpStrategy(fromSettingsEdit = false))
-        assertEquals(1, visionOnlySession.sentImagesCountFor(FollowUpStrategy.MULTI_TURN_WITH_CACHE))
+        assertEquals(1, session.sentImagesCount())
+        assertTrue(session.canContinueWith(ImageDetailMode.STANDARD))
+        assertFalse(session.canContinueWith(ImageDetailMode.HIGH))
     }
 
     @Test
-    fun buildsLightweightAndCachedMultiTurnPayloadsAndCapsHistory() {
+    fun buildsCachedMultiTurnPayloadsAndCapsHistory() {
         val client = OpenAiVisionClient()
         val frames = listOf(CapturedFrame(1, 0L, "IMG1", 1080, 2400))
         val initReq = AnalysisRequest(
             frames = frames,
-            ocrTranscript = "[左] 昨晚又熬夜了\n[右] 是啊",
-            recognitionMode = RecognitionMode.OCR_AND_VISION,
             preferredStyles = ChatPresets.resolveStylePrompts(listOf("polite")),
         )
         val initResult = ChatAnalysisResult(
@@ -817,7 +772,10 @@ class AiClientAndParserTest {
         )
         var session = AnalysisSession.createFromInitial(initReq, ImageDetailMode.STANDARD, initResult)
 
-        // 1. Lightweight follow-up with "更幽默": zero images, carries OCR + summary + Turn 1 replies, injects playbook & temp 0.85
+        val turn1Payload = client.buildRequestPayload("gpt-4.1-mini", initReq, ImageDetailMode.STANDARD)
+        val turn1Messages = turn1Payload["messages"]!!.jsonArray
+
+        // 1. Quick-refine ("更幽默"): preserves byte-identical Turn-1 system & user (with image) & assistant, injects playbook & temp 0.85
         val humorousInstr = ChatPresets.quickRefineOptions.first { it.first == "更幽默" }.second
         val followUpHumorous = FollowUpRequest(
             instruction = humorousInstr,
@@ -825,46 +783,25 @@ class AiClientAndParserTest {
             fromSettingsEdit = false,
         )
         val humorousPrompt = PromptBuilder.buildFollowUpUserPrompt(followUpHumorous, alreadyHasHumorousPlaybook = false)
-        val lightweightPayload = client.buildFollowUpPayload(
+        val cachedHumorousPayload = client.buildFollowUpPayload(
             model = "gpt-4.1-mini",
             session = session,
             followUp = followUpHumorous,
-            strategy = FollowUpStrategy.LIGHTWEIGHT_TEXT_ONLY,
             followUpUserPrompt = humorousPrompt,
         )
-        val lightStr = lightweightPayload.toString()
-        assertFalse(lightStr.contains("image_url"))
-        assertFalse(lightStr.contains("data:image/jpeg"))
-        assertTrue(lightStr.contains("昨晚又熬夜了"))
-        assertTrue(lightStr.contains("对方说起昨晚熬夜"))
-        assertTrue(lightStr.contains("今天早点休息呀"))
-        assertTrue(lightStr.contains("「机智幽默」专属临场接话心法"))
-        assertTrue(lightStr.contains("\"temperature\":0.85"))
+        val humorousStr = cachedHumorousPayload.toString()
+        assertTrue(humorousStr.contains("data:image/jpeg;base64,IMG1"))
+        assertTrue(humorousStr.contains("「机智幽默」专属临场接话心法"))
+        assertTrue(humorousStr.contains("\"temperature\":0.85"))
 
-        val lightMsgs = lightweightPayload["messages"]!!.jsonArray
-        assertEquals("system", lightMsgs[0].jsonObject["role"]!!.jsonPrimitive.content)
-        assertEquals("user", lightMsgs[1].jsonObject["role"]!!.jsonPrimitive.content)
-        assertEquals("assistant", lightMsgs[2].jsonObject["role"]!!.jsonPrimitive.content)
-        assertEquals("user", lightMsgs[3].jsonObject["role"]!!.jsonPrimitive.content)
-        assertEquals(4, lightMsgs.size)
+        val cachedMsgs1 = cachedHumorousPayload["messages"]!!.jsonArray
+        assertEquals(turn1Messages[0].toString(), cachedMsgs1[0].toString())
+        assertEquals(turn1Messages[1].toString(), cachedMsgs1[1].toString())
+        assertEquals("assistant", cachedMsgs1[2].jsonObject["role"]!!.jsonPrimitive.content)
+        assertEquals(initResult.rawText, cachedMsgs1[2].jsonObject["content"]!!.jsonPrimitive.content)
+        assertEquals(humorousPrompt, cachedMsgs1[3].jsonObject["content"]!!.jsonPrimitive.content)
 
-        // Record 4 lightweight turns and verify history is capped at MAX_LIGHTWEIGHT_TURNS (3)
-        repeat(4) { idx ->
-            session = session.recordFollowUp(
-                strategy = FollowUpStrategy.LIGHTWEIGHT_TEXT_ONLY,
-                userPrompt = "要求-$idx",
-                rawAssistantText = """{"replies":[{"style":"机智幽默","intent":"接梗","text":"第$idx 版幽默回复"}]}""",
-                mergedResult = initResult.copy(replies = listOf(ReplySuggestion("机智幽默", "接梗", "第$idx 版幽默回复"))),
-            )
-        }
-        assertEquals(AnalysisSession.MAX_LIGHTWEIGHT_TURNS, session.lightweightTurns.size)
-        assertEquals("要求-1", session.lightweightTurns.first().userText)
-        assertEquals("要求-3", session.lightweightTurns.last().userText)
-
-        // 2. Cached multi-turn payload preserves byte-identical Turn-1 system & user (with image) & assistant
-        val turn1Payload = client.buildRequestPayload("gpt-4.1-mini", initReq, ImageDetailMode.STANDARD)
-        val turn1Messages = turn1Payload["messages"]!!.jsonArray
-
+        // 2. Settings edit follow-up also preserves Turn-1 prefix for KV cache reuse
         val settingsFollowUp = FollowUpRequest(
             instruction = "改约明天下午",
             relationHint = ChatPresets.relationById("friend").promptDesc,
@@ -872,44 +809,23 @@ class AiClientAndParserTest {
             fromSettingsEdit = true,
         )
         val settingsPrompt = PromptBuilder.buildFollowUpUserPrompt(settingsFollowUp, alreadyHasHumorousPlaybook = false)
-        val cachedPayload = client.buildFollowUpPayload(
+        val cachedSettingsPayload = client.buildFollowUpPayload(
             model = "gpt-4.1-mini",
             session = session,
             followUp = settingsFollowUp,
-            strategy = FollowUpStrategy.MULTI_TURN_WITH_CACHE,
             followUpUserPrompt = settingsPrompt,
         )
-        val cachedMsgs = cachedPayload["messages"]!!.jsonArray
-        assertEquals(turn1Messages[0].toString(), cachedMsgs[0].toString())
-        assertEquals(turn1Messages[1].toString(), cachedMsgs[1].toString())
-        assertEquals("assistant", cachedMsgs[2].jsonObject["role"]!!.jsonPrimitive.content)
-        assertEquals(initResult.rawText, cachedMsgs[2].jsonObject["content"]!!.jsonPrimitive.content)
-        assertEquals(settingsPrompt, cachedMsgs[3].jsonObject["content"]!!.jsonPrimitive.content)
-
-        // Recording a settings edit resets lightweight base and clears lightweight turns
-        val updatedReq = initReq.copy(relationHint = settingsFollowUp.relationHint)
-        val updatedRes = initResult.copy(
-            summary = "已按新设定重新整理",
-            replies = listOf(ReplySuggestion("自然随和", "约定时间", "明天下午三点见")),
-        )
-        session = session.recordFollowUp(
-            strategy = FollowUpStrategy.MULTI_TURN_WITH_CACHE,
-            userPrompt = settingsPrompt,
-            rawAssistantText = """{"summary":"已按新设定重新整理","keyPoints":[],"openQuestions":[],"replies":[{"style":"自然随和","intent":"约定时间","text":"明天下午三点见"}]}""",
-            mergedResult = updatedRes,
-            updatedSettingsRequest = updatedReq,
-        )
-        assertTrue(session.lightweightTurns.isEmpty())
-        assertEquals(updatedReq, session.lightweightBaseRequest)
-        assertEquals(updatedRes, session.lightweightBaseResult)
+        val cachedMsgs2 = cachedSettingsPayload["messages"]!!.jsonArray
+        assertEquals(turn1Messages[0].toString(), cachedMsgs2[0].toString())
+        assertEquals(turn1Messages[1].toString(), cachedMsgs2[1].toString())
+        assertEquals(settingsPrompt, cachedMsgs2[3].jsonObject["content"]!!.jsonPrimitive.content)
 
         // Cap cachedMultiTurns at MAX_CACHED_MULTI_TURNS (2)
         repeat(3) { idx ->
             session = session.recordFollowUp(
-                strategy = FollowUpStrategy.MULTI_TURN_WITH_CACHE,
                 userPrompt = "续聊-$idx",
                 rawAssistantText = "raw-$idx",
-                mergedResult = updatedRes,
+                mergedResult = initResult.copy(replies = listOf(ReplySuggestion("自然随和", "约定时间", "回复-$idx"))),
             )
         }
         assertEquals(AnalysisSession.MAX_CACHED_MULTI_TURNS, session.cachedMultiTurns.size)
@@ -942,7 +858,7 @@ class AiClientAndParserTest {
     @Test
     fun executesEndToEndMultiTurnFollowUpAndTempFallbackWithMockWebServer() = runTest {
         val server = MockWebServer()
-        // Turn 1: initial vision + OCR
+        // Turn 1: initial vision
         server.enqueue(
             MockResponse()
                 .setResponseCode(200)
@@ -951,7 +867,7 @@ class AiClientAndParserTest {
                     """{"choices":[{"message":{"content":"{\"summary\":\"对方问晚上吃什么\",\"keyPoints\":[\"晚饭未定\"],\"openQuestions\":[],\"replies\":[{\"style\":\"自然随和\",\"intent\":\"随口提议\",\"text\":\"要不去吃火锅\"}]}"}}]}""",
                 ),
         )
-        // Turn 2: lightweight follow-up ("更幽默")
+        // Turn 2: cached multi-turn follow-up ("更幽默")
         server.enqueue(
             MockResponse()
                 .setResponseCode(200)
@@ -985,8 +901,6 @@ class AiClientAndParserTest {
             )
             val initReq = AnalysisRequest(
                 frames = listOf(CapturedFrame(1, 0L, "AAAA", 1080, 2400)),
-                ocrTranscript = "[左] 晚上吃什么呀",
-                recognitionMode = RecognitionMode.OCR_AND_VISION,
             )
 
             val turn1Res = client.analyze(config, initReq).getOrThrow()
@@ -1000,14 +914,12 @@ class AiClientAndParserTest {
                 fromSettingsEdit = false,
             )
             val turn2Outcome = client.analyzeFollowUp(config, session1, humorousFollowUp).getOrThrow()
-            assertEquals(FollowUpStrategy.LIGHTWEIGHT_TEXT_ONLY, turn2Outcome.strategy)
-            assertEquals(0, turn2Outcome.sentImagesCount)
+            assertEquals(1, turn2Outcome.sentImagesCount)
             assertEquals("对方问晚上吃什么", turn2Outcome.result.summary)
             assertEquals("减肥最怕突击断粮，今晚火锅算温和过渡", turn2Outcome.result.replies.first().text)
 
             val req2Body = server.takeRequest().body.readUtf8()
-            assertFalse(req2Body.contains("data:image/jpeg"))
-            assertFalse(req2Body.contains("image_url"))
+            assertTrue(req2Body.contains("data:image/jpeg;base64,AAAA"))
             assertTrue(req2Body.contains("要不去吃火锅"))
 
             // Round 3: asks to shorten Round 2's reply -> sees Round 2 reply & handles temp 400 fallback
@@ -1031,185 +943,16 @@ class AiClientAndParserTest {
     }
 
     @Test
-    fun ignoresResidualOcrTranscriptStrictlyWhenVisionOnlySelected() {
-        val client = OpenAiVisionClient()
-        val frames = listOf(
-            CapturedFrame(1, 0L, "IMG_ONLY_1", 1080, 2400),
-            CapturedFrame(2, 500L, "IMG_ONLY_2", 1080, 2400),
-        )
-        val req = AnalysisRequest(
-            frames = frames,
-            ocrTranscript = "[左] 这是上一次缓存的OCR文字不应被发送",
-            recognitionMode = RecognitionMode.VISION_ONLY,
-        )
-
-        assertEquals("", req.effectiveOcrTranscript())
-        assertFalse(req.hasEffectiveOcr())
-        assertTrue(req.shouldAttachImages())
-        assertEquals(2, req.sentImagesCount())
-
-        val payloadStr = client.buildRequestPayload("gpt-4.1-mini", req, ImageDetailMode.STANDARD).toString()
-        assertFalse(payloadStr.contains("不应被发送"))
-        assertFalse(payloadStr.contains("本机 OCR 去重整理后的聊天记录"))
-        assertTrue(payloadStr.contains("data:image/jpeg;base64,IMG_ONLY_1"))
-        assertTrue(payloadStr.contains("data:image/jpeg;base64,IMG_ONLY_2"))
-
-        val session = AnalysisSession.createFromInitial(
-            request = req,
-            imageDetailMode = ImageDetailMode.STANDARD,
-            result = ChatAnalysisResult(summary = "仅识图结果", rawText = "{}"),
-        )
-        assertEquals(
-            FollowUpStrategy.MULTI_TURN_WITH_CACHE,
-            session.selectFollowUpStrategy(fromSettingsEdit = false),
-        )
-        assertEquals(2, session.sentImagesCountFor(FollowUpStrategy.MULTI_TURN_WITH_CACHE))
-    }
-
-    @Test
-    fun sendsZeroImagesForOcrTextOnlyWhenTranscriptPresentAndFallsBackWhenBlank() {
-        val frames = listOf(
-            CapturedFrame(1, 0L, "IMG1", 1080, 2400),
-            CapturedFrame(2, 400L, "IMG2", 1080, 2400),
-        )
-        val withOcr = AnalysisRequest(
-            frames = frames,
-            ocrTranscript = "[左] 周五见",
-            recognitionMode = RecognitionMode.OCR_TEXT_ONLY,
-        )
-        assertTrue(withOcr.hasEffectiveOcr())
-        assertFalse(withOcr.shouldAttachImages())
-        assertEquals(0, withOcr.sentImagesCount())
-
-        val withoutOcr = withOcr.copy(ocrTranscript = "   ")
-        assertFalse(withoutOcr.hasEffectiveOcr())
-        assertTrue(withoutOcr.shouldAttachImages())
-        assertEquals(2, withoutOcr.sentImagesCount())
-    }
-
-    @Test
-    fun formatsPreSendModeSummariesAndResultHeaderTagsAcrossAllStates() {
-        // OCR_TEXT_ONLY
-        val ocrOnlyPending = RecognitionMode.OCR_TEXT_ONLY.describePreSend(
-            frameCount = 3,
-            ocrCompleted = false,
-            ocrCharCount = 0,
-        )
-        assertFalse(ocrOnlyPending.isWarningHint)
-        assertEquals("仅发 OCR", ocrOnlyPending.sendButtonLabel)
-        assertTrue(ocrOnlyPending.hintText.contains("正在提字"))
-
-        val ocrOnlyReady = RecognitionMode.OCR_TEXT_ONLY.describePreSend(
-            frameCount = 3,
-            ocrCompleted = true,
-            ocrCharCount = 128,
-        )
-        assertFalse(ocrOnlyReady.isWarningHint)
-        assertEquals("仅发 OCR", ocrOnlyReady.sendButtonLabel)
-        assertTrue(ocrOnlyReady.hintText.contains("约 128 字"))
-
-        val ocrOnlyEmpty = RecognitionMode.OCR_TEXT_ONLY.describePreSend(
-            frameCount = 3,
-            ocrCompleted = true,
-            ocrCharCount = 0,
-        )
-        assertTrue(ocrOnlyEmpty.isWarningHint)
-        assertEquals("发送(3图)", ocrOnlyEmpty.sendButtonLabel)
-        assertTrue(ocrOnlyEmpty.hintText.contains("自动改发 3 屏原图"))
-
-        // OCR_AND_VISION
-        val hybridPending = RecognitionMode.OCR_AND_VISION.describePreSend(
-            frameCount = 4,
-            ocrCompleted = false,
-            ocrCharCount = 0,
-        )
-        assertFalse(hybridPending.isWarningHint)
-        assertEquals("发OCR+4图", hybridPending.sendButtonLabel)
-        assertTrue(hybridPending.hintText.contains("正在提字"))
-
-        val hybridReady = RecognitionMode.OCR_AND_VISION.describePreSend(
-            frameCount = 4,
-            ocrCompleted = true,
-            ocrCharCount = 86,
-        )
-        assertFalse(hybridReady.isWarningHint)
-        assertEquals("发OCR+4图", hybridReady.sendButtonLabel)
-        assertTrue(hybridReady.hintText.contains("约 86 字"))
-
-        val hybridEmpty = RecognitionMode.OCR_AND_VISION.describePreSend(
-            frameCount = 4,
-            ocrCompleted = true,
-            ocrCharCount = 0,
-        )
-        assertFalse(hybridEmpty.isWarningHint)
-        assertEquals("发OCR+4图", hybridEmpty.sendButtonLabel)
-        assertTrue(hybridEmpty.hintText.contains("未识别到文字"))
-
-        // VISION_ONLY
-        val visionOnly = RecognitionMode.VISION_ONLY.describePreSend(
-            frameCount = 5,
-            ocrCompleted = false,
-            ocrCharCount = 99,
-        )
-        assertFalse(visionOnly.isWarningHint)
-        assertEquals("发全部5图", visionOnly.sendButtonLabel)
-        assertTrue(visionOnly.hintText.contains("直接发送全部 5 屏原图"))
-
-        // Result header tags
-        assertEquals(
-            "仅OCR",
-            RecognitionMode.resultHeaderTag(RecognitionMode.OCR_TEXT_ONLY, hasEffectiveOcr = true, sentImagesCount = 0),
-        )
-        assertEquals(
-            "OCR+图",
-            RecognitionMode.resultHeaderTag(RecognitionMode.OCR_AND_VISION, hasEffectiveOcr = true, sentImagesCount = 3),
-        )
-        assertEquals(
-            "识图",
-            RecognitionMode.resultHeaderTag(RecognitionMode.VISION_ONLY, hasEffectiveOcr = false, sentImagesCount = 3),
-        )
-        assertEquals(
-            "",
-            RecognitionMode.resultHeaderTag(RecognitionMode.VISION_ONLY, hasEffectiveOcr = false, sentImagesCount = 0),
-        )
-    }
-
-    @Test
-    fun injectsLatestSessionFocusRuleAcrossAllModesAndPreservesPrefixCaching() {
-        val modes = listOf(
-            true to true,
-            true to false,
-            false to true,
-        )
-        for ((hasOcr, sendsImages) in modes) {
-            val sysPrompt = PromptBuilder.buildSystemPrompt(
-                replyCount = 4,
-                hasOcrTranscript = hasOcr,
-                sendsImages = sendsImages,
-            )
-            assertTrue(sysPrompt.contains("聚焦最新一段对话"))
-            assertTrue(sysPrompt.contains("只分析最下方最新这段对话"))
-            assertTrue(sysPrompt.contains("严禁把上方无关的旧对话硬拼或整合"))
-        }
-
-        val refineSysPrompt = PromptBuilder.buildLightweightRefineSystemPrompt()
-        assertTrue(refineSysPrompt.contains("只针对最新这段对话重写回复"))
+    fun injectsLatestSessionFocusRuleAndPreservesPrefixCaching() {
+        val sysPrompt = PromptBuilder.buildSystemPrompt(replyCount = 4)
+        assertTrue(sysPrompt.contains("聚焦最新一段对话"))
+        assertTrue(sysPrompt.contains("只分析最下方最新这段对话"))
+        assertTrue(sysPrompt.contains("严禁把上方无关的旧对话硬拼或整合"))
 
         val client = OpenAiVisionClient()
         val frames = listOf(CapturedFrame(1, 0L, "IMG_SEG", 1080, 2400))
-        val segmentedOcr = """
-            【较早的历史对话（时间间隔较久，默认忽略；仅当下方最新消息明确回指或延续其中事项时才参考）】
-            [系统] 昨天 15:00
-            [左] 报销单发你了
-
-            【当前最新对话（请默认只针对此段做总结、提取要点并生成回复）】
-            [系统] 19:30
-            [左] 今晚一起吃火锅吗
-        """.trimIndent()
         val req1 = AnalysisRequest(
             frames = frames,
-            ocrTranscript = segmentedOcr,
-            recognitionMode = RecognitionMode.OCR_AND_VISION,
             userInstruction = "语气轻松点",
         )
         val req2 = req1.copy(userInstruction = "礼貌婉拒")
@@ -1217,7 +960,50 @@ class AiClientAndParserTest {
         val c2 = client.buildRequestPayload("gpt-4.1-mini", req2)["messages"]!!.jsonArray[1].jsonObject["content"]!!.jsonArray
         assertEquals(c1[0].toString(), c2[0].toString())
         assertEquals(c1[1].toString(), c2[1].toString())
-        assertTrue(c1[0].toString().contains("【较早的历史对话"))
-        assertTrue(c1[0].toString().contains("【当前最新对话"))
+    }
+
+    @Test
+    fun formatsCompactPreSendSettingsSummary() {
+        assertEquals(
+            "机智幽默 · 4条",
+            ChatPresets.formatPreSendSettingsSummary(
+                relationId = "auto",
+                goalId = "auto",
+                selectedStyleIds = listOf("humorous"),
+                repliesPerStyle = 4,
+                personaHint = "",
+            ),
+        )
+
+        val emptyStylesSummary = ChatPresets.formatPreSendSettingsSummary(
+            relationId = "auto",
+            goalId = "auto",
+            selectedStyleIds = listOf("unknown"),
+            repliesPerStyle = 4,
+            personaHint = "",
+        )
+        assertTrue(emptyStylesSummary.contains("AI自选语气"))
+
+        assertEquals(
+            "领导 · 礼貌婉拒 · 稳妥礼貌/温和委婉 · 3条 · 含偏好",
+            ChatPresets.formatPreSendSettingsSummary(
+                relationId = "boss",
+                goalId = "decline",
+                selectedStyleIds = listOf("polite", "gentle"),
+                repliesPerStyle = 3,
+                personaHint = "职场干练",
+            ),
+        )
+
+        assertEquals(
+            "机智幽默/自然随和等3种 · 5条",
+            ChatPresets.formatPreSendSettingsSummary(
+                relationId = "auto",
+                goalId = "auto",
+                selectedStyleIds = listOf("humorous", "chill", "humorous", "polite"),
+                repliesPerStyle = 9,
+                personaHint = "   ",
+            ),
+        )
     }
 }

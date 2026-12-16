@@ -69,7 +69,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.chatlens.core.ai.ImageDetailMode
-import com.chatlens.core.ai.RecognitionMode
 import com.chatlens.core.archive.AnalysisArchiveRecord
 import com.chatlens.core.capture.CaptureMode
 import kotlinx.coroutines.Dispatchers
@@ -277,7 +276,7 @@ private fun ArchiveListView(
                         color = colors.onSurface,
                     )
                     Text(
-                        text = "保存发出截图、OCR 文字与 AI 返回（上限 50 条）",
+                        text = "保存发出截图与 AI 返回（上限 50 条）",
                         style = MaterialTheme.typography.bodySmall,
                         color = colors.onSurfaceVariant,
                     )
@@ -306,7 +305,7 @@ private fun ArchiveListView(
                         color = colors.onSurface,
                     )
                     Text(
-                        text = "每次点「总结」后会自动保存在本机私有目录，方便核对发给 AI 的截图清晰度、OCR 文字与完整回复。",
+                        text = "每次点「总结」后会自动保存在本机私有目录，方便核对发给 AI 的截图清晰度与完整回复。",
                         style = MaterialTheme.typography.bodySmall,
                         color = colors.onSurfaceVariant,
                     )
@@ -396,9 +395,8 @@ private fun ArchiveListView(
                                 }
                             }
 
-                            val recModeLabel = RecognitionMode.byId(record.recognitionModeId).label
                             Text(
-                                text = "${record.providerName} · ${record.model} · $recModeLabel · 采 ${record.capturedFramesCount} 屏 / 发 ${record.sentImagesCount} 图",
+                                text = "${record.providerName} · ${record.model} · 采 ${record.capturedFramesCount} 屏 / 发 ${record.sentImagesCount} 图",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = colors.onSurfaceVariant,
                                 maxLines = 1,
@@ -616,10 +614,9 @@ private fun ArchiveDetailView(
                     } else {
                         "手动滑动"
                     }
-                    val recLabel = RecognitionMode.byId(record.recognitionModeId).label
                     val detailLabel = ImageDetailMode.byId(record.imageDetailModeId).label
                     Text(
-                        text = "$captureLabel · $recLabel · $detailLabel · 采 ${record.capturedFramesCount} 屏 · 实发 ${record.sentImagesCount} 图 · 耗时 ${String.format(Locale.US, "%.1fs", record.latencyMs / 1000f)}",
+                        text = "$captureLabel · $detailLabel · 采 ${record.capturedFramesCount} 屏 · 实发 ${record.sentImagesCount} 图 · 耗时 ${String.format(Locale.US, "%.1fs", record.latencyMs / 1000f)}",
                         style = MaterialTheme.typography.bodySmall,
                         color = colors.onSurfaceVariant,
                     )
@@ -643,13 +640,8 @@ private fun ArchiveDetailView(
                         color = colors.onSurface,
                     )
                     if (record.sentImagesCount == 0 && record.frames.isNotEmpty()) {
-                        val noImageHint = if (record.recognitionModeId == RecognitionMode.OCR_TEXT_ONLY.id) {
-                            "本次使用「仅本地 OCR」，未上传图片到 AI（此处保留原图方便对照）。"
-                        } else {
-                            "本次为二次润色续写，直接复用上下文未重传截图（此处保留原图方便对照）。"
-                        }
                         Text(
-                            text = noImageHint,
+                            text = "本次未上传图片到 AI（此处保留原图方便对照）。",
                             style = MaterialTheme.typography.bodySmall,
                             color = colors.onSurfaceVariant,
                         )
@@ -709,55 +701,7 @@ private fun ArchiveDetailView(
                 }
             }
 
-            // 3. Local OCR Transcript
-            FlatCard(contentPadding = PaddingValues(14.dp)) {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(
-                            text = "本机离线 OCR 整理文本",
-                            style = MaterialTheme.typography.labelLarge,
-                            fontWeight = FontWeight.SemiBold,
-                            color = colors.onSurface,
-                        )
-                        if (record.ocrTranscript.isNotBlank()) {
-                            TextButton(
-                                onClick = { onCopyText("OCR 文本", record.ocrTranscript) },
-                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                            ) {
-                                Text("复制 OCR", style = MaterialTheme.typography.labelMedium)
-                            }
-                        }
-                    }
-                    if (record.ocrTranscript.isBlank()) {
-                        Text(
-                            text = "未启用 OCR 或本次画面未识别到文字。",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = colors.onSurfaceVariant,
-                        )
-                    } else {
-                        SelectionContainer {
-                            Surface(
-                                color = colors.surfaceVariant.copy(alpha = 0.55f),
-                                shape = RoundedCornerShape(10.dp),
-                                modifier = Modifier.fillMaxWidth(),
-                            ) {
-                                Text(
-                                    text = record.ocrTranscript,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = colors.onSurface,
-                                    modifier = Modifier.padding(10.dp),
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-
-            // 4. AI Output / Error
+            // 3. AI Output / Error
             FlatCard(contentPadding = PaddingValues(14.dp)) {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
@@ -1163,7 +1107,7 @@ private fun ArchiveDetailView(
         AlertDialog(
             onDismissRequest = { showDeleteConfirm = false },
             title = { Text("删除该条记录？") },
-            text = { Text("将删除该条留档的截图、OCR 文本与 AI 返回记录。") },
+            text = { Text("将删除该条留档的截图与 AI 返回记录。") },
             confirmButton = {
                 TextButton(
                     onClick = {

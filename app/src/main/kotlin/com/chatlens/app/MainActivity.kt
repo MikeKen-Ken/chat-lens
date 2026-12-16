@@ -106,7 +106,6 @@ import com.chatlens.core.ai.ModelCatalogHelper
 import com.chatlens.core.ai.OpenAiVisionClient
 import com.chatlens.core.ai.ProviderPreset
 import com.chatlens.core.ai.ProviderPresets
-import com.chatlens.core.ai.RecognitionMode
 import com.chatlens.core.archive.AnalysisArchiveRecord
 import com.chatlens.core.capture.CaptureMode
 import com.chatlens.core.capture.ScrollDirection
@@ -252,7 +251,6 @@ private fun ChatLensHomeScreen(
     var repliesPerStyle by remember { mutableIntStateOf(initial.repliesPerStyle) }
     var maxFrames by remember { mutableIntStateOf(initial.maxFrames) }
     var imageDetailMode by remember { mutableStateOf(initial.imageDetailMode) }
-    var recognitionMode by remember { mutableStateOf(initial.recognitionMode) }
     var autoSaveArchive by remember { mutableStateOf(initial.autoSaveArchive) }
     var captureMode by remember { mutableStateOf(initial.captureMode) }
     var autoScrollDirection by remember { mutableStateOf(initial.autoScrollDirection) }
@@ -359,7 +357,6 @@ private fun ChatLensHomeScreen(
         repliesPerStyle = repliesPerStyle,
         maxFrames = maxFrames,
         imageDetailMode = imageDetailMode,
-        recognitionMode = recognitionMode,
         autoSaveArchive = autoSaveArchive,
         captureMode = captureMode,
         autoScrollDirection = autoScrollDirection,
@@ -489,7 +486,6 @@ private fun ChatLensHomeScreen(
                     personaHint = fresh.personaHint
                     selectedReplyStyleIds = fresh.selectedReplyStyleIds
                     repliesPerStyle = fresh.repliesPerStyle
-                    recognitionMode = fresh.recognitionMode
                     captureMode = fresh.captureMode
                     hasOverlayPermission = Settings.canDrawOverlays(context)
                     hasAccessibilityEnabled = ChatLensAccessibilityService.isEnabledInSettings(context)
@@ -1237,17 +1233,6 @@ private fun ChatLensHomeScreen(
                                         store.saveCapturePrefs(maxFrames, next)
                                     },
                                 )
-
-                                QuickTogglePill(
-                                    label = "${recognitionMode.shortLabel} ⇄",
-                                    highlighted = recognitionMode != RecognitionMode.VISION_ONLY,
-                                    onClick = {
-                                        val modes = RecognitionMode.entries
-                                        val next = modes[(modes.indexOf(recognitionMode) + 1) % modes.size]
-                                        recognitionMode = next
-                                        store.saveRecognitionMode(next)
-                                    },
-                                )
                             }
                         }
                     }
@@ -1330,7 +1315,7 @@ private fun ChatLensHomeScreen(
                                 )
                                 Text(
                                     text = if (archiveRecords.isEmpty()) {
-                                        "自动留档发给 AI 的截图、OCR 与返回结果"
+                                        "自动留档发给 AI 的截图与返回结果"
                                     } else {
                                         val sizeTxt = formatFileSize(archiveTotalBytes).ifBlank { "0 KB" }
                                         "共 ${archiveRecords.size} 条 · $sizeTxt · 点击查看截图与 AI 返回"
@@ -1428,7 +1413,6 @@ private fun ChatLensHomeScreen(
             CapturePrefsSheetContent(
                 captureMode = captureMode,
                 autoScrollDirection = autoScrollDirection,
-                recognitionMode = recognitionMode,
                 imageDetailMode = imageDetailMode,
                 maxFrames = maxFrames,
                 onCaptureModeChange = {
@@ -1438,10 +1422,6 @@ private fun ChatLensHomeScreen(
                 onAutoScrollDirectionChange = {
                     autoScrollDirection = it
                     store.saveAutoScrollDirection(it)
-                },
-                onRecognitionModeChange = {
-                    recognitionMode = it
-                    store.saveRecognitionMode(it)
                 },
                 onDetailModeChange = {
                     imageDetailMode = it

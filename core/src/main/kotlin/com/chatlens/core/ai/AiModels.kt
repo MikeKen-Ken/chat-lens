@@ -16,7 +16,7 @@ enum class ImageDetailMode(
         maxLongEdge = 1560,
         jpegQuality = 82,
         label = "标准省流",
-        subtitle = "更快更省 Token，配合本地 OCR 文字清晰",
+        subtitle = "更快更省 Token，日常聊天截图清晰够用",
     ),
     HIGH(
         id = "high",
@@ -30,108 +30,6 @@ enum class ImageDetailMode(
 
     companion object {
         fun byId(id: String?): ImageDetailMode = entries.firstOrNull { it.id == id } ?: STANDARD
-    }
-}
-
-data class PreSendModeSummary(
-    val hintText: String,
-    val isWarningHint: Boolean,
-    val sendButtonLabel: String,
-)
-
-enum class RecognitionMode(
-    val id: String,
-    val label: String,
-    val shortLabel: String,
-    val subtitle: String,
-) {
-    OCR_AND_VISION(
-        id = "ocr_vision",
-        label = "OCR + 识图",
-        shortLabel = "OCR+识图",
-        subtitle = "本机离线精准提字 + 截图辅助核对头像/表情包（推荐）",
-    ),
-    OCR_TEXT_ONLY(
-        id = "ocr_only",
-        label = "仅本地 OCR",
-        shortLabel = "仅OCR",
-        subtitle = "只发送离线提取的文字记录，极省流量且支持纯文本模型",
-    ),
-    VISION_ONLY(
-        id = "vision_only",
-        label = "仅原图识图",
-        shortLabel = "仅识图",
-        subtitle = "不跑本地 OCR，直接发送高清截图给视觉模型",
-    ),
-    ;
-
-    val usesLocalOcr: Boolean
-        get() = this != VISION_ONLY
-
-    val sendsImages: Boolean
-        get() = this != OCR_TEXT_ONLY
-
-    fun describePreSend(
-        frameCount: Int,
-        ocrCompleted: Boolean,
-        ocrCharCount: Int,
-    ): PreSendModeSummary = when (this) {
-        OCR_TEXT_ONLY -> when {
-            ocrCompleted && ocrCharCount == 0 -> PreSendModeSummary(
-                hintText = "未识别到文字，发送时将自动改发 ${frameCount} 屏原图",
-                isWarningHint = true,
-                sendButtonLabel = "发送(${frameCount}图)",
-            )
-            ocrCompleted && ocrCharCount > 0 -> PreSendModeSummary(
-                hintText = "只发本机 OCR 文字（约 ${ocrCharCount} 字），不发图片 · 省流快速",
-                isWarningHint = false,
-                sendButtonLabel = "仅发 OCR",
-            )
-            else -> PreSendModeSummary(
-                hintText = "只发本机 OCR 文字，不发图片 · 省流快速（正在提字…）",
-                isWarningHint = false,
-                sendButtonLabel = "仅发 OCR",
-            )
-        }
-
-        OCR_AND_VISION -> when {
-            ocrCompleted && ocrCharCount > 0 -> PreSendModeSummary(
-                hintText = "发送 OCR 文字（约 ${ocrCharCount} 字）+ 全部 ${frameCount} 屏原图 · 准且能看表情/配图",
-                isWarningHint = false,
-                sendButtonLabel = "发OCR+${frameCount}图",
-            )
-            ocrCompleted && ocrCharCount == 0 -> PreSendModeSummary(
-                hintText = "未识别到文字，将发送全部 ${frameCount} 屏原图给视觉模型",
-                isWarningHint = false,
-                sendButtonLabel = "发OCR+${frameCount}图",
-            )
-            else -> PreSendModeSummary(
-                hintText = "发送 OCR 文字 + 全部 ${frameCount} 屏原图（正在提字…）",
-                isWarningHint = false,
-                sendButtonLabel = "发OCR+${frameCount}图",
-            )
-        }
-
-        VISION_ONLY -> PreSendModeSummary(
-            hintText = "不用 OCR，直接发送全部 ${frameCount} 屏原图给视觉模型",
-            isWarningHint = false,
-            sendButtonLabel = "发全部${frameCount}图",
-        )
-    }
-
-    companion object {
-        fun byId(id: String?): RecognitionMode = entries.firstOrNull { it.id == id } ?: OCR_AND_VISION
-
-        fun resultHeaderTag(
-            mode: RecognitionMode,
-            hasEffectiveOcr: Boolean,
-            sentImagesCount: Int,
-        ): String = when {
-            hasEffectiveOcr && sentImagesCount == 0 -> "仅OCR"
-            hasEffectiveOcr && sentImagesCount > 0 -> "OCR+图"
-            !hasEffectiveOcr && sentImagesCount > 0 -> "识图"
-            else -> ""
-        }
     }
 }
 
@@ -410,6 +308,36 @@ object ChatPresets {
         return if (labels.isEmpty()) "默认（AI 自动挑 2 种）" else labels.joinToString(" · ")
     }
 
+    fun formatPreSendSettingsSummary(
+        relationId: String,
+        goalId: String,
+        selectedStyleIds: List<String>,
+        repliesPerStyle: Int,
+        personaHint: String,
+    ): String {
+        val parts = mutableListOf<String>()
+        val relation = relationById(relationId)
+        if (relation.id != defaultRelationId) {
+            parts += relation.label
+        }
+        val goal = goalById(goalId)
+        if (goal.id != defaultGoalId) {
+            parts += goal.label
+        }
+        val byId = replyStyleOptions.associateBy { it.id }
+        val styleLabels = selectedStyleIds.distinct().mapNotNull { byId[it]?.label }
+        parts += when {
+            styleLabels.isEmpty() -> "AI自选语气"
+            styleLabels.size <= 2 -> styleLabels.joinToString("/")
+            else -> "${styleLabels[0]}/${styleLabels[1]}等${styleLabels.size}种"
+        }
+        parts += "${normalizeRepliesPerStyle(repliesPerStyle)}条"
+        if (personaHint.isNotBlank()) {
+            parts += "含偏好"
+        }
+        return parts.joinToString(" · ")
+    }
+
     val quickRefineOptions: List<Pair<String, String>> = listOf(
         "更简短" to "把回复精简到一句话以内，更干脆口语化",
         "更委婉" to "语气更温和委婉，照顾对方情绪，留足余地",
@@ -533,8 +461,6 @@ data class AnalysisRequest(
     val preferredStyles: List<String> = emptyList(),
     val replyCount: Int = 3,
     val repliesPerStyle: Int = ChatPresets.defaultRepliesPerStyle,
-    val ocrTranscript: String = "",
-    val recognitionMode: RecognitionMode = RecognitionMode.OCR_AND_VISION,
 ) {
     fun styleCount(): Int {
         val n = preferredStyles.count { it.isNotBlank() }
@@ -548,16 +474,6 @@ data class AnalysisRequest(
     fun usesHumorousStyle(): Boolean =
         preferredStyles.any { ChatPresets.isHumorousPrompt(it) } ||
             ChatPresets.isHumorousPrompt(userInstruction)
-
-    fun effectiveOcrTranscript(): String =
-        if (recognitionMode.usesLocalOcr) ocrTranscript.trim() else ""
-
-    fun hasEffectiveOcr(): Boolean = effectiveOcrTranscript().isNotEmpty()
-
-    fun shouldAttachImages(): Boolean =
-        frames.isNotEmpty() && (recognitionMode.sendsImages || !hasEffectiveOcr())
-
-    fun sentImagesCount(): Int = if (shouldAttachImages()) frames.size else 0
 }
 
 @Serializable
@@ -575,11 +491,6 @@ data class ChatAnalysisResult(
     val replies: List<ReplySuggestion> = emptyList(),
     val rawText: String = "",
 )
-
-enum class FollowUpStrategy {
-    LIGHTWEIGHT_TEXT_ONLY,
-    MULTI_TURN_WITH_CACHE,
-}
 
 data class ConversationTurn(
     val userText: String,
@@ -618,67 +529,25 @@ data class AnalysisSession(
     val initialRequest: AnalysisRequest,
     val initialResult: ChatAnalysisResult,
     val imageDetailMode: ImageDetailMode,
-    val lightweightBaseRequest: AnalysisRequest = initialRequest,
-    val lightweightBaseResult: ChatAnalysisResult = initialResult,
     val latestResult: ChatAnalysisResult = initialResult,
-    val lightweightTurns: List<ConversationTurn> = emptyList(),
     val cachedMultiTurns: List<ConversationTurn> = emptyList(),
 ) {
-    fun canContinueWith(
-        recognitionMode: RecognitionMode,
-        imageDetailMode: ImageDetailMode,
-    ): Boolean = initialRequest.recognitionMode == recognitionMode && this.imageDetailMode == imageDetailMode
+    fun canContinueWith(imageDetailMode: ImageDetailMode): Boolean =
+        this.imageDetailMode == imageDetailMode
 
-    fun selectFollowUpStrategy(fromSettingsEdit: Boolean): FollowUpStrategy =
-        if (!fromSettingsEdit && initialRequest.hasEffectiveOcr()) {
-            FollowUpStrategy.LIGHTWEIGHT_TEXT_ONLY
-        } else {
-            FollowUpStrategy.MULTI_TURN_WITH_CACHE
-        }
-
-    fun sentImagesCountFor(strategy: FollowUpStrategy): Int =
-        if (strategy == FollowUpStrategy.LIGHTWEIGHT_TEXT_ONLY) {
-            0
-        } else {
-            initialRequest.sentImagesCount()
-        }
+    fun sentImagesCount(): Int = initialRequest.frames.size
 
     fun recordFollowUp(
-        strategy: FollowUpStrategy,
         userPrompt: String,
         rawAssistantText: String,
         mergedResult: ChatAnalysisResult,
-        updatedSettingsRequest: AnalysisRequest? = null,
-    ): AnalysisSession {
-        val turn = ConversationTurn(userText = userPrompt, assistantRawText = rawAssistantText)
-        return when (strategy) {
-            FollowUpStrategy.LIGHTWEIGHT_TEXT_ONLY -> copy(
-                latestResult = mergedResult,
-                lightweightTurns = (lightweightTurns + turn).takeLast(MAX_LIGHTWEIGHT_TURNS),
-            )
-
-            FollowUpStrategy.MULTI_TURN_WITH_CACHE -> {
-                val updatedCached = (cachedMultiTurns + turn).takeLast(MAX_CACHED_MULTI_TURNS)
-                if (updatedSettingsRequest != null) {
-                    copy(
-                        latestResult = mergedResult,
-                        cachedMultiTurns = updatedCached,
-                        lightweightBaseRequest = updatedSettingsRequest,
-                        lightweightBaseResult = mergedResult,
-                        lightweightTurns = emptyList(),
-                    )
-                } else {
-                    copy(
-                        latestResult = mergedResult,
-                        cachedMultiTurns = updatedCached,
-                    )
-                }
-            }
-        }
-    }
+    ): AnalysisSession = copy(
+        latestResult = mergedResult,
+        cachedMultiTurns = (cachedMultiTurns + ConversationTurn(userText = userPrompt, assistantRawText = rawAssistantText))
+            .takeLast(MAX_CACHED_MULTI_TURNS),
+    )
 
     companion object {
-        const val MAX_LIGHTWEIGHT_TURNS = 3
         const val MAX_CACHED_MULTI_TURNS = 2
 
         fun createFromInitial(
@@ -697,7 +566,6 @@ data class AnalysisSession(
 data class FollowUpOutcome(
     val result: ChatAnalysisResult,
     val updatedSession: AnalysisSession,
-    val strategy: FollowUpStrategy,
     val sentPrompt: String,
     val sentImagesCount: Int,
 )

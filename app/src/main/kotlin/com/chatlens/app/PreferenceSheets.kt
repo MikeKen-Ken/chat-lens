@@ -34,7 +34,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.chatlens.core.ai.ChatPresets
 import com.chatlens.core.ai.ImageDetailMode
-import com.chatlens.core.ai.RecognitionMode
 import com.chatlens.core.capture.CaptureMode
 import com.chatlens.core.capture.ScrollDirection
 
@@ -277,12 +276,10 @@ internal fun PersonaSheetContent(
 internal fun CapturePrefsSheetContent(
     captureMode: CaptureMode,
     autoScrollDirection: ScrollDirection,
-    recognitionMode: RecognitionMode,
     imageDetailMode: ImageDetailMode,
     maxFrames: Int,
     onCaptureModeChange: (CaptureMode) -> Unit,
     onAutoScrollDirectionChange: (ScrollDirection) -> Unit,
-    onRecognitionModeChange: (RecognitionMode) -> Unit,
     onDetailModeChange: (ImageDetailMode) -> Unit,
     onMaxFramesChange: (Int) -> Unit,
     onMaxFramesFinished: () -> Unit,
@@ -389,34 +386,6 @@ internal fun CapturePrefsSheetContent(
                     color = colors.onSurfaceVariant,
                 )
             }
-        }
-
-        HorizontalDivider(color = colors.outline.copy(alpha = 0.6f))
-
-        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Text(
-                text = "文字识别方式",
-                style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.SemiBold,
-            )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                for (mode in RecognitionMode.entries) {
-                    OptionPill(
-                        modifier = Modifier.weight(1f),
-                        label = mode.shortLabel,
-                        selected = recognitionMode == mode,
-                        onClick = { onRecognitionModeChange(mode) },
-                    )
-                }
-            }
-            Text(
-                text = recognitionMode.subtitle,
-                style = MaterialTheme.typography.bodySmall,
-                color = colors.onSurfaceVariant,
-            )
         }
 
         HorizontalDivider(color = colors.outline.copy(alpha = 0.6f))

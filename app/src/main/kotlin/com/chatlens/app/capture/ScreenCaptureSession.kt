@@ -20,30 +20,20 @@ import android.view.Display
 import android.view.WindowManager
 import com.chatlens.core.ai.CapturedFrame
 import com.chatlens.core.ai.ImageDetailMode
-import com.chatlens.core.ai.RecognitionMode
 import com.chatlens.core.capture.CaptureReason
 import com.chatlens.core.capture.FrameFingerprint
 import com.chatlens.core.capture.SampleDecision
 import com.chatlens.core.capture.ScrollFrameSampler
 import com.chatlens.core.capture.ScrollSamplerConfig
 import com.chatlens.core.capture.SkipReason
-import com.chatlens.core.ocr.FrameOcrResult
-import com.chatlens.core.ocr.OcrTranscriptMerger
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
-import kotlinx.coroutines.withTimeoutOrNull
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicLong
 
 data class CaptureProgress(
     val capturedCount: Int,
@@ -52,32 +42,21 @@ data class CaptureProgress(
     val justCaptured: Boolean,
 )
 
-data class FinalizedCaptureBatch(
-    val frames: List<CapturedFrame>,
-    val ocrTranscript: String,
-)
-
 /**
- * Owns a single MediaProjection + VirtualDisplay + ImageReader session, drives [ScrollFrameSampler]
- * in manual mode or supports [AutoLongCaptureRunner] in auto mode, and runs pipelined offline OCR.
+ * Owns a single MediaProjection + VirtualDisplay + ImageReader session and drives
+ * [ScrollFrameSampler] in manual mode or supports [AutoLongCaptureRunner] in auto mode.
  */
 class ScreenCaptureSession(
     private val context: Context,
     private val scope: CoroutineScope,
     private val config: ScrollSamplerConfig = ScrollSamplerConfig(),
     private val imageDetailMode: ImageDetailMode = ImageDetailMode.STANDARD,
-    private val recognitionMode: RecognitionMode = RecognitionMode.OCR_AND_VISION,
-    private val ocrEngine: LocalChatOcrEngine? = null,
     private val excludeOverlayRect: () -> Rect? = { null },
     private val onProgress: (CaptureProgress) -> Unit,
     private val onStoppedUnexpectedly: (String) -> Unit,
 ) {
     private val sampler = ScrollFrameSampler(config)
     private val capturedFrames = CopyOnWriteArrayList<CapturedFrame>()
-    private val capturedFrameIds = CopyOnWriteArrayList<Long>()
-    private val ocrJobs = ConcurrentHashMap<Long, Deferred<FrameOcrResult?>>()
-    private val ocrSemaphore = Semaphore(1)
-    private val nextFrameId = AtomicLong(0L)
     private val running = AtomicBoolean(false)
     private val probeLock = Any()
 
@@ -164,8 +143,6 @@ class ScreenCaptureSession(
 
         sampler.reset()
         capturedFrames.clear()
-        capturedFrameIds.clear()
-        cancelOcrJobs()
         clearCachedFrame()
         lastCapturedFp = null
         frameVersion = 0L
@@ -218,16 +195,12 @@ class ScreenCaptureSession(
                 return
             }
             val list = capturedFrames.toMutableList()
-            val idList = capturedFrameIds.toMutableList()
             if (reverse) {
                 list.subList(start, list.size).reverse()
-                idList.subList(start, idList.size).reverse()
             }
             val reindexed = list.mapIndexed { idx, frame -> frame.copy(index = idx + 1) }
             capturedFrames.clear()
             capturedFrames.addAll(reindexed)
-            capturedFrameIds.clear()
-            capturedFrameIds.addAll(idList)
             autoBlockStart = -1
         }
     }
@@ -337,42 +310,10 @@ class ScreenCaptureSession(
         return capturedFrames.toList()
     }
 
-    suspend fun finalizeAndCollectBatch(): FinalizedCaptureBatch {
-        val frames = finalizeAndSnapshotFrames()
-        val transcript = if (frames.isEmpty()) "" else awaitOcrTranscript()
-        return FinalizedCaptureBatch(
-            frames = frames,
-            ocrTranscript = transcript,
-        )
-    }
-
-    suspend fun awaitOcrTranscript(timeoutMs: Long = 6500L): String {
-        if (!recognitionMode.usesLocalOcr || ocrEngine == null || capturedFrames.isEmpty()) {
-            return ""
-        }
-
-        val ids = synchronized(probeLock) { capturedFrameIds.toList() }
-        val ocrResults = mutableListOf<FrameOcrResult>()
-        withTimeoutOrNull(timeoutMs) {
-            for ((idx, frameId) in ids.withIndex()) {
-                val job = ocrJobs[frameId] ?: continue
-                val res = runCatching { job.await() }.getOrNull()
-                if (res != null) {
-                    ocrResults.add(res.copy(frameIndex = idx + 1))
-                }
-            }
-        }
-        val merged = OcrTranscriptMerger.merge(ocrResults)
-        return merged.formattedText
-    }
-
-    fun stop(cancelOcr: Boolean = true) {
+    fun stop() {
         if (!running.compareAndSet(true, false)) return
         probeJob?.cancel()
         probeJob = null
-        if (cancelOcr) {
-            cancelOcrJobs()
-        }
         synchronized(probeLock) {
             runCatching { virtualDisplay?.release() }
             runCatching { imageReader?.close() }
@@ -397,20 +338,12 @@ class ScreenCaptureSession(
         }
     }
 
-    fun cancelOcrJobs() {
-        for (job in ocrJobs.values) {
-            job.cancel()
-        }
-        ocrJobs.clear()
-    }
-
     private fun commitCapturedFrameLocked(
         activeBitmap: Bitmap,
         activeFingerprint: FrameFingerprint,
         capturedCount: Int,
         timestampMs: Long,
     ) {
-        val frameId = nextFrameId.incrementAndGet()
         val (b64, size) = activeBitmap.encodeForVisionModel(
             maxLongEdge = imageDetailMode.maxLongEdge,
             jpegQuality = imageDetailMode.jpegQuality,
@@ -424,28 +357,7 @@ class ScreenCaptureSession(
                 height = size.second,
             ),
         )
-        capturedFrameIds.add(frameId)
         lastCapturedFp = activeFingerprint
-        enqueueOcrForBitmapLocked(frameId, activeBitmap)
-    }
-
-    private fun enqueueOcrForBitmapLocked(frameId: Long, bitmap: Bitmap) {
-        val engine = ocrEngine ?: return
-        if (!recognitionMode.usesLocalOcr || bitmap.isRecycled) return
-        val copy = runCatching { bitmap.copy(Bitmap.Config.ARGB_8888, false) }.getOrNull() ?: return
-        val excludeRect = excludeOverlayRect()
-        val deferred = scope.async(Dispatchers.Default) {
-            try {
-                ocrSemaphore.withPermit {
-                    engine.recognize(copy, frameIndex = 0, excludeRect = excludeRect)
-                }
-            } finally {
-                if (!copy.isRecycled) {
-                    copy.recycle()
-                }
-            }
-        }
-        ocrJobs[frameId] = deferred
     }
 
     private fun resolvePhysicalScreenSize(): Pair<Int, Int> {

@@ -17,7 +17,7 @@ import java.util.Locale
 import java.util.UUID
 
 /**
- * Local private-storage archive of sent screenshots, OCR transcripts, prompts,
+ * Local private-storage archive of sent screenshots, prompts,
  * and AI responses (including failures) for user inspection and deletion.
  */
 class AnalysisArchiveStore(context: Context) {
@@ -28,11 +28,9 @@ class AnalysisArchiveStore(context: Context) {
         providerName: String,
         model: String,
         captureModeId: String,
-        recognitionModeId: String,
         imageDetailModeId: String,
         sentImagesCount: Int,
         frames: List<CapturedFrame>,
-        ocrTranscript: String,
         sentUserPrompt: String,
         extraInstruction: String,
         latencyMs: Long,
@@ -77,12 +75,10 @@ class AnalysisArchiveStore(context: Context) {
                 providerName = providerName,
                 model = model,
                 captureModeId = captureModeId,
-                recognitionModeId = recognitionModeId,
                 imageDetailModeId = imageDetailModeId,
                 sentImagesCount = sentImagesCount,
                 capturedFramesCount = frames.size,
                 frames = frameMetas,
-                ocrTranscript = ocrTranscript,
                 sentUserPrompt = sentUserPrompt,
                 extraInstruction = extraInstruction,
                 latencyMs = latencyMs,

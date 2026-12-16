@@ -40,8 +40,8 @@ class OpenAiVisionClient internal constructor(
         request: AnalysisRequest,
     ): Result<ChatAnalysisResult> = withContext(Dispatchers.IO) {
         validateConfig(config)?.let { return@withContext Result.failure(it) }
-        if (request.frames.isEmpty() && !request.hasEffectiveOcr()) {
-            return@withContext Result.failure(IllegalArgumentException("尚未采集到任何聊天画面或文字。"))
+        if (request.frames.isEmpty()) {
+            return@withContext Result.failure(IllegalArgumentException("尚未采集到任何聊天画面。"))
         }
 
         try {
@@ -66,29 +66,15 @@ class OpenAiVisionClient internal constructor(
         config: AiProviderConfig,
         session: AnalysisSession,
         followUp: FollowUpRequest,
-        strategy: FollowUpStrategy = session.selectFollowUpStrategy(followUp.fromSettingsEdit),
     ): Result<FollowUpOutcome> = withContext(Dispatchers.IO) {
         validateConfig(config)?.let { return@withContext Result.failure(it) }
-        if (strategy == FollowUpStrategy.LIGHTWEIGHT_TEXT_ONLY &&
-            !session.lightweightBaseRequest.hasEffectiveOcr()
-        ) {
-            return@withContext Result.failure(IllegalArgumentException("缺少本地 OCR 记录，无法执行轻量续写。"))
-        }
-        if (strategy == FollowUpStrategy.MULTI_TURN_WITH_CACHE &&
-            session.initialRequest.frames.isEmpty() &&
-            !session.initialRequest.hasEffectiveOcr()
-        ) {
-            return@withContext Result.failure(IllegalArgumentException("缺少初始聊天上下文，无法续写对话。"))
+        if (session.initialRequest.frames.isEmpty()) {
+            return@withContext Result.failure(IllegalArgumentException("缺少初始聊天截图，无法续写对话。"))
         }
 
         try {
-            val alreadyHasHumorousPlaybook = when (strategy) {
-                FollowUpStrategy.LIGHTWEIGHT_TEXT_ONLY ->
-                    session.lightweightTurns.any { it.userText.contains("「机智幽默」专属临场接话心法") }
-                FollowUpStrategy.MULTI_TURN_WITH_CACHE ->
-                    session.initialRequest.usesHumorousStyle() ||
-                        session.cachedMultiTurns.any { it.userText.contains("「机智幽默」专属临场接话心法") }
-            }
+            val alreadyHasHumorousPlaybook = session.initialRequest.usesHumorousStyle() ||
+                session.cachedMultiTurns.any { it.userText.contains("「机智幽默」专属临场接话心法") }
             val followUpUserPrompt = PromptBuilder.buildFollowUpUserPrompt(
                 followUp = followUp,
                 alreadyHasHumorousPlaybook = alreadyHasHumorousPlaybook,
@@ -98,7 +84,6 @@ class OpenAiVisionClient internal constructor(
                     model = config.model,
                     session = session,
                     followUp = followUp,
-                    strategy = strategy,
                     followUpUserPrompt = followUpUserPrompt,
                     includeTemperature = includeTemperature,
                 )
@@ -109,32 +94,17 @@ class OpenAiVisionClient internal constructor(
                 previousResult = session.latestResult,
                 repliesOnly = followUp.repliesOnly,
             )
-            val updatedSettingsRequest = if (followUp.fromSettingsEdit) {
-                session.initialRequest.copy(
-                    userInstruction = followUp.instruction,
-                    personaHint = followUp.personaHint,
-                    relationHint = followUp.relationHint,
-                    goalHint = followUp.goalHint,
-                    preferredStyles = followUp.preferredStyles,
-                    repliesPerStyle = followUp.repliesPerStyle,
-                )
-            } else {
-                null
-            }
             val updatedSession = session.recordFollowUp(
-                strategy = strategy,
                 userPrompt = followUpUserPrompt,
                 rawAssistantText = rawContent,
                 mergedResult = merged,
-                updatedSettingsRequest = updatedSettingsRequest,
             )
             Result.success(
                 FollowUpOutcome(
                     result = merged,
                     updatedSession = updatedSession,
-                    strategy = strategy,
                     sentPrompt = followUpUserPrompt,
-                    sentImagesCount = session.sentImagesCountFor(strategy),
+                    sentImagesCount = session.sentImagesCount(),
                 ),
             )
         } catch (ce: CancellationException) {
@@ -394,7 +364,6 @@ class OpenAiVisionClient internal constructor(
         model: String,
         session: AnalysisSession,
         followUp: FollowUpRequest,
-        strategy: FollowUpStrategy,
         followUpUserPrompt: String,
         includeTemperature: Boolean = supportsCustomTemperature(model),
     ): JsonObject {
@@ -407,82 +376,32 @@ class OpenAiVisionClient internal constructor(
             put(
                 "messages",
                 buildJsonArray {
-                    when (strategy) {
-                        FollowUpStrategy.LIGHTWEIGHT_TEXT_ONLY -> {
-                            add(
-                                buildJsonObject {
-                                    put("role", "system")
-                                    put("content", PromptBuilder.buildLightweightRefineSystemPrompt())
-                                },
-                            )
-                            add(
-                                buildJsonObject {
-                                    put("role", "user")
-                                    put(
-                                        "content",
-                                        PromptBuilder.buildLightweightBaseUserPrompt(
-                                            baseRequest = session.lightweightBaseRequest,
-                                            baseResult = session.lightweightBaseResult,
-                                        ),
-                                    )
-                                },
-                            )
-                            val baseAssistantText = if (session.lightweightBaseResult.replies.isNotEmpty()) {
-                                PromptBuilder.formatRepliesAsJson(session.lightweightBaseResult.replies)
-                            } else {
-                                session.lightweightBaseResult.rawText
-                            }
-                            add(
-                                buildJsonObject {
-                                    put("role", "assistant")
-                                    put("content", baseAssistantText)
-                                },
-                            )
-                            for (turn in session.lightweightTurns) {
-                                add(
-                                    buildJsonObject {
-                                        put("role", "user")
-                                        put("content", turn.userText)
-                                    },
-                                )
-                                add(
-                                    buildJsonObject {
-                                        put("role", "assistant")
-                                        put("content", turn.assistantRawText)
-                                    },
-                                )
-                            }
-                        }
-
-                        FollowUpStrategy.MULTI_TURN_WITH_CACHE -> {
-                            add(
-                                buildJsonObject {
-                                    put("role", "system")
-                                    put("content", session.initialSystemPrompt)
-                                },
-                            )
-                            add(buildInitialUserMessage(session.initialRequest, session.imageDetailMode))
-                            add(
-                                buildJsonObject {
-                                    put("role", "assistant")
-                                    put("content", session.initialResult.rawText)
-                                },
-                            )
-                            for (turn in session.cachedMultiTurns) {
-                                add(
-                                    buildJsonObject {
-                                        put("role", "user")
-                                        put("content", turn.userText)
-                                    },
-                                )
-                                add(
-                                    buildJsonObject {
-                                        put("role", "assistant")
-                                        put("content", turn.assistantRawText)
-                                    },
-                                )
-                            }
-                        }
+                    add(
+                        buildJsonObject {
+                            put("role", "system")
+                            put("content", session.initialSystemPrompt)
+                        },
+                    )
+                    add(buildInitialUserMessage(session.initialRequest, session.imageDetailMode))
+                    add(
+                        buildJsonObject {
+                            put("role", "assistant")
+                            put("content", session.initialResult.rawText)
+                        },
+                    )
+                    for (turn in session.cachedMultiTurns) {
+                        add(
+                            buildJsonObject {
+                                put("role", "user")
+                                put("content", turn.userText)
+                            },
+                        )
+                        add(
+                            buildJsonObject {
+                                put("role", "assistant")
+                                put("content", turn.assistantRawText)
+                            },
+                        )
                     }
                     add(
                         buildJsonObject {
@@ -499,46 +418,41 @@ class OpenAiVisionClient internal constructor(
         request: AnalysisRequest,
         imageDetailMode: ImageDetailMode,
     ): JsonObject {
-        val attachImages = request.shouldAttachImages()
-        return buildJsonObject {
-            put("role", "user")
-            if (!attachImages) {
-                put("content", PromptBuilder.buildUserInstruction(request))
-            } else {
-                // Keep static context and image_url frames strictly before dynamic task instructions
-                // so providers with automatic prefix KV caching reuse the expensive image prefix.
-                val staticContext = PromptBuilder.buildStaticContextText(request)
-                val taskInstruction = PromptBuilder.buildTaskInstructionText(request)
-                val userContent: JsonArray = buildJsonArray {
-                    add(
-                        buildJsonObject {
-                            put("type", "text")
-                            put("text", staticContext)
-                        },
-                    )
-                    for (frame in request.frames) {
-                        add(
+        // Keep static context and image_url frames strictly before dynamic task instructions
+        // so providers with automatic prefix KV caching reuse the expensive image prefix.
+        val staticContext = PromptBuilder.buildStaticContextText(request)
+        val taskInstruction = PromptBuilder.buildTaskInstructionText(request)
+        val userContent: JsonArray = buildJsonArray {
+            add(
+                buildJsonObject {
+                    put("type", "text")
+                    put("text", staticContext)
+                },
+            )
+            for (frame in request.frames) {
+                add(
+                    buildJsonObject {
+                        put("type", "image_url")
+                        put(
+                            "image_url",
                             buildJsonObject {
-                                put("type", "image_url")
-                                put(
-                                    "image_url",
-                                    buildJsonObject {
-                                        put("url", "data:image/jpeg;base64,${frame.jpegBase64}")
-                                        put("detail", imageDetailMode.apiValue)
-                                    },
-                                )
+                                put("url", "data:image/jpeg;base64,${frame.jpegBase64}")
+                                put("detail", imageDetailMode.apiValue)
                             },
                         )
-                    }
-                    add(
-                        buildJsonObject {
-                            put("type", "text")
-                            put("text", taskInstruction)
-                        },
-                    )
-                }
-                put("content", userContent)
+                    },
+                )
             }
+            add(
+                buildJsonObject {
+                    put("type", "text")
+                    put("text", taskInstruction)
+                },
+            )
+        }
+        return buildJsonObject {
+            put("role", "user")
+            put("content", userContent)
         }
     }
 

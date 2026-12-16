@@ -12,12 +12,8 @@ android {
         applicationId = "com.chatlens.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 20
-        versionName = "0.14.1"
-
-        ndk {
-            abiFilters += listOf("arm64-v8a", "armeabi-v7a")
-        }
+        versionCode = 21
+        versionName = "0.15.0"
     }
 
     val releaseKeystorePath = System.getenv("ANDROID_KEYSTORE_PATH")
@@ -70,10 +66,6 @@ android {
     buildFeatures {
         compose = true
     }
-
-    androidResources {
-        noCompress += listOf("onnx")
-    }
 }
 
 dependencies {
@@ -89,5 +81,4 @@ dependencies {
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-core")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
-    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.32.0")
 }

@@ -36,11 +36,9 @@
 -keep class com.chatlens.core.archive.** { *; }
 -keep class com.chatlens.core.ocr.** { *; }
 
-# Bundled Google ML Kit Chinese Text Recognition (offline, no GMS required)
--keep class com.google.mlkit.** { *; }
--dontwarn com.google.mlkit.**
--keep class com.google.android.gms.** { *; }
--dontwarn com.google.android.gms.**
+# ONNX Runtime Android (offline PaddleOCR PP-OCRv6 inference)
+-keep class ai.onnxruntime.** { *; }
+-dontwarn ai.onnxruntime.**
 -keepclasseswithmembernames class * {
     native <methods>;
 }

@@ -134,7 +134,7 @@ class FloatingAssistantService : Service() {
     }
 
     private fun getOrCreateOcrEngine(): LocalChatOcrEngine =
-        ocrEngine ?: LocalChatOcrEngine().also { ocrEngine = it }
+        ocrEngine ?: LocalChatOcrEngine(applicationContext).also { ocrEngine = it }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (!Settings.canDrawOverlays(this)) {

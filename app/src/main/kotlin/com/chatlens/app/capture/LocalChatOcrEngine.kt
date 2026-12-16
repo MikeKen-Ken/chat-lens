@@ -1,52 +1,42 @@
 package com.chatlens.app.capture
 
+import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Rect
 import com.chatlens.core.ocr.FrameOcrResult
 import com.chatlens.core.ocr.OcrTextLine
-import com.google.mlkit.vision.common.InputImage
-import com.google.mlkit.vision.text.Text
-import com.google.mlkit.vision.text.TextRecognition
-import com.google.mlkit.vision.text.TextRecognizer
-import com.google.mlkit.vision.text.chinese.ChineseTextRecognizerOptions
-import kotlinx.coroutines.suspendCancellableCoroutine
-import kotlin.coroutines.resume
+import com.chatlens.core.ocr.ppocr.PpOcrEngine
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 /**
- * Offline bundled Chinese+Latin OCR engine powered by Google ML Kit.
- * Does not require Google Play Services and runs on the full-resolution screenshot bitmap.
+ * Offline bundled Chinese+Latin OCR engine powered by PaddleOCR PP-OCRv6_small
+ * running on ONNX Runtime.
  */
-class LocalChatOcrEngine {
+class LocalChatOcrEngine(context: Context) {
+
+    private val appContext = context.applicationContext
+    private val initLock = Any()
 
     @Volatile
-    private var warmed = false
+    private var engine: PpOcrEngine? = null
 
-    private val recognizer: TextRecognizer by lazy {
-        TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build())
+    private fun obtainEngine(): PpOcrEngine {
+        engine?.let { return it }
+        synchronized(initLock) {
+            engine?.let { return it }
+            val detModel = appContext.assets.open(ASSET_DET).use { it.readBytes() }
+            val recModel = appContext.assets.open(ASSET_REC).use { it.readBytes() }
+            val dictLines = appContext.assets.open(ASSET_DICT).bufferedReader(Charsets.UTF_8).use { reader ->
+                reader.readLines().map { it.trimEnd('\r') }
+            }
+            return PpOcrEngine(detModel, recModel, dictLines).also { engine = it }
+        }
     }
 
     suspend fun warmUp() {
-        if (warmed) return
-        runCatching {
-            val bmp = Bitmap.createBitmap(64, 64, Bitmap.Config.ARGB_8888)
-            try {
-                bmp.eraseColor(0xFFFFFFFF.toInt())
-                suspendCancellableCoroutine<Unit> { cont ->
-                    val input = InputImage.fromBitmap(bmp, 0)
-                    recognizer.process(input)
-                        .addOnSuccessListener {
-                            if (cont.isActive) cont.resume(Unit)
-                        }
-                        .addOnFailureListener {
-                            if (cont.isActive) cont.resume(Unit)
-                        }
-                }
-            } finally {
-                if (!bmp.isRecycled) {
-                    bmp.recycle()
-                }
-                warmed = true
-            }
+        withContext(Dispatchers.Default) {
+            runCatching { obtainEngine().warmUp() }
         }
     }
 
@@ -54,44 +44,37 @@ class LocalChatOcrEngine {
         bitmap: Bitmap,
         frameIndex: Int,
         excludeRect: Rect?,
-    ): FrameOcrResult? = runCatching {
-        if (bitmap.isRecycled || bitmap.width <= 0 || bitmap.height <= 0) return@runCatching null
-        val w = bitmap.width.toFloat()
-        val h = bitmap.height.toFloat()
-        val expandedExclude = excludeRect?.let {
-            Rect(
-                (it.left - 24).coerceAtLeast(0),
-                (it.top - 16).coerceAtLeast(0),
-                (it.right + 24).coerceAtMost(bitmap.width),
-                (it.bottom + 16).coerceAtMost(bitmap.height),
-            )
-        }
+    ): FrameOcrResult? = withContext(Dispatchers.Default) {
+        runCatching {
+            if (bitmap.isRecycled || bitmap.width <= 0 || bitmap.height <= 0) return@runCatching null
+            val wPx = bitmap.width
+            val hPx = bitmap.height
+            val pixels = IntArray(wPx * hPx)
+            bitmap.getPixels(pixels, 0, wPx, 0, 0, wPx, hPx)
 
-        val visionText = suspendCancellableCoroutine<Text?> { cont ->
-            val input = InputImage.fromBitmap(bitmap, 0)
-            recognizer.process(input)
-                .addOnSuccessListener { result ->
-                    if (cont.isActive) cont.resume(result)
-                }
-                .addOnFailureListener {
-                    if (cont.isActive) cont.resume(null)
-                }
-        } ?: return@runCatching null
+            val w = wPx.toFloat()
+            val h = hPx.toFloat()
+            val expandedExclude = excludeRect?.let {
+                Rect(
+                    (it.left - 24).coerceAtLeast(0),
+                    (it.top - 16).coerceAtLeast(0),
+                    (it.right + 24).coerceAtMost(wPx),
+                    (it.bottom + 16).coerceAtMost(hPx),
+                )
+            }
 
-        val lines = mutableListOf<OcrTextLine>()
-        for (block in visionText.textBlocks) {
-            for (line in block.lines) {
-                val text = line.text.trim()
-                if (text.isEmpty()) continue
-                val box = line.boundingBox ?: continue
+            val recognized = obtainEngine().recognize(pixels, wPx, hPx)
+            val lines = mutableListOf<OcrTextLine>()
+            for (item in recognized) {
+                val box = item.box
                 if (expandedExclude != null) {
-                    val cx = box.centerX()
-                    val cy = box.centerY()
+                    val cx = (box.left + box.right) / 2
+                    val cy = (box.top + box.bottom) / 2
                     if (expandedExclude.contains(cx, cy)) continue
                 }
                 lines.add(
                     OcrTextLine(
-                        text = text,
+                        text = item.text,
                         leftRatio = (box.left / w).coerceIn(0f, 1f),
                         topRatio = (box.top / h).coerceIn(0f, 1f),
                         rightRatio = (box.right / w).coerceIn(0f, 1f),
@@ -99,11 +82,20 @@ class LocalChatOcrEngine {
                     ),
                 )
             }
-        }
-        FrameOcrResult(frameIndex = frameIndex, lines = lines)
-    }.getOrNull()
+            FrameOcrResult(frameIndex = frameIndex, lines = lines)
+        }.getOrNull()
+    }
 
     fun close() {
-        runCatching { recognizer.close() }
+        synchronized(initLock) {
+            runCatching { engine?.close() }
+            engine = null
+        }
+    }
+
+    companion object {
+        private const val ASSET_DET = "ocr/ppocrv6_small_det.onnx"
+        private const val ASSET_REC = "ocr/ppocrv6_small_rec.onnx"
+        private const val ASSET_DICT = "ocr/ppocrv6_dict.txt"
     }
 }

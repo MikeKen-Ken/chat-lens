@@ -239,6 +239,8 @@ data class PersonaChipGroup(
 object ChatPresets {
     const val defaultRelationId: String = "auto"
     const val defaultGoalId: String = "auto"
+    const val humorousStyleId: String = "humorous"
+    const val humorousStyleLabel: String = "机智幽默"
 
     val relationOptions: List<RelationOption> = listOf(
         RelationOption("auto", "自动识别", ""),
@@ -266,7 +268,11 @@ object ChatPresets {
     )
 
     val replyStyleOptions: List<ReplyStyleOption> = listOf(
-        ReplyStyleOption("humorous", "轻松幽默", "轻松幽默：要真的好笑、让人看了想笑出声的 Funny 回复，可以玩梗、夸张、自嘲、反转、谐音、神比喻、一本正经地胡说八道，接住对方的话再抖个包袱，拒绝温吞的「哈哈好的」式假幽默，别尬也别冒犯人"),
+        ReplyStyleOption(
+            id = humorousStyleId,
+            label = humorousStyleLabel,
+            promptDesc = "机智幽默：像聪明又会聊天的真朋友临场接梗（Witty & Playful Funny），紧扣对方刚说的具体细节顺势转弯，温和有画面感、让人会心一笑；绝不套网络烂梗或温吞的「哈哈好的」",
+        ),
         ReplyStyleOption("chill", "自然随和", "自然随和：像平时随手发微信一样口语化、放松不端着"),
         ReplyStyleOption("concise", "简洁直接", "简洁直接：直给核心结论不绕弯，一两句说清"),
         ReplyStyleOption("short", "秒回短句", "秒回短句：像秒回一样极短，3~10 个字，比如「行」「好嘞」「哈哈哈可以」"),
@@ -281,7 +287,7 @@ object ChatPresets {
         ReplyStyleOption("sarcastic", "阴阳怪气", "阴阳怪气：表面客气实则带刺的反讽，点到为止"),
     )
 
-    val defaultReplyStyleIds: List<String> = listOf("humorous")
+    val defaultReplyStyleIds: List<String> = listOf(humorousStyleId)
     val repliesPerStyleOptions: List<Int> = listOf(3, 4, 5)
     val defaultRepliesPerStyle: Int = 4
 
@@ -328,6 +334,11 @@ object ChatPresets {
         return ids.distinct().mapNotNull { byId[it]?.promptDesc }
     }
 
+    fun isHumorousPrompt(text: String): Boolean =
+        text.trim().startsWith(humorousStyleLabel) ||
+            text.contains("Witty & Playful Funny", ignoreCase = true) ||
+            text.contains("Witty Funny", ignoreCase = true)
+
     fun formatSelectedStyleSummary(ids: List<String>): String {
         val byId = replyStyleOptions.associateBy { it.id }
         val labels = ids.distinct().mapNotNull { byId[it]?.label }
@@ -337,7 +348,7 @@ object ChatPresets {
     val quickRefineOptions: List<Pair<String, String>> = listOf(
         "更简短" to "把回复精简到一句话以内，更干脆口语化",
         "更委婉" to "语气更温和委婉，照顾对方情绪，留足余地",
-        "更幽默" to "语气更轻松自然，带一点得体的幽默感",
+        "更幽默" to "改成机智幽默（Witty Funny）：紧扣对方话里的具体细节，用意象类比、具体画面、反常识歪理或歪角度曲解临场抖包袱，自然好笑、绝不用网络烂梗",
         "直接婉拒" to "礼貌但明确地婉拒对方，不给模糊承诺",
         "先缓一下" to "先表达收到，不马上答复具体结果，争取缓冲时间",
         "更正式" to "语气更正式专业，适合商务或对接客户",
@@ -468,6 +479,10 @@ data class AnalysisRequest(
     fun perStyleCount(): Int = ChatPresets.normalizeRepliesPerStyle(repliesPerStyle)
 
     fun effectiveReplyCount(): Int = styleCount() * perStyleCount()
+
+    fun usesHumorousStyle(): Boolean =
+        preferredStyles.any { ChatPresets.isHumorousPrompt(it) } ||
+            ChatPresets.isHumorousPrompt(userInstruction)
 }
 
 @Serializable

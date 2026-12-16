@@ -293,7 +293,7 @@ class OpenAiVisionClient internal constructor(
         return buildJsonObject {
             put("model", trimmedModel)
             if (includeTemperature) {
-                put("temperature", 0.7)
+                put("temperature", resolveTemperature(request))
             }
             put(
                 "messages",
@@ -347,6 +347,9 @@ class OpenAiVisionClient internal constructor(
             )
         }
     }
+
+    internal fun resolveTemperature(request: AnalysisRequest): Double =
+        if (request.usesHumorousStyle()) 0.85 else 0.7
 
     internal fun supportsCustomTemperature(model: String): Boolean {
         val normalized = model.trim().substringAfterLast('/').lowercase()

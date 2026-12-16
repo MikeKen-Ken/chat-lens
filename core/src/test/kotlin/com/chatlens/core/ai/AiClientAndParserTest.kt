@@ -453,7 +453,7 @@ class AiClientAndParserTest {
         val prompt = PromptBuilder.buildUserInstruction(req)
         assertTrue(prompt.contains("4 种表达语气"))
         assertTrue(prompt.contains("每种各写 3 条"))
-        assertTrue(prompt.contains("轻松幽默"))
+        assertTrue(prompt.contains("机智幽默"))
         assertTrue(prompt.contains("温和委婉"))
         assertTrue(prompt.contains("项目负责人"))
     }
@@ -504,7 +504,7 @@ class AiClientAndParserTest {
         assertEquals("默认（AI 自动挑 2 种）", ChatPresets.formatSelectedStyleSummary(emptyList()))
         assertEquals("默认（AI 自动挑 2 种）", ChatPresets.formatSelectedStyleSummary(listOf("unknown")))
         assertEquals(
-            "稳妥礼貌 · 简洁直接 · 轻松幽默",
+            "稳妥礼貌 · 简洁直接 · 机智幽默",
             ChatPresets.formatSelectedStyleSummary(listOf("polite", "concise", "polite", "humorous")),
         )
     }
@@ -549,7 +549,7 @@ class AiClientAndParserTest {
         assertTrue(fullPrompt.contains("【本次沟通目的"))
         assertTrue(fullPrompt.contains("共情安慰").not())
         assertTrue(fullPrompt.contains("先接住对方情绪"))
-        assertTrue(fullPrompt.contains("轻松幽默"))
+        assertTrue(fullPrompt.contains("机智幽默"))
         assertTrue(fullPrompt.contains("【我的身份与额外偏好"))
         assertTrue(fullPrompt.contains("今晚一起吃饭"))
 
@@ -620,8 +620,9 @@ class AiClientAndParserTest {
     fun humorousDefaultAndRepliesPerStyle() {
         assertEquals(listOf("humorous"), ChatPresets.defaultReplyStyleIds)
         val humorous = ChatPresets.replyStyleOptions.first { it.id == "humorous" }
-        assertTrue(humorous.promptDesc.contains("好笑"))
-        assertTrue(humorous.promptDesc.contains("Funny"))
+        assertEquals("机智幽默", humorous.label)
+        assertTrue(humorous.promptDesc.contains("临场接梗"))
+        assertTrue(humorous.promptDesc.contains("Witty & Playful Funny"))
 
         assertEquals(3, ChatPresets.normalizeRepliesPerStyle(2))
         assertEquals(4, ChatPresets.normalizeRepliesPerStyle(4))
@@ -635,6 +636,41 @@ class AiClientAndParserTest {
         val prompt = PromptBuilder.buildUserInstruction(req)
         assertTrue(prompt.contains("自己挑 2 种"))
         assertTrue(prompt.contains("每种各写 5 条"))
+        assertFalse(prompt.contains("专属临场接话心法"))
+    }
+
+    @Test
+    fun injectsHumorousPlaybookAndTemperatureOnlyWhenHumorousActive() {
+        val frames = listOf(CapturedFrame(1, 0L, "AAAA", 720, 1280))
+        val client = OpenAiVisionClient()
+
+        val humorousReq = AnalysisRequest(
+            frames = frames,
+            preferredStyles = ChatPresets.resolveStylePrompts(listOf("humorous")),
+        )
+        val humorousPrompt = PromptBuilder.buildUserInstruction(humorousReq)
+        assertTrue(humorousPrompt.contains("「机智幽默」专属临场接话心法"))
+        assertTrue(humorousPrompt.contains("严禁照搬示范里的具体意象词"))
+        assertTrue(humorousPrompt.contains("严禁复读"))
+        assertTrue(client.buildRequestPayload("gpt-4.1-mini", humorousReq).toString().contains("\"temperature\":0.85"))
+        assertFalse(client.buildRequestPayload("gpt-5-mini", humorousReq).containsKey("temperature"))
+        assertFalse(client.buildRequestPayload("openai/o4-mini", humorousReq).containsKey("temperature"))
+
+        val refineHumorousInstr = ChatPresets.quickRefineOptions.first { it.first == "更幽默" }.second
+        val refineReq = AnalysisRequest(
+            frames = frames,
+            preferredStyles = ChatPresets.resolveStylePrompts(listOf("polite")),
+            userInstruction = refineHumorousInstr,
+        )
+        assertTrue(PromptBuilder.buildUserInstruction(refineReq).contains("「机智幽默」专属临场接话心法"))
+        assertTrue(client.buildRequestPayload("gpt-4.1-mini", refineReq).toString().contains("\"temperature\":0.85"))
+
+        val nonHumorousReq = AnalysisRequest(
+            frames = frames,
+            preferredStyles = ChatPresets.resolveStylePrompts(listOf("polite", "formal")),
+        )
+        assertFalse(PromptBuilder.buildUserInstruction(nonHumorousReq).contains("「机智幽默」专属临场接话心法"))
+        assertTrue(client.buildRequestPayload("gpt-4.1-mini", nonHumorousReq).toString().contains("\"temperature\":0.7"))
     }
 
     @Test

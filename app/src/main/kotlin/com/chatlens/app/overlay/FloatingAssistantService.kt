@@ -1149,7 +1149,7 @@ class FloatingAssistantService : Service() {
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
         val settingsTitleTv = TextView(this).apply {
-            text = "发送与风格设定"
+            text = "回复风格与设定"
             setTextColor(palette.textPrimary)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
             typeface = Typeface.DEFAULT_BOLD
@@ -1271,7 +1271,7 @@ class FloatingAssistantService : Service() {
         dropdownRow.addView(goalTrigger)
         body.addView(dropdownRow)
 
-        // 4c. Inline 2-column dropdown picker
+        // 3b. Inline 2-column dropdown picker
         dropdownCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
@@ -1359,7 +1359,7 @@ class FloatingAssistantService : Service() {
             dropdownCard.visibility = View.VISIBLE
         }
 
-        // 4d. Tone header row + chip flow
+        // 3c. Tone header row + chip flow
         val styleHeader = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -1423,7 +1423,7 @@ class FloatingAssistantService : Service() {
         }
         body.addView(styleFlow)
 
-        // 4e. Compact single-line count selector
+        // 3d. Compact single-line count selector
         val countRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -1450,7 +1450,7 @@ class FloatingAssistantService : Service() {
         }
         body.addView(countRow)
 
-        // 4f. Optional persona summary row (only shown when non-empty)
+        // 3e. Optional persona summary row (only shown when non-empty)
         personaRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -1485,7 +1485,7 @@ class FloatingAssistantService : Service() {
         settingsCard.addView(settingsBodyWrap)
         root.addView(settingsCard)
 
-        // 5. Bottom actions
+        // 4. Bottom actions
         val actions = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.END or Gravity.CENTER_VERTICAL

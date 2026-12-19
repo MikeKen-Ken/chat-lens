@@ -1,5 +1,8 @@
 package com.chatlens.app.overlay
 
+import android.animation.Animator
+import android.animation.AnimatorListenerAdapter
+import android.animation.ValueAnimator
 import android.app.Activity
 import android.app.Notification
 import android.app.NotificationChannel
@@ -37,8 +40,10 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.WindowInsets
 import android.view.WindowManager
+import android.view.animation.DecelerateInterpolator
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -68,6 +73,11 @@ import com.chatlens.core.capture.AutoStep
 import com.chatlens.core.capture.CaptureMode
 import com.chatlens.core.capture.ScrollDirection
 import com.chatlens.core.capture.ScrollSamplerConfig
+import com.chatlens.core.overlay.BubbleDockMetrics
+import com.chatlens.core.overlay.BubbleDockMode
+import com.chatlens.core.overlay.BubbleEdge
+import com.chatlens.core.overlay.BubbleTapOutcome
+import com.chatlens.core.overlay.FloatingBubbleDockModel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -125,7 +135,12 @@ class FloatingAssistantService : Service() {
     private var lastPillCountText: String = "● 已采 0 屏"
     private var lastPillHintText: String = ""
     private var lastAppliedNightMode: Int = 0
+    private var lastAppliedOrientation: Int = Configuration.ORIENTATION_UNDEFINED
     private var activeOverlayRebuilder: (() -> Unit)? = null
+    private var bubbleDockMode: BubbleDockMode = BubbleDockMode.EXPANDED
+    private var bubbleEdge: BubbleEdge = BubbleEdge.LEFT
+    private var bubbleSnapAnimator: ValueAnimator? = null
+    private var activeBubbleExpander: (() -> Unit)? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -133,14 +148,17 @@ class FloatingAssistantService : Service() {
         settingsStore = SettingsStore(this)
         archiveStore = AnalysisArchiveStore(this)
         lastAppliedNightMode = OverlayTheme.nightModeBits(this)
+        lastAppliedOrientation = resources.configuration.orientation
         ensureNotificationChannel()
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         val nightBits = newConfig.uiMode and Configuration.UI_MODE_NIGHT_MASK
-        if (nightBits != lastAppliedNightMode) {
+        val orientationChanged = newConfig.orientation != lastAppliedOrientation
+        if (nightBits != lastAppliedNightMode || orientationChanged) {
             lastAppliedNightMode = nightBits
+            lastAppliedOrientation = newConfig.orientation
             if (currentView != null) {
                 activeOverlayRebuilder?.invoke()
             }
@@ -191,6 +209,8 @@ class FloatingAssistantService : Service() {
                 promoteForeground(capturing = false)
                 if (currentView == null) {
                     showIdleBubble()
+                } else {
+                    activeBubbleExpander?.invoke()
                 }
             }
         }
@@ -684,10 +704,22 @@ class FloatingAssistantService : Service() {
         }
     }
 
-    private fun showBubble(label: String, accent: Boolean, onClick: () -> Unit) {
+    private fun showBubble(
+        label: String,
+        accent: Boolean,
+        initialMode: BubbleDockMode = BubbleDockMode.EXPANDED,
+        onClick: () -> Unit,
+    ) {
         removeOverlay()
-        activeOverlayRebuilder = { showBubble(label, accent, onClick) }
-        val bubble = TextView(this).apply {
+        activeOverlayRebuilder = { showBubble(label, accent, bubbleDockMode, onClick) }
+
+        val anchor = settingsStore.loadBubbleAnchor()
+        bubbleEdge = BubbleEdge.fromSnapRight(anchor.snapRight)
+        bubbleDockMode = initialMode
+
+        val root = FrameLayout(this)
+
+        val expandedView = TextView(this).apply {
             text = label
             setTextColor(Color.WHITE)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
@@ -700,60 +732,435 @@ class FloatingAssistantService : Service() {
                 roundedBg(Color.parseColor("#E64B57D1"), dp(22).toFloat(), Color.parseColor("#55FFFFFF"))
             }
             elevation = dp(6).toFloat()
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+            )
+            visibility = if (initialMode == BubbleDockMode.EXPANDED) View.VISIBLE else View.GONE
         }
 
-        val (screenW, screenH) = resolveScreenSize()
-        val safeInsets = resolveSafeInsets()
-        val anchor = settingsStore.loadBubbleAnchor()
-        val minY = safeInsets.top + dp(10)
-        val maxY = (screenH - safeInsets.bottom - dp(58)).coerceAtLeast(minY)
-        val initialY = (minY + (maxY - minY) * anchor.yFraction).toInt().coerceIn(minY, maxY)
-        val estimatedWidth = if (accent) dp(92) else dp(60)
-        val initialX = if (anchor.snapRight) {
-            (screenW - estimatedWidth - dp(10)).coerceAtLeast(dp(10))
-        } else {
-            dp(10)
+        val dockedWidthPx = dp(22)
+        val dockedHeightPx = dp(50)
+        val dockPillWidthPx = dp(15)
+        val dockPillHeightPx = dp(44)
+        val dockCornerRadius = dp(9).toFloat()
+        val dockFillColor = if (accent) Color.parseColor("#DB237A5E") else Color.parseColor("#CC4B57D1")
+        val dockStrokeColor = if (accent) Color.parseColor("#886EE7B7") else Color.parseColor("#55FFFFFF")
+        val dockGripColor = if (accent) Color.parseColor("#FF86EFAC") else Color.parseColor("#E6FFFFFF")
+
+        val dockGripBar = View(this).apply {
+            background = roundedBg(dockGripColor, dp(2).toFloat())
+            layoutParams = FrameLayout.LayoutParams(dp(3), dp(16), Gravity.CENTER)
+        }
+        val dockHandlePill = FrameLayout(this).apply {
+            elevation = dp(4).toFloat()
+            addView(dockGripBar)
+            layoutParams = FrameLayout.LayoutParams(
+                dockPillWidthPx,
+                dockPillHeightPx,
+                if (bubbleEdge.isRight) Gravity.END or Gravity.CENTER_VERTICAL else Gravity.START or Gravity.CENTER_VERTICAL,
+            )
+        }
+        val dockedView = FrameLayout(this).apply {
+            addView(dockHandlePill)
+            layoutParams = FrameLayout.LayoutParams(dockedWidthPx, dockedHeightPx)
+            visibility = if (initialMode == BubbleDockMode.DOCKED) View.VISIBLE else View.GONE
         }
 
-        val params = baseOverlayParams(focusable = false).apply {
-            gravity = Gravity.TOP or Gravity.START
-            x = initialX
-            y = initialY
-        }
-
-        attachDragAndClick(
-            view = bubble,
-            params = params,
-            snapToEdge = true,
-            onTouchActive = { wakeBubbleAlpha(bubble) },
-            onTouchIdle = { scheduleBubbleDim(bubble) },
-            onClick = onClick,
-        )
-
-        addOverlay(bubble, params)
-        // Re-align exact right edge after first layout pass so bubble never clips off-screen.
-        if (anchor.snapRight) {
-            bubble.post {
-                val (sw, _) = resolveScreenSize()
-                params.x = (sw - bubble.width - dp(10)).coerceAtLeast(dp(10))
-                runCatching { windowManager.updateViewLayout(bubble, params) }
+        fun updateDockedEdgeVisual(edge: BubbleEdge) {
+            val lp = dockHandlePill.layoutParams as FrameLayout.LayoutParams
+            lp.gravity = if (edge.isRight) {
+                Gravity.END or Gravity.CENTER_VERTICAL
+            } else {
+                Gravity.START or Gravity.CENTER_VERTICAL
+            }
+            dockHandlePill.layoutParams = lp
+            dockHandlePill.background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadii = if (edge.isRight) {
+                    floatArrayOf(dockCornerRadius, dockCornerRadius, 0f, 0f, 0f, 0f, dockCornerRadius, dockCornerRadius)
+                } else {
+                    floatArrayOf(0f, 0f, dockCornerRadius, dockCornerRadius, dockCornerRadius, dockCornerRadius, 0f, 0f)
+                }
+                setColor(dockFillColor)
+                setStroke(dp(1), dockStrokeColor)
             }
         }
-        scheduleBubbleDim(bubble)
+
+        fun buildBubbleMetrics(): BubbleDockMetrics {
+            val (screenW, screenH) = resolveScreenSize()
+            val safeInsets = resolveSafeInsets()
+            val (expW, expH) = measureViewSize(expandedView)
+            return BubbleDockMetrics(
+                screenWidth = screenW,
+                screenHeight = screenH,
+                safeTop = safeInsets.top,
+                safeBottom = safeInsets.bottom,
+                expandedWidth = expW.coerceAtLeast(dp(56)),
+                expandedHeight = expH.coerceAtLeast(dp(38)),
+                dockedWidth = dockedWidthPx,
+                dockedHeight = dockedHeightPx,
+                expandedEdgeMargin = dp(10),
+                verticalMargin = dp(6),
+            )
+        }
+
+        root.addView(expandedView)
+        root.addView(dockedView)
+        root.alpha = if (initialMode == BubbleDockMode.DOCKED) 0.78f else 1f
+        updateDockedEdgeVisual(bubbleEdge)
+
+        val initialMetrics = buildBubbleMetrics()
+        val initialPos = FloatingBubbleDockModel.positionForFraction(
+            edge = bubbleEdge,
+            mode = initialMode,
+            yFraction = anchor.yFraction,
+            metrics = initialMetrics,
+        )
+        val params = baseOverlayParams(focusable = false).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = initialPos.x
+            y = initialPos.y
+        }
+
+        fun cancelBubbleAnimations() {
+            idleDimJob?.cancel()
+            idleDimJob = null
+            bubbleSnapAnimator?.cancel()
+            bubbleSnapAnimator = null
+            root.animate().cancel()
+            expandedView.animate().cancel()
+            expandedView.scaleX = 1f
+            expandedView.scaleY = 1f
+        }
+
+        fun applyBubbleMode(
+            targetMode: BubbleDockMode,
+            targetEdge: BubbleEdge,
+            animatePop: Boolean = false,
+        ) {
+            if (currentView !== root || !root.isAttachedToWindow) return
+            cancelBubbleAnimations()
+            val metrics = buildBubbleMetrics()
+            val fromHeight = if (bubbleDockMode == BubbleDockMode.DOCKED) {
+                metrics.dockedHeight
+            } else {
+                metrics.expandedHeight
+            }
+            bubbleDockMode = targetMode
+            bubbleEdge = targetEdge
+            updateDockedEdgeVisual(targetEdge)
+
+            expandedView.visibility = if (targetMode == BubbleDockMode.EXPANDED) View.VISIBLE else View.GONE
+            dockedView.visibility = if (targetMode == BubbleDockMode.DOCKED) View.VISIBLE else View.GONE
+            root.alpha = if (targetMode == BubbleDockMode.DOCKED) 0.78f else 1f
+
+            val targetPos = FloatingBubbleDockModel.transitionPosition(
+                currentY = params.y,
+                fromHeight = fromHeight,
+                targetEdge = targetEdge,
+                targetMode = targetMode,
+                metrics = metrics,
+            )
+            params.x = targetPos.x
+            params.y = targetPos.y
+            runCatching { windowManager.updateViewLayout(root, params) }
+
+            if (animatePop && targetMode == BubbleDockMode.EXPANDED) {
+                expandedView.scaleX = 0.88f
+                expandedView.scaleY = 0.88f
+                expandedView.animate()
+                    .scaleX(1f)
+                    .scaleY(1f)
+                    .setDuration(150L)
+                    .setInterpolator(DecelerateInterpolator())
+                    .start()
+            }
+            root.post {
+                if (currentView === root && root.isAttachedToWindow) {
+                    applyEdgeGestureExclusion(root)
+                    refreshOverlayScreenRect(root)
+                }
+            }
+        }
+
+        fun animateBubbleXTo(
+            targetX: Int,
+            durationMs: Long,
+            onComplete: (() -> Unit)? = null,
+        ) {
+            bubbleSnapAnimator?.cancel()
+            bubbleSnapAnimator = null
+            val startX = params.x
+            if (startX == targetX) {
+                onComplete?.invoke()
+                return
+            }
+            var cancelled = false
+            val animator = ValueAnimator.ofInt(startX, targetX).apply {
+                duration = durationMs
+                interpolator = DecelerateInterpolator()
+                addUpdateListener { valueAnimator ->
+                    if (cancelled || currentView !== root || !root.isAttachedToWindow) return@addUpdateListener
+                    params.x = valueAnimator.animatedValue as Int
+                    runCatching { windowManager.updateViewLayout(root, params) }
+                    refreshOverlayScreenRect(root)
+                }
+                addListener(object : AnimatorListenerAdapter() {
+                    override fun onAnimationCancel(animation: Animator) {
+                        cancelled = true
+                    }
+
+                    override fun onAnimationEnd(animation: Animator) {
+                        if (bubbleSnapAnimator === animation) {
+                            bubbleSnapAnimator = null
+                        }
+                        if (!cancelled && currentView === root && root.isAttachedToWindow) {
+                            onComplete?.invoke()
+                        }
+                    }
+                })
+            }
+            bubbleSnapAnimator = animator
+            animator.start()
+        }
+
+        fun scheduleBubbleAutoDock() {
+            if (bubbleDockMode == BubbleDockMode.DOCKED) return
+            idleDimJob?.cancel()
+            idleDimJob = serviceScope.launch {
+                delay(FloatingBubbleDockModel.DEFAULT_IDLE_DOCK_DELAY_MS)
+                if (currentView !== root || !root.isAttachedToWindow) return@launch
+                if (bubbleDockMode != BubbleDockMode.EXPANDED) return@launch
+                val metrics = buildBubbleMetrics()
+                val edge = bubbleEdge
+                val slideTargetX = if (edge.isRight) {
+                    (metrics.screenWidth - metrics.expandedWidth).coerceAtLeast(0)
+                } else {
+                    0
+                }
+                animateBubbleXTo(targetX = slideTargetX, durationMs = 140L) {
+                    applyBubbleMode(BubbleDockMode.DOCKED, edge, animatePop = false)
+                }
+            }
+        }
+
+        attachBubbleDragAndClick(
+            root = root,
+            params = params,
+            expandedView = expandedView,
+            dockedView = dockedView,
+            buildMetrics = ::buildBubbleMetrics,
+            onTouchDown = {
+                cancelBubbleAnimations()
+                if (bubbleDockMode == BubbleDockMode.EXPANDED) {
+                    root.alpha = 1f
+                }
+            },
+            onStartDragFromDocked = {
+                bubbleDockMode = BubbleDockMode.EXPANDED
+                expandedView.visibility = View.VISIBLE
+                dockedView.visibility = View.GONE
+                root.alpha = 1f
+            },
+            onTap = {
+                when (FloatingBubbleDockModel.onTap(bubbleDockMode)) {
+                    BubbleTapOutcome.EXPAND -> {
+                        applyBubbleMode(BubbleDockMode.EXPANDED, bubbleEdge, animatePop = true)
+                        scheduleBubbleAutoDock()
+                    }
+
+                    BubbleTapOutcome.TRIGGER_ACTION -> {
+                        cancelBubbleAnimations()
+                        onClick()
+                    }
+                }
+            },
+            onDragFinished = { snapResult ->
+                bubbleEdge = snapResult.edge
+                updateDockedEdgeVisual(snapResult.edge)
+                settingsStore.saveBubbleAnchor(
+                    BubbleAnchor(
+                        snapRight = snapResult.edge.isRight,
+                        yFraction = snapResult.yFraction,
+                    ),
+                )
+                params.y = snapResult.position.y
+                runCatching { windowManager.updateViewLayout(root, params) }
+                animateBubbleXTo(targetX = snapResult.position.x, durationMs = 180L) {
+                    applyEdgeGestureExclusion(root)
+                    refreshOverlayScreenRect(root)
+                }
+                scheduleBubbleAutoDock()
+            },
+            onTouchCancelled = {
+                if (bubbleDockMode == BubbleDockMode.EXPANDED) {
+                    scheduleBubbleAutoDock()
+                }
+            },
+        )
+
+        activeBubbleExpander = {
+            if (currentView === root && root.isAttachedToWindow) {
+                if (bubbleDockMode == BubbleDockMode.DOCKED) {
+                    applyBubbleMode(BubbleDockMode.EXPANDED, bubbleEdge, animatePop = true)
+                } else {
+                    root.alpha = 1f
+                }
+                scheduleBubbleAutoDock()
+            }
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            root.addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
+                if (currentView === v) {
+                    applyEdgeGestureExclusion(v)
+                }
+            }
+        }
+
+        addOverlay(root, params)
+        root.post {
+            if (currentView !== root || !root.isAttachedToWindow) return@post
+            val metrics = buildBubbleMetrics()
+            if (bubbleEdge.isRight) {
+                val alignedX = FloatingBubbleDockModel.xFor(bubbleEdge, bubbleDockMode, metrics)
+                if (params.x != alignedX) {
+                    params.x = alignedX
+                    runCatching { windowManager.updateViewLayout(root, params) }
+                }
+            }
+            applyEdgeGestureExclusion(root)
+            refreshOverlayScreenRect(root)
+            if (initialMode == BubbleDockMode.EXPANDED) {
+                scheduleBubbleAutoDock()
+            }
+        }
     }
 
-    private fun wakeBubbleAlpha(view: View) {
-        idleDimJob?.cancel()
-        view.animate().cancel()
-        view.alpha = 1f
+    private fun measureViewSize(view: View): Pair<Int, Int> {
+        val spec = View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+        view.measure(spec, spec)
+        return view.measuredWidth to view.measuredHeight
     }
 
-    private fun scheduleBubbleDim(view: View) {
-        idleDimJob?.cancel()
-        idleDimJob = serviceScope.launch {
-            delay(3500L)
-            if (currentView === view) {
-                view.animate().alpha(0.55f).setDuration(260L).start()
+    private fun applyEdgeGestureExclusion(view: View) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && view.width > 0 && view.height > 0) {
+            view.systemGestureExclusionRects = listOf(Rect(0, 0, view.width, view.height))
+        }
+    }
+
+    private fun attachBubbleDragAndClick(
+        root: FrameLayout,
+        params: WindowManager.LayoutParams,
+        expandedView: View,
+        dockedView: View,
+        buildMetrics: () -> BubbleDockMetrics,
+        onTouchDown: () -> Unit,
+        onStartDragFromDocked: () -> Unit,
+        onTap: () -> Unit,
+        onDragFinished: (com.chatlens.core.overlay.BubbleSnapResult) -> Unit,
+        onTouchCancelled: () -> Unit,
+    ) {
+        var initialX = 0
+        var initialY = 0
+        var downRawX = 0f
+        var downRawY = 0f
+        var moved = false
+        val slop = dp(8)
+
+        root.setOnTouchListener { v, event ->
+            val metrics = buildMetrics()
+
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    onTouchDown()
+                    initialX = params.x
+                    initialY = params.y
+                    downRawX = event.rawX
+                    downRawY = event.rawY
+                    moved = false
+                    true
+                }
+
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = (event.rawX - downRawX).toInt()
+                    val dy = (event.rawY - downRawY).toInt()
+                    if (!moved && (abs(dx) > slop || abs(dy) > slop)) {
+                        moved = true
+                        if (bubbleDockMode == BubbleDockMode.DOCKED) {
+                            onStartDragFromDocked()
+                            val startPos = FloatingBubbleDockModel.resolveDragStartFromDocked(
+                                fingerRawX = event.rawX,
+                                fingerRawY = event.rawY,
+                                metrics = metrics,
+                            )
+                            params.x = startPos.x
+                            params.y = startPos.y
+                            initialX = startPos.x
+                            initialY = startPos.y
+                            downRawX = event.rawX
+                            downRawY = event.rawY
+                            runCatching { windowManager.updateViewLayout(v, params) }
+                            refreshOverlayScreenRect(v)
+                            return@setOnTouchListener true
+                        }
+                    }
+                    if (moved) {
+                        val moveDx = (event.rawX - downRawX).toInt()
+                        val moveDy = (event.rawY - downRawY).toInt()
+                        val activeWidth = if (bubbleDockMode == BubbleDockMode.DOCKED) {
+                            dockedView.width.takeIf { it > 0 } ?: metrics.dockedWidth
+                        } else {
+                            expandedView.width.takeIf { it > 0 } ?: metrics.expandedWidth
+                        }
+                        val activeHeight = if (bubbleDockMode == BubbleDockMode.DOCKED) {
+                            dockedView.height.takeIf { it > 0 } ?: metrics.dockedHeight
+                        } else {
+                            expandedView.height.takeIf { it > 0 } ?: metrics.expandedHeight
+                        }
+                        val maxX = (metrics.screenWidth - activeWidth).coerceAtLeast(0)
+                        params.x = (initialX + moveDx).coerceIn(0, maxX)
+                        params.y = FloatingBubbleDockModel.clampY(initialY + moveDy, activeHeight, metrics)
+                        runCatching { windowManager.updateViewLayout(v, params) }
+                        refreshOverlayScreenRect(v)
+                    }
+                    true
+                }
+
+                MotionEvent.ACTION_UP -> {
+                    if (!moved) {
+                        onTap()
+                    } else {
+                        val snapResult = FloatingBubbleDockModel.resolveSnapAfterDrag(
+                            currentX = params.x,
+                            currentY = params.y,
+                            viewWidth = expandedView.width.takeIf { it > 0 } ?: metrics.expandedWidth,
+                            viewHeight = expandedView.height.takeIf { it > 0 } ?: metrics.expandedHeight,
+                            metrics = metrics,
+                        )
+                        onDragFinished(snapResult)
+                    }
+                    true
+                }
+
+                MotionEvent.ACTION_CANCEL -> {
+                    if (moved) {
+                        val snapResult = FloatingBubbleDockModel.resolveSnapAfterDrag(
+                            currentX = params.x,
+                            currentY = params.y,
+                            viewWidth = expandedView.width.takeIf { it > 0 } ?: metrics.expandedWidth,
+                            viewHeight = expandedView.height.takeIf { it > 0 } ?: metrics.expandedHeight,
+                            metrics = metrics,
+                        )
+                        onDragFinished(snapResult)
+                    } else {
+                        onTouchCancelled()
+                    }
+                    true
+                }
+
+                else -> false
             }
         }
     }
@@ -2070,6 +2477,9 @@ class FloatingAssistantService : Service() {
     private fun removeOverlay() {
         idleDimJob?.cancel()
         idleDimJob = null
+        bubbleSnapAnimator?.cancel()
+        bubbleSnapAnimator = null
+        activeBubbleExpander = null
         activeOverlayRebuilder = null
         overlayScreenRect = null
         currentView?.let { runCatching { windowManager.removeView(it) } }

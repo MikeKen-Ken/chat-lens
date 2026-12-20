@@ -50,6 +50,7 @@ enum class AutoStep {
     SWIPE_AGAIN,
     FINISH_REACHED_END,
     FINISH_FULL,
+    FINISH_INTERRUPTED,
 }
 
 /**

@@ -13,10 +13,13 @@ import android.util.DisplayMetrics
 import android.view.Display
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
+import com.chatlens.core.capture.ForegroundAppGuard
+import com.chatlens.core.capture.ForegroundSnapshot
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.resume
 import kotlin.math.abs
 
@@ -26,12 +29,17 @@ import kotlin.math.abs
  */
 class ChatLensAccessibilityService : AccessibilityService() {
 
+    @Volatile
+    private var lastForegroundPackage: String? = null
+    private val foregroundEventSeq = AtomicLong(0L)
+
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
+        lastForegroundPackage = null
         if (instance === this) {
             instance = null
         }
@@ -39,6 +47,7 @@ class ChatLensAccessibilityService : AccessibilityService() {
     }
 
     override fun onDestroy() {
+        lastForegroundPackage = null
         if (instance === this) {
             instance = null
         }
@@ -46,7 +55,17 @@ class ChatLensAccessibilityService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        // Intentionally empty: window content retrieval is disabled.
+        if (event?.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return
+        val pkg = event.packageName?.toString()?.trim()
+        if (!ForegroundAppGuard.isIgnorablePackage(pkg, packageName)) {
+            lastForegroundPackage = pkg
+            foregroundEventSeq.incrementAndGet()
+        }
+    }
+
+    fun currentForegroundSnapshot(): ForegroundSnapshot {
+        val seq = foregroundEventSeq.get()
+        return ForegroundSnapshot(lastForegroundPackage, seq)
     }
 
     override fun onInterrupt() {

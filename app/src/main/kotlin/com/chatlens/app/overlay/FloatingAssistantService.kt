@@ -18,6 +18,8 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.content.res.Configuration
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.Rect
@@ -36,6 +38,7 @@ import android.text.Editable
 import android.text.InputType
 import android.text.TextUtils
 import android.text.TextWatcher
+import android.util.Base64
 import android.util.DisplayMetrics
 import android.util.TypedValue
 import android.view.Display
@@ -50,6 +53,7 @@ import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -63,6 +67,7 @@ import com.chatlens.app.capture.AutoLongCaptureRunner
 import com.chatlens.app.capture.CaptureProgress
 import com.chatlens.app.capture.ProjectionConsentActivity
 import com.chatlens.app.capture.ScreenCaptureSession
+import com.chatlens.app.capture.cropBase64JpegFrame
 import com.chatlens.app.storage.AnalysisArchiveStore
 import com.chatlens.app.storage.BubbleAnchor
 import com.chatlens.app.storage.SettingsStore
@@ -94,8 +99,10 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
 
 /**
@@ -121,10 +128,12 @@ class FloatingAssistantService : Service() {
     private var analyzeJob: Job? = null
     private var autoJob: Job? = null
     private var idleDimJob: Job? = null
+    private var collapsedMemoryTtlJob: Job? = null
 
     private var sessionMode: CaptureMode = CaptureMode.AUTO_SCROLL
     private var lastFrames: List<CapturedFrame> = emptyList()
     private var lastCaptureIncludesTailFrame: Boolean = false
+    private var lastCaptureWasCropped: Boolean = true
     private var lastArchiveRecordId: String? = null
     private var screenOffReceiverRegistered: Boolean = false
 
@@ -250,11 +259,12 @@ class FloatingAssistantService : Service() {
                 }
             }
         }
-        return START_STICKY
+        return START_NOT_STICKY
     }
 
     override fun onDestroy() {
         _isRunning.value = false
+        cancelCollapsedMemoryTtl()
         if (screenOffReceiverRegistered) {
             runCatching { unregisterReceiver(screenOffReceiver) }
             screenOffReceiverRegistered = false
@@ -271,6 +281,7 @@ class FloatingAssistantService : Service() {
 
     private fun startManualScrollCapture(resultCode: Int, data: Intent) {
         if (!ensureOverlayPermission()) return
+        cancelCollapsedMemoryTtl()
         autoJob?.cancel()
         autoJob = null
         cancelAnalysis()
@@ -279,6 +290,7 @@ class FloatingAssistantService : Service() {
         lastCaptureIncludesTailFrame = false
 
         val settings = settingsStore.load()
+        lastCaptureWasCropped = settings.cropSensitiveBars
         sessionMode = if (settings.captureMode == CaptureMode.AUTO_SCROLL) {
             if (ChatLensAccessibilityService.isConnected()) {
                 CaptureMode.AUTO_SCROLL
@@ -306,6 +318,11 @@ class FloatingAssistantService : Service() {
             config = samplerConfig,
             imageDetailMode = settings.imageDetailMode,
             excludeOverlayRect = { overlayScreenRect },
+            cropSensitiveBars = settings.cropSensitiveBars,
+            safeInsetsProvider = {
+                val insets = resolveSafeInsets()
+                insets.top to insets.bottom
+            },
             onProgress = { progress ->
                 serviceScope.launch {
                     if (createdSession != null && captureSession === createdSession) {
@@ -392,6 +409,7 @@ class FloatingAssistantService : Service() {
                 val finalHint = when (outcome) {
                     AutoStep.FINISH_REACHED_END -> "$reachedLabel，共 $count 屏，点「总结」"
                     AutoStep.FINISH_FULL -> "已达 $count 屏上限，点「总结」"
+                    AutoStep.FINISH_INTERRUPTED -> "已安全中止自动采屏，共 $count 屏，点「总结」"
                     else -> "自动采屏已停止，共 $count 屏，点「总结」"
                 }
                 lastPillHintText = finalHint
@@ -405,6 +423,7 @@ class FloatingAssistantService : Service() {
         val activeSession = captureSession ?: return
         if (sessionMode == CaptureMode.AUTO_SCROLL) {
             sessionMode = CaptureMode.MANUAL
+            activeSession.clearAutoInterrupted()
             refreshPillModeUi()
             settingsStore.saveCaptureMode(CaptureMode.MANUAL)
             val pendingAuto = autoJob
@@ -717,9 +736,16 @@ class FloatingAssistantService : Service() {
         captureSession = null
     }
 
+    private fun cancelCollapsedMemoryTtl() {
+        collapsedMemoryTtlJob?.cancel()
+        collapsedMemoryTtlJob = null
+    }
+
     private fun clearMemoryFrames() {
+        cancelCollapsedMemoryTtl()
         lastFrames = emptyList()
         lastCaptureIncludesTailFrame = false
+        lastCaptureWasCropped = true
         lastArchiveRecordId = null
         lastExtraInstruction = ""
         lastAttemptLoadingLabel = ""
@@ -746,6 +772,7 @@ class FloatingAssistantService : Service() {
     // region Overlay Views
 
     private fun showIdleBubble() {
+        cancelCollapsedMemoryTtl()
         collapsedRestore = null
         showBubble(label = "屏语", accent = false) {
             launchProjectionConsent()
@@ -754,8 +781,28 @@ class FloatingAssistantService : Service() {
 
     private fun collapseTo(label: String, restore: () -> Unit) {
         removeOverlay()
+        cancelCollapsedMemoryTtl()
         collapsedRestore = restore
+        collapsedMemoryTtlJob = serviceScope.launch {
+            delay(COLLAPSED_MEMORY_TTL_MS)
+            collapsedMemoryTtlJob = null
+            if (collapsedRestore != null && captureSession == null && analyzeJob?.isActive != true) {
+                clearMemoryFrames()
+                if (Settings.canDrawOverlays(this@FloatingAssistantService)) {
+                    showIdleBubble()
+                } else {
+                    removeOverlay()
+                    stopSelf()
+                }
+                Toast.makeText(
+                    this@FloatingAssistantService,
+                    "长时间未使用，已自动清空暂存画面",
+                    Toast.LENGTH_SHORT,
+                ).show()
+            }
+        }
         showBubble(label = label, accent = true) {
+            cancelCollapsedMemoryTtl()
             val r = collapsedRestore
             collapsedRestore = null
             if (r != null) {
@@ -1472,7 +1519,30 @@ class FloatingAssistantService : Service() {
         val styles = settings.selectedReplyStyleIds.toMutableList()
         var persona = settings.personaHint
         var perStyle = settings.repliesPerStyle
+        var cropPrefEnabled = settings.cropSensitiveBars
+        var cropInProgress = false
         var openDropdown: String? = null
+
+        val thumbBitmaps = mutableListOf<Bitmap>()
+        val thumbImageViews = mutableListOf<ImageView>()
+        var thumbLoadJob: Job? = null
+        var cropJob: Job? = null
+        var panelDetached = false
+        var thumbGen = 0L
+
+        fun recycleThumbBitmaps() {
+            thumbGen += 1L
+            thumbLoadJob?.cancel()
+            thumbLoadJob = null
+            for (iv in thumbImageViews) {
+                iv.setImageDrawable(null)
+            }
+            thumbImageViews.clear()
+            for (bmp in thumbBitmaps) {
+                if (!bmp.isRecycled) bmp.recycle()
+            }
+            thumbBitmaps.clear()
+        }
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -1480,6 +1550,20 @@ class FloatingAssistantService : Service() {
             background = roundedBg(palette.panelBg, dp(18).toFloat(), palette.panelBorder)
             elevation = dp(10).toFloat()
         }
+        root.addOnAttachStateChangeListener(
+            object : View.OnAttachStateChangeListener {
+                override fun onViewAttachedToWindow(v: View) {
+                    panelDetached = false
+                }
+
+                override fun onViewDetachedFromWindow(v: View) {
+                    panelDetached = true
+                    cropJob?.cancel()
+                    cropJob = null
+                    recycleThumbBitmaps()
+                }
+            },
+        )
 
         // 1. Header bar
         val header = LinearLayout(this).apply {
@@ -1504,8 +1588,8 @@ class FloatingAssistantService : Service() {
         header.addView(statusTv)
         root.addView(header)
 
-        if (lastCaptureIncludesTailFrame && !fromResult) {
-            val tailNotice = TextView(this).apply {
+        val tailNotice: TextView? = if (!fromResult) {
+            TextView(this).apply {
                 text = "含自动补抓的当前尾屏，请确认无敏感通知"
                 setTextColor(if (palette.isDark) Color.parseColor("#FFE08A") else Color.parseColor("#92400E"))
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
@@ -1515,19 +1599,72 @@ class FloatingAssistantService : Service() {
                     dp(10).toFloat(),
                     if (palette.isDark) Color.parseColor("#B4881E") else Color.parseColor("#D97706"),
                 )
+                visibility = if (lastCaptureIncludesTailFrame) View.VISIBLE else View.GONE
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT,
                 ).apply {
                     topMargin = dp(8)
                 }
-            }
-            root.addView(tailNotice)
+            }.also { root.addView(it) }
+        } else {
+            null
         }
 
         val (screenW, screenH) = resolveScreenSize()
         val safeInsets = resolveSafeInsets()
         val usableHeight = (screenH - safeInsets.top - safeInsets.bottom).coerceAtLeast(dp(360))
+        val thumbHeightPx = dp(if (usableHeight < dp(520)) 64 else 82)
+        val thumbWidthPx = dp(if (usableHeight < dp(520)) 46 else 58)
+        val thumbDecodeTargetW = thumbWidthPx.coerceAtLeast(120)
+        val thumbDecodeTargetH = thumbHeightPx.coerceAtLeast(160)
+
+        // 1b. Horizontal thumbnail strip (tap to preview, tap ✕ to remove single frame)
+        val thumbScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                topMargin = dp(8)
+            }
+        }
+        val thumbRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        thumbScroll.addView(thumbRow)
+        root.addView(thumbScroll)
+
+        // 1c. Compact privacy crop toggle row
+        val cropToggleRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(10), dp(7), dp(10), dp(7))
+            background = roundedBg(palette.cardBg, dp(10).toFloat(), palette.cardBorder)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                topMargin = dp(6)
+            }
+        }
+        val cropToggleLabel = TextView(this).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            typeface = Typeface.DEFAULT_BOLD
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val cropToggleBadge = TextView(this).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(7), dp(2), dp(7), dp(2))
+        }
+        cropToggleRow.addView(cropToggleLabel)
+        cropToggleRow.addView(space(dp(6)))
+        cropToggleRow.addView(cropToggleBadge)
+        root.addView(cropToggleRow)
 
         val styleChips = mutableListOf<Pair<String, TextView>>()
         val countChips = mutableListOf<Pair<Int, TextView>>()
@@ -1549,6 +1686,145 @@ class FloatingAssistantService : Service() {
         lateinit var clearPersonaBtn: TextView
         lateinit var sendBtn: TextView
         lateinit var refreshAll: () -> Unit
+        lateinit var populateThumbStrip: () -> Unit
+
+        fun deleteFrameAt(index: Int) {
+            if (cropInProgress) return
+            val oldSize = lastFrames.size
+            if (index !in 0 until oldSize) return
+            val removedLast = index == oldSize - 1
+            val remaining = lastFrames.toMutableList()
+                .apply { removeAt(index) }
+                .mapIndexed { idx, frame -> frame.copy(index = idx + 1) }
+            lastFrames = remaining
+            if (removedLast && lastCaptureIncludesTailFrame) {
+                lastCaptureIncludesTailFrame = false
+            }
+            activeAnalysisSession = null
+            if (remaining.isEmpty()) {
+                clearMemoryFrames()
+                Toast.makeText(this@FloatingAssistantService, "已清空全部画面", Toast.LENGTH_SHORT).show()
+                showIdleBubble()
+                return
+            }
+            refreshAll()
+            populateThumbStrip()
+        }
+
+        populateThumbStrip = {
+            recycleThumbBitmaps()
+            thumbRow.removeAllViews()
+            val framesSnapshot = lastFrames.toList()
+            val imageViewsForGen = ArrayList<ImageView>(framesSnapshot.size)
+            for ((idx, frame) in framesSnapshot.withIndex()) {
+                val isTailFrame = lastCaptureIncludesTailFrame && idx == framesSnapshot.lastIndex
+                val card = FrameLayout(this).apply {
+                    setPadding(dp(1), dp(1), dp(1), dp(1))
+                    background = roundedBg(palette.cardBg, dp(8).toFloat(), palette.cardBorder)
+                    clipToOutline = true
+                    layoutParams = LinearLayout.LayoutParams(thumbWidthPx, thumbHeightPx).apply {
+                        if (idx < framesSnapshot.lastIndex) marginEnd = dp(8)
+                    }
+                    setOnClickListener {
+                        if (cropInProgress) return@setOnClickListener
+                        showFramePreviewOverlay(
+                            initialIndex = idx,
+                            fromResult = fromResult,
+                            expandSettingsInitially = settingsExpanded,
+                        )
+                    }
+                }
+                val iv = ImageView(this).apply {
+                    scaleType = ImageView.ScaleType.CENTER_CROP
+                    contentDescription = "第 ${idx + 1} 屏缩略图"
+                    layoutParams = FrameLayout.LayoutParams(
+                        FrameLayout.LayoutParams.MATCH_PARENT,
+                        FrameLayout.LayoutParams.MATCH_PARENT,
+                    )
+                }
+                card.addView(iv)
+                thumbImageViews.add(iv)
+                imageViewsForGen.add(iv)
+
+                val badge = TextView(this).apply {
+                    text = if (isTailFrame) "${idx + 1}·尾" else "#${idx + 1}"
+                    setTextColor(Color.WHITE)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
+                    typeface = Typeface.DEFAULT_BOLD
+                    setPadding(dp(4), dp(1), dp(4), dp(1))
+                    background = roundedBg(
+                        if (isTailFrame) Color.parseColor("#E6D97706") else Color.parseColor("#B3000000"),
+                        dp(5).toFloat(),
+                    )
+                    layoutParams = FrameLayout.LayoutParams(
+                        FrameLayout.LayoutParams.WRAP_CONTENT,
+                        FrameLayout.LayoutParams.WRAP_CONTENT,
+                        Gravity.BOTTOM or Gravity.START,
+                    ).apply {
+                        marginStart = dp(3)
+                        bottomMargin = dp(3)
+                    }
+                }
+                card.addView(badge)
+
+                val removeBtn = TextView(this).apply {
+                    text = "✕"
+                    setTextColor(Color.WHITE)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+                    typeface = Typeface.DEFAULT_BOLD
+                    gravity = Gravity.CENTER
+                    filterTouchesWhenObscured = true
+                    contentDescription = "删除第 ${idx + 1} 屏"
+                    background = roundedBg(Color.parseColor("#D9C6364B"), dp(11).toFloat())
+                    layoutParams = FrameLayout.LayoutParams(dp(22), dp(22), Gravity.TOP or Gravity.END).apply {
+                        topMargin = dp(2)
+                        marginEnd = dp(2)
+                    }
+                    setOnClickListener {
+                        deleteFrameAt(idx)
+                    }
+                }
+                card.addView(removeBtn)
+                thumbRow.addView(card)
+            }
+
+            val gen = ++thumbGen
+            thumbLoadJob = serviceScope.launch {
+                for ((idx, frame) in framesSnapshot.withIndex()) {
+                    val targetIv = imageViewsForGen.getOrNull(idx) ?: break
+                    val decodedRef = AtomicReference<Bitmap?>(null)
+                    val decoded = try {
+                        withContext(Dispatchers.Default) {
+                            if (!isActive) return@withContext null
+                            val bmp = decodeBase64SampledBitmap(
+                                base64 = frame.jpegBase64,
+                                targetWidthPx = thumbDecodeTargetW,
+                                targetHeightPx = thumbDecodeTargetH,
+                            )
+                            if (!isActive) {
+                                if (bmp != null && !bmp.isRecycled) bmp.recycle()
+                                null
+                            } else {
+                                decodedRef.set(bmp)
+                                bmp
+                            }
+                        }
+                    } catch (ce: CancellationException) {
+                        decodedRef.getAndSet(null)?.let { if (!it.isRecycled) it.recycle() }
+                        throw ce
+                    }
+                    decodedRef.set(null)
+                    if (decoded != null) {
+                        if (panelDetached || gen != thumbGen || !isActive || currentView !== root) {
+                            if (!decoded.isRecycled) decoded.recycle()
+                            return@launch
+                        }
+                        thumbBitmaps.add(decoded)
+                        targetIv.setImageBitmap(decoded)
+                    }
+                }
+            }
+        }
 
         fun hideKeyboard() {
             runCatching {
@@ -1589,7 +1865,7 @@ class FloatingAssistantService : Service() {
             importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
             isSingleLine = false
             minLines = 2
-            maxLines = 4
+            maxLines = 3
             gravity = Gravity.TOP or Gravity.START
             setPadding(dp(12), dp(10), dp(12), dp(10))
             background = roundedBg(palette.cardBg, dp(12).toFloat(), palette.accent.copyAlpha(0.55f))
@@ -1599,7 +1875,7 @@ class FloatingAssistantService : Service() {
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
             ).apply {
-                topMargin = dp(10)
+                topMargin = dp(8)
             }
             setOnFocusChangeListener { _, hasFocus ->
                 if (hasFocus && openDropdown != null) {
@@ -1678,7 +1954,9 @@ class FloatingAssistantService : Service() {
             },
         )
 
-        val maxBodyHeight = (usableHeight * 0.42f).toInt()
+        val maxBodyHeight = (usableHeight * if (usableHeight < dp(520)) 0.24f else 0.30f)
+            .toInt()
+            .coerceAtLeast(dp(96))
         val scroll = object : ScrollView(this) {
             override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
                 val incomingMode = MeasureSpec.getMode(heightMeasureSpec)
@@ -2004,6 +2282,7 @@ class FloatingAssistantService : Service() {
             }
         }
         sendBtn = makePillButton("发送分析", palette.accent, Color.WHITE, filterObscured = true) {
+            if (cropInProgress) return@makePillButton
             analyzeCachedFrames(
                 extraInstruction = draftExtraInstruction.trim(),
                 fromSettingsEdit = fromResult,
@@ -2017,7 +2296,38 @@ class FloatingAssistantService : Service() {
         root.addView(actions)
 
         refreshAll = {
+            title.text = "发送前确认 · ${lastFrames.size} 屏"
+            tailNotice?.visibility = if (lastCaptureIncludesTailFrame && !fromResult) View.VISIBLE else View.GONE
             sendBtn.text = "发送分析 (${lastFrames.size}图)"
+            sendBtn.isEnabled = !cropInProgress
+            sendBtn.alpha = if (cropInProgress) 0.55f else 1f
+
+            cropToggleLabel.text = when {
+                cropInProgress -> "遮蔽顶底敏感区：处理中…"
+                cropPrefEnabled -> "遮蔽顶底敏感区：已开启"
+                else -> "遮蔽顶底敏感区：已关闭"
+            }
+            cropToggleBadge.text = when {
+                cropInProgress -> "裁剪中"
+                !cropPrefEnabled && lastCaptureWasCropped -> "本批已裁剪"
+                cropPrefEnabled && lastCaptureWasCropped -> "本批生效"
+                else -> "本批未裁剪"
+            }
+            if (cropPrefEnabled) {
+                cropToggleRow.background = roundedBg(
+                    palette.modeAutoBg,
+                    dp(10).toFloat(),
+                    palette.modeAutoFg.copyAlpha(0.35f),
+                )
+                cropToggleLabel.setTextColor(palette.modeAutoFg)
+                cropToggleBadge.setTextColor(palette.modeAutoFg)
+                cropToggleBadge.background = roundedBg(palette.panelBg.copyAlpha(0.65f), dp(8).toFloat())
+            } else {
+                cropToggleRow.background = roundedBg(palette.cardBg, dp(10).toFloat(), palette.cardBorder)
+                cropToggleLabel.setTextColor(palette.textSecondary)
+                cropToggleBadge.setTextColor(palette.textMuted)
+                cropToggleBadge.background = roundedBg(palette.neutralBtnBg, dp(8).toFloat())
+            }
 
             settingsSummaryTv.text = ChatPresets.formatPreSendSettingsSummary(
                 relationId = relationId,
@@ -2068,6 +2378,65 @@ class FloatingAssistantService : Service() {
             populateDropdownMenu(if (settingsExpanded) openDropdown else null)
         }
 
+        cropToggleRow.setOnClickListener {
+            if (cropInProgress) return@setOnClickListener
+            val next = !cropPrefEnabled
+            cropPrefEnabled = next
+            settingsStore.saveCropSensitiveBars(next)
+            if (next && !lastCaptureWasCropped) {
+                val snapshot = lastFrames.toList()
+                val quality = settings.imageDetailMode.jpegQuality
+                cropInProgress = true
+                refreshAll()
+                cropJob?.cancel()
+                cropJob = serviceScope.launch {
+                    try {
+                        val croppedFrames = withContext(Dispatchers.Default) {
+                            snapshot.mapIndexed { idx, frame ->
+                                if (!isActive) return@withContext null
+                                cropBase64JpegFrame(frame, quality).copy(index = idx + 1)
+                            }
+                        }
+                        if (croppedFrames != null && !panelDetached && currentView === root) {
+                            lastFrames = croppedFrames
+                            activeAnalysisSession = null
+                            lastCaptureWasCropped = true
+                            cropInProgress = false
+                            refreshAll()
+                            populateThumbStrip()
+                            Toast.makeText(
+                                this@FloatingAssistantService,
+                                "已裁剪当前截图顶底敏感区",
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                        }
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } finally {
+                        cropJob = null
+                        if (cropInProgress) {
+                            cropInProgress = false
+                            if (!panelDetached && currentView === root) {
+                                refreshAll()
+                            }
+                        }
+                    }
+                }
+            } else if (!next && lastCaptureWasCropped) {
+                refreshAll()
+                Toast.makeText(
+                    this,
+                    "已关闭，下次采屏生效（当前截图已裁剪）",
+                    Toast.LENGTH_SHORT,
+                ).show()
+            } else if (next && lastCaptureWasCropped) {
+                refreshAll()
+                Toast.makeText(this, "已开启，下次采屏生效", Toast.LENGTH_SHORT).show()
+            } else {
+                refreshAll()
+                Toast.makeText(this, "已关闭遮蔽顶底敏感区", Toast.LENGTH_SHORT).show()
+            }
+        }
         settingsHeader.setOnClickListener {
             hideKeyboard()
             settingsExpanded = !settingsExpanded
@@ -2096,6 +2465,280 @@ class FloatingAssistantService : Service() {
             softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
         }
         addOverlay(root, params)
+        if (currentView === root) {
+            populateThumbStrip()
+        }
+    }
+
+    private fun showFramePreviewOverlay(
+        initialIndex: Int,
+        fromResult: Boolean,
+        expandSettingsInitially: Boolean,
+    ) {
+        removeOverlay()
+        if (lastFrames.isEmpty()) {
+            showIdleBubble()
+            return
+        }
+        var currentIndex = initialIndex.coerceIn(0, lastFrames.lastIndex)
+        activeOverlayRebuilder = {
+            showFramePreviewOverlay(
+                initialIndex = currentIndex,
+                fromResult = fromResult,
+                expandSettingsInitially = expandSettingsInitially,
+            )
+        }
+        val palette = OverlayTheme.resolve(this)
+        val (screenW, screenH) = resolveScreenSize()
+        val safeInsets = resolveSafeInsets()
+        val usableHeight = (screenH - safeInsets.top - safeInsets.bottom).coerceAtLeast(dp(360))
+        val previewTargetW = minOf(screenW, 1280).coerceAtLeast(360)
+        val previewTargetH = minOf(usableHeight, 1920).coerceAtLeast(480)
+
+        val previewBitmaps = mutableListOf<Bitmap>()
+        var previewJob: Job? = null
+        var previewDetached = false
+        var previewGen = 0L
+
+        lateinit var previewImageView: ImageView
+        fun recyclePreviewBitmaps() {
+            previewGen += 1L
+            previewJob?.cancel()
+            previewJob = null
+            previewImageView.setImageDrawable(null)
+            for (bmp in previewBitmaps) {
+                if (!bmp.isRecycled) bmp.recycle()
+            }
+            previewBitmaps.clear()
+        }
+
+        val previewRoot = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+            background = roundedBg(palette.panelBg, dp(18).toFloat(), palette.panelBorder)
+            elevation = dp(12).toFloat()
+        }
+        previewRoot.addOnAttachStateChangeListener(
+            object : View.OnAttachStateChangeListener {
+                override fun onViewAttachedToWindow(v: View) {
+                    previewDetached = false
+                }
+
+                override fun onViewDetachedFromWindow(v: View) {
+                    previewDetached = true
+                    recyclePreviewBitmaps()
+                }
+            },
+        )
+
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val titleTv = TextView(this).apply {
+            setTextColor(palette.textPrimary)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            typeface = Typeface.DEFAULT_BOLD
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val tailBadgeTv = TextView(this).apply {
+            text = "尾屏"
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(6), dp(2), dp(6), dp(2))
+            background = roundedBg(Color.parseColor("#E6D97706"), dp(8).toFloat())
+            visibility = View.GONE
+        }
+        header.addView(titleTv)
+        header.addView(tailBadgeTv)
+        previewRoot.addView(header)
+
+        val imageContainer = FrameLayout(this).apply {
+            background = roundedBg(Color.parseColor("#FF101218"), dp(12).toFloat())
+            clipToOutline = true
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                0,
+                1f,
+            ).apply {
+                topMargin = dp(10)
+                bottomMargin = dp(10)
+            }
+        }
+        previewImageView = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            contentDescription = "聊天截图大图预览"
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+            )
+        }
+        imageContainer.addView(previewImageView)
+        previewRoot.addView(imageContainer)
+
+        val actionsScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            )
+        }
+        val actionsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+
+        lateinit var prevBtn: TextView
+        lateinit var nextBtn: TextView
+        lateinit var renderPreview: () -> Unit
+
+        prevBtn = makePillButton("上一张", palette.neutralBtnBg, palette.neutralBtnFg) {
+            if (currentIndex > 0) {
+                currentIndex -= 1
+                renderPreview()
+            }
+        }
+        nextBtn = makePillButton("下一张", palette.neutralBtnBg, palette.neutralBtnFg) {
+            if (currentIndex < lastFrames.lastIndex) {
+                currentIndex += 1
+                renderPreview()
+            }
+        }
+        val deleteBtn = makePillButton("删除此屏", palette.dangerBtnBg, palette.dangerBtnFg, filterObscured = true) {
+            val oldSize = lastFrames.size
+            if (currentIndex !in 0 until oldSize) return@makePillButton
+            val removedLast = currentIndex == oldSize - 1
+            val remaining = lastFrames.toMutableList()
+                .apply { removeAt(currentIndex) }
+                .mapIndexed { idx, frame -> frame.copy(index = idx + 1) }
+            lastFrames = remaining
+            if (removedLast && lastCaptureIncludesTailFrame) {
+                lastCaptureIncludesTailFrame = false
+            }
+            activeAnalysisSession = null
+            if (remaining.isEmpty()) {
+                clearMemoryFrames()
+                Toast.makeText(this@FloatingAssistantService, "已清空全部画面", Toast.LENGTH_SHORT).show()
+                showIdleBubble()
+                return@makePillButton
+            }
+            currentIndex = currentIndex.coerceAtMost(remaining.lastIndex)
+            renderPreview()
+        }
+        val backBtn = makePillButton("返回确认", palette.accent, Color.WHITE) {
+            showPreSendPanel(
+                fromResult = fromResult,
+                expandSettingsInitially = expandSettingsInitially,
+            )
+        }
+        actionsRow.addView(prevBtn)
+        actionsRow.addView(space(dp(6)))
+        actionsRow.addView(nextBtn)
+        actionsRow.addView(space(dp(6)))
+        actionsRow.addView(deleteBtn)
+        actionsRow.addView(space(dp(6)))
+        actionsRow.addView(backBtn)
+        actionsScroll.addView(actionsRow)
+        previewRoot.addView(actionsScroll)
+
+        renderPreview = {
+            if (lastFrames.isEmpty()) {
+                clearMemoryFrames()
+                showIdleBubble()
+            } else {
+                currentIndex = currentIndex.coerceIn(0, lastFrames.lastIndex)
+                val frame = lastFrames[currentIndex]
+                titleTv.text = "第 ${currentIndex + 1}/${lastFrames.size} 屏"
+                tailBadgeTv.visibility = if (lastCaptureIncludesTailFrame && currentIndex == lastFrames.lastIndex) {
+                    View.VISIBLE
+                } else {
+                    View.GONE
+                }
+                val canPrev = currentIndex > 0
+                val canNext = currentIndex < lastFrames.lastIndex
+                prevBtn.isEnabled = canPrev
+                prevBtn.alpha = if (canPrev) 1f else 0.4f
+                nextBtn.isEnabled = canNext
+                nextBtn.alpha = if (canNext) 1f else 0.4f
+
+                recyclePreviewBitmaps()
+                val gen = ++previewGen
+                previewJob = serviceScope.launch {
+                    val decodedRef = AtomicReference<Bitmap?>(null)
+                    val decoded = try {
+                        withContext(Dispatchers.Default) {
+                            if (!isActive) return@withContext null
+                            val bmp = decodeBase64SampledBitmap(
+                                base64 = frame.jpegBase64,
+                                targetWidthPx = previewTargetW,
+                                targetHeightPx = previewTargetH,
+                            )
+                            if (!isActive) {
+                                if (bmp != null && !bmp.isRecycled) bmp.recycle()
+                                null
+                            } else {
+                                decodedRef.set(bmp)
+                                bmp
+                            }
+                        }
+                    } catch (ce: CancellationException) {
+                        decodedRef.getAndSet(null)?.let { if (!it.isRecycled) it.recycle() }
+                        throw ce
+                    }
+                    decodedRef.set(null)
+                    if (decoded != null) {
+                        if (previewDetached || gen != previewGen || !isActive || currentView !== previewRoot) {
+                            if (!decoded.isRecycled) decoded.recycle()
+                            return@launch
+                        }
+                        previewBitmaps.add(decoded)
+                        previewImageView.setImageBitmap(decoded)
+                    }
+                }
+            }
+        }
+
+        val params = baseOverlayParams(focusable = true, secure = true).apply {
+            width = (screenW * 0.94f).toInt()
+            height = (usableHeight * 0.92f).toInt()
+            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            y = safeInsets.top + (usableHeight * 0.04f).toInt()
+        }
+        addOverlay(previewRoot, params)
+        if (currentView === previewRoot) {
+            renderPreview()
+        }
+    }
+
+    private fun decodeBase64SampledBitmap(
+        base64: String,
+        targetWidthPx: Int,
+        targetHeightPx: Int,
+    ): Bitmap? {
+        if (base64.isBlank()) return null
+        val bytes = runCatching { Base64.decode(base64, Base64.DEFAULT) }.getOrNull() ?: return null
+        val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, boundsOpts)
+        val srcW = boundsOpts.outWidth
+        val srcH = boundsOpts.outHeight
+        if (srcW <= 0 || srcH <= 0) return null
+
+        var sampleSize = 1
+        val safeTargetW = targetWidthPx.coerceAtLeast(1)
+        val safeTargetH = targetHeightPx.coerceAtLeast(1)
+        while (
+            sampleSize < 64 &&
+            (srcW / (sampleSize * 2)) >= safeTargetW &&
+            (srcH / (sampleSize * 2)) >= safeTargetH
+        ) {
+            sampleSize *= 2
+        }
+        val decodeOpts = BitmapFactory.Options().apply {
+            inSampleSize = sampleSize.coerceAtLeast(1)
+            inPreferredConfig = Bitmap.Config.RGB_565
+        }
+        return runCatching { BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts) }.getOrNull()
     }
 
     private fun showResultSheet(result: ChatAnalysisResult, frameCount: Int) {
@@ -2842,6 +3485,7 @@ class FloatingAssistantService : Service() {
 
         private const val CHANNEL_ID = "chatlens_overlay_channel"
         private const val NOTIFICATION_ID = 7102
+        private const val COLLAPSED_MEMORY_TTL_MS = 15L * 60L * 1000L
         private val URL_PATTERN = Regex("""https?://\S+""", RegexOption.IGNORE_CASE)
         private val VERIFY_CODE_PATTERN = Regex("""验证码|校验码|动态码""")
         private val MONEY_RISK_PATTERN = Regex("""转账|汇款|银行卡|安全账户|打款|刷单""")

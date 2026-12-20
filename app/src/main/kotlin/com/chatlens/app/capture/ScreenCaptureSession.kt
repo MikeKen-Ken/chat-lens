@@ -57,6 +57,8 @@ class ScreenCaptureSession(
     private val config: ScrollSamplerConfig = ScrollSamplerConfig(),
     private val imageDetailMode: ImageDetailMode = ImageDetailMode.STANDARD,
     private val excludeOverlayRect: () -> Rect? = { null },
+    private val cropSensitiveBars: Boolean = true,
+    private val safeInsetsProvider: () -> Pair<Int, Int> = { 0 to 0 },
     private val maxSessionDurationMs: Long = DEFAULT_MAX_SESSION_DURATION_MS,
     private val idleTimeoutMs: Long = DEFAULT_IDLE_TIMEOUT_MS,
     private val onProgress: (CaptureProgress) -> Unit,
@@ -72,6 +74,9 @@ class ScreenCaptureSession(
 
     @Volatile
     var autoReachedEnd: Boolean = false
+
+    @Volatile
+    var autoInterrupted: Boolean = false
 
     private var autoBlockStart: Int = -1
 
@@ -162,6 +167,7 @@ class ScreenCaptureSession(
                 lastFrameCapturedAtMs = now
                 autoActive = startInAutoMode
                 autoReachedEnd = false
+                autoInterrupted = false
                 autoBlockStart = -1
 
                 probeJob = scope.launch(Dispatchers.Default) {
@@ -206,12 +212,22 @@ class ScreenCaptureSession(
         autoReachedEnd = true
     }
 
+    fun markAutoInterrupted() {
+        autoInterrupted = true
+        autoReachedEnd = true
+    }
+
+    fun clearAutoInterrupted() {
+        autoInterrupted = false
+    }
+
     fun snapshotFrames(): List<CapturedFrame> = capturedFrames.toList()
 
     fun beginAutoBlock() {
         synchronized(probeLock) {
             autoBlockStart = capturedFrames.size
             autoReachedEnd = false
+            autoInterrupted = false
         }
     }
 
@@ -325,7 +341,7 @@ class ScreenCaptureSession(
                     activeFingerprint.minAlignedDiff(lastFp, 1) <= 0.025f &&
                     activeFingerprint.minAlignedChangedCellRatio(lastFp, maxRowShift = 1) <= 0.08f
 
-                if (!redundantAtAutoEnd && activeBitmap != null && activeFingerprint != null && !activeBitmap.isRecycled) {
+                if (!autoInterrupted && !redundantAtAutoEnd && activeBitmap != null && activeFingerprint != null && !activeBitmap.isRecycled) {
                     val now = SystemClock.elapsedRealtime()
                     val decision = sampler.requestTailCaptureIfNovel(activeFingerprint, now)
                     if (decision is SampleDecision.Capture) {
@@ -379,6 +395,7 @@ class ScreenCaptureSession(
             frameVersion = 0L
             autoActive = false
             autoReachedEnd = false
+            autoInterrupted = false
             autoBlockStart = -1
             sessionStartedAtMs = 0L
             lastFrameCapturedAtMs = 0L
@@ -428,9 +445,18 @@ class ScreenCaptureSession(
         capturedCount: Int,
         timestampMs: Long,
     ) {
+        val (safeTopPx, safeBottomPx) = if (cropSensitiveBars) {
+            val raw = runCatching { safeInsetsProvider() }.getOrDefault(0 to 0)
+            raw.first.coerceAtLeast(0) to raw.second.coerceAtLeast(0)
+        } else {
+            0 to 0
+        }
         val (b64, size) = activeBitmap.encodeForVisionModel(
             maxLongEdge = imageDetailMode.maxLongEdge,
             jpegQuality = imageDetailMode.jpegQuality,
+            cropSensitiveBars = cropSensitiveBars,
+            safeTopPx = safeTopPx,
+            safeBottomPx = safeBottomPx,
         )
         capturedFrames.add(
             CapturedFrame(
@@ -505,7 +531,7 @@ class ScreenCaptureSession(
         synchronized(probeLock) {
             if (!running.get()) return
             refreshLatestFrameLocked()
-            if (!manualForce && autoActive) return
+            if (!manualForce && (autoActive || autoInterrupted)) return
 
             val activeBitmap = lastBitmap ?: return
             val activeFingerprint = lastFingerprint ?: return

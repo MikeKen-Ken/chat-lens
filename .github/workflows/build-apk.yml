@@ -11,7 +11,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') }}
 
 jobs:
@@ -19,22 +19,18 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-    outputs:
-      has_keystore: ${{ steps.decode_keystore.outputs.has_keystore }}
-      sha256: ${{ steps.verify_apk.outputs.sha256 }}
-      size_bytes: ${{ steps.verify_apk.outputs.size_bytes }}
     steps:
       - name: Checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup JDK 17
-        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: 17
 
       - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@48b5f213c81028ace310571dc5ec0fbbca0b2947 # v4
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
         with:
           gradle-version: 8.10.2
 
@@ -45,43 +41,56 @@ jobs:
         run: gradle :app:assembleDebug
 
       - name: Upload debug APK artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ChatLens-debug-apk
           path: app/build/outputs/apk/debug/*.apk
           retention-days: 7
 
+      - name: Assemble unsigned release APK (verify R8 & ProGuard)
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        run: gradle :app:assembleRelease
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+        with:
+          gradle-version: 8.10.2
+
       - name: Decode release keystore
         id: decode_keystore
-        if: github.event_name != 'pull_request'
         env:
           KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
-          REF_NAME: ${{ github.ref }}
         run: |
-          if [ -z "$KEYSTORE_B64" ]; then
-            if [[ "$REF_NAME" == refs/tags/v* ]]; then
-              echo "Error: release tag build requires ANDROID_KEYSTORE_BASE64 secret."
-              exit 1
-            fi
-            echo "has_keystore=false" >> "$GITHUB_OUTPUT"
-            echo "No release keystore secret configured; skipping signed release build."
-            exit 0
-          fi
-          if [ -z "$KEYSTORE_PASS" ] || [ -z "$KEY_ALIAS" ] || [ -z "$KEY_PASS" ]; then
-            echo "Error: release signing secrets are incomplete."
+          if [ -z "$KEYSTORE_B64" ] || [ -z "$KEYSTORE_PASS" ] || [ -z "$KEY_ALIAS" ] || [ -z "$KEY_PASS" ]; then
+            echo "Error: release tag build requires all ANDROID_KEYSTORE_* signing secrets."
             exit 1
           fi
           KEYSTORE_PATH="$RUNNER_TEMP/chatlens-release.jks"
+          echo "keystore_path=$KEYSTORE_PATH" >> "$GITHUB_OUTPUT"
           printf '%s' "$KEYSTORE_B64" | base64 --decode > "$KEYSTORE_PATH"
           chmod 600 "$KEYSTORE_PATH"
-          echo "has_keystore=true" >> "$GITHUB_OUTPUT"
-          echo "keystore_path=$KEYSTORE_PATH" >> "$GITHUB_OUTPUT"
 
       - name: Assemble signed release APK
-        if: steps.decode_keystore.outputs.has_keystore == 'true'
         env:
           ANDROID_KEYSTORE_PATH: ${{ steps.decode_keystore.outputs.keystore_path }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
@@ -91,7 +100,6 @@ jobs:
 
       - name: Verify release APK signature and checksum
         id: verify_apk
-        if: steps.decode_keystore.outputs.has_keystore == 'true'
         run: |
           APK_PATH="app/build/outputs/apk/release/app-release.apk"
           if [ ! -f "$APK_PATH" ]; then
@@ -99,8 +107,8 @@ jobs:
             exit 1
           fi
           APKSIGNER="$(find "${ANDROID_HOME:-$ANDROID_SDK_ROOT}/build-tools" -name apksigner | sort -V | tail -n 1)"
-          if [ -z "$APKSIGNER" ]; then
-            echo "apksigner not found in Android SDK build-tools"
+          if [ -z "$APKSIGNER" ] || [ ! -x "$APKSIGNER" ]; then
+            echo "apksigner not found or not executable in Android SDK build-tools"
             exit 1
           fi
           "$APKSIGNER" verify --verbose --print-certs "$APK_PATH"
@@ -129,48 +137,33 @@ jobs:
           fi
 
       - name: Upload signed release APK artifact
-        if: steps.decode_keystore.outputs.has_keystore == 'true'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ChatLens-release-apk
           path: app/build/outputs/apk/release/app-release.apk
           retention-days: 14
 
-  release:
-    needs: build
-    if: startsWith(github.ref, 'refs/tags/v') && needs.build.outputs.has_keystore == 'true'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - name: Download signed release APK artifact
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: ChatLens-release-apk
-          path: ${{ runner.temp }}/downloaded-apk
-
       - name: Publish GitHub Release on version tag
         env:
           GH_TOKEN: ${{ github.token }}
           TAG_NAME: ${{ github.ref_name }}
-          EXPECTED_SHA256: ${{ needs.build.outputs.sha256 }}
-          EXPECTED_SIZE_BYTES: ${{ needs.build.outputs.size_bytes }}
+          APK_PATH: ${{ steps.verify_apk.outputs.apk_path }}
+          EXPECTED_SHA256: ${{ steps.verify_apk.outputs.sha256 }}
+          EXPECTED_SIZE_BYTES: ${{ steps.verify_apk.outputs.size_bytes }}
           GITHUB_REPOSITORY: ${{ github.repository }}
-          DOWNLOAD_DIR: ${{ runner.temp }}/downloaded-apk
         run: |
           if ! [[ "$TAG_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z-]+)*$ ]]; then
             echo "Invalid release tag format: $TAG_NAME"
             exit 1
           fi
-          SRC_APK="$DOWNLOAD_DIR/app-release.apk"
-          if [ ! -f "$SRC_APK" ]; then
-            echo "Downloaded release APK not found at $SRC_APK"
+          if [ ! -f "$APK_PATH" ]; then
+            echo "Verified release APK not found at $APK_PATH"
             exit 1
           fi
-          ACTUAL_SHA256="$(sha256sum "$SRC_APK" | awk '{print $1}')"
-          ACTUAL_SIZE_BYTES="$(stat -c%s "$SRC_APK")"
+          ACTUAL_SHA256="$(sha256sum "$APK_PATH" | awk '{print $1}')"
+          ACTUAL_SIZE_BYTES="$(stat -c%s "$APK_PATH")"
           if [ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ] || [ "$ACTUAL_SIZE_BYTES" != "$EXPECTED_SIZE_BYTES" ]; then
-            echo "Downloaded APK checksum/size mismatch against build job output"
+            echo "Release APK checksum/size mismatch against verification output"
             exit 1
           fi
 
@@ -178,7 +171,7 @@ jobs:
           mkdir -p "$OUT_DIR"
           APK_NAME="ChatLens-${TAG_NAME}-release.apk"
           RELEASE_APK="$OUT_DIR/$APK_NAME"
-          cp "$SRC_APK" "$RELEASE_APK"
+          cp "$APK_PATH" "$RELEASE_APK"
           (cd "$OUT_DIR" && sha256sum "$APK_NAME" > "${APK_NAME}.sha256")
 
           NOTES_FILE="$RUNNER_TEMP/release-notes.md"
@@ -197,8 +190,9 @@ jobs:
           notes_lines = [
               f"## 屏语 · ChatLens {tag}（正式签名版）",
               "",
-              "- Android 悬浮窗读聊助手：悬浮球支持空闲自动侧边吸附收拢为迷你把手，支持自动长截图（精准触底/触顶自动停机，默认从上往下，可切换方向；无障碍仅模拟滑动）与手动滑屏两种采集模式、去重截图直传多模态视觉大模型分析（支持多轮对话前缀缓存续写）、分析记录自动留档（App 内查看发出截图与 AI 完整返回并支持管理删除）、模型列表动态拉取与搜索、多选回复风格与语气、以及应用内无 API 限流检查更新与平滑升级。",
-              "- 不注入第三方 App、无障碍服务不读取任何界面文字、不自动点击或发送消息；留档默认为本机应用私有目录明文存储（已禁用备份与换机迁移，上限 50 条，可随时删除或关闭）。",
+              "- 安全与隐私强化（v0.17.0）：自动长截图检测到切换应用或系统弹窗立即中止（严守零窗口节点读取）；默认裁剪顶底敏感区（状态栏、导航栏与输入栏）；发送前确认页新增缩略图条、大图预览、单帧删除与隐私裁剪开关；悬浮窗收起态 15 分钟自动清空内存暂存画面，服务改为 `START_NOT_STICKY`。",
+              "- 留档与供应链加固：本地留档存储于应用私有目录并启用静态加密保护（已禁用备份与换机迁移，上限 50 条，可随时删除或关闭）；CI 全量锁定 Node.js 24 原生 Action 40 位 Commit SHA，正式签名严格收敛至 `v*` 标签并启用 `environment: release` 保护。",
+              "- Android 悬浮窗读聊助手：悬浮球空闲自动侧边吸附收拢，支持自动长截图与手动滑屏两种模式、去重截图直传多模态视觉大模型分析（支持多轮对话前缀缓存续写）、模型列表动态拉取与搜索、多选回复风格与语气、以及应用内无 API 限流检查更新与平滑升级。",
               "- 本安装包已启用 R8 压缩瘦身并通过正式签名（V2/V3 签名校验通过）。",
               "",
               "### 校验信息",

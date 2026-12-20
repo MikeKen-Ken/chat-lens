@@ -8,6 +8,8 @@ import com.chatlens.app.accessibility.ChatLensAccessibilityService
 import com.chatlens.core.capture.AutoScrollConfig
 import com.chatlens.core.capture.AutoScrollPlanner
 import com.chatlens.core.capture.AutoStep
+import com.chatlens.core.capture.ForegroundAppGuard
+import com.chatlens.core.capture.ForegroundGuardState
 import com.chatlens.core.capture.ScrollDirection
 import kotlinx.coroutines.delay
 import kotlin.math.abs
@@ -41,15 +43,15 @@ class AutoLongCaptureRunner(
         try {
             if (!isDeviceInteractiveAndUnlocked()) {
                 onStatus("已锁屏或熄屏，自动长截图已中止")
-                session.markAutoReachedEnd()
-                return AutoStep.FINISH_REACHED_END
+                session.markAutoInterrupted()
+                return AutoStep.FINISH_INTERRUPTED
             }
             onStatus("准备自动长截图…")
             val initialSettled = session.awaitSettledFingerprint()
             if (initialSettled == null) {
                 onStatus("未获取到画面，请重试")
-                session.markAutoReachedEnd()
-                return AutoStep.FINISH_REACHED_END
+                session.markAutoInterrupted()
+                return AutoStep.FINISH_INTERRUPTED
             }
 
             val existingLast = session.lastCapturedFingerprint()
@@ -64,6 +66,10 @@ class AutoLongCaptureRunner(
                 session.captureForAuto() ?: return AutoStep.FINISH_FULL
             }
             planner.seedInitial(last)
+            val appGuard = ForegroundAppGuard(service.currentForegroundSnapshot(), service.packageName)
+            if (checkSwitchedAway(appGuard)) {
+                return AutoStep.FINISH_INTERRUPTED
+            }
 
             val swipingStatus = if (direction == ScrollDirection.DOWN) "正在自动下翻…" else "正在自动上翻…"
             val maxSwipeAttempts = (maxFrames * 2).coerceAtLeast(4)
@@ -72,22 +78,25 @@ class AutoLongCaptureRunner(
             while (swipeAttempts < maxSwipeAttempts) {
                 if (!isDeviceInteractiveAndUnlocked()) {
                     onStatus("已锁屏或熄屏，自动长截图已中止")
-                    session.markAutoReachedEnd()
-                    return AutoStep.FINISH_REACHED_END
+                    session.markAutoInterrupted()
+                    return AutoStep.FINISH_INTERRUPTED
+                }
+                if (checkSwitchedAway(appGuard)) {
+                    return AutoStep.FINISH_INTERRUPTED
                 }
                 val (curW, curH) = screenSizeProvider()
                 if (curW <= 0 || curH <= 0) {
                     onStatus("屏幕尺寸异常，自动长截图已中止")
-                    session.markAutoReachedEnd()
-                    return AutoStep.FINISH_REACHED_END
+                    session.markAutoInterrupted()
+                    return AutoStep.FINISH_INTERRUPTED
                 }
                 val fromY = if (direction == ScrollDirection.DOWN) curH * 0.74f else curH * 0.24f
                 val toY = if (direction == ScrollDirection.DOWN) curH * 0.24f else curH * 0.76f
                 val swipeX = chooseSafeSwipeX(curW, fromY, toY)
                 if (swipeX == null) {
                     onStatus("悬浮窗遮挡滑动区域，自动长截图已中止")
-                    session.markAutoReachedEnd()
-                    return AutoStep.FINISH_REACHED_END
+                    session.markAutoInterrupted()
+                    return AutoStep.FINISH_INTERRUPTED
                 }
 
                 swipeAttempts += 1
@@ -99,20 +108,26 @@ class AutoLongCaptureRunner(
                 )
                 if (!swiped) {
                     onStatus("无障碍手势失败，请检查无障碍开关")
-                    session.markAutoReachedEnd()
-                    return AutoStep.FINISH_REACHED_END
+                    session.markAutoInterrupted()
+                    return AutoStep.FINISH_INTERRUPTED
                 }
 
                 // Wait for Android 12+ overscroll stretch/spring animation to settle before probing.
                 delay(280L)
                 if (!isDeviceInteractiveAndUnlocked()) {
                     onStatus("已锁屏或熄屏，自动长截图已中止")
-                    session.markAutoReachedEnd()
-                    return AutoStep.FINISH_REACHED_END
+                    session.markAutoInterrupted()
+                    return AutoStep.FINISH_INTERRUPTED
+                }
+                if (checkSwitchedAway(appGuard)) {
+                    return AutoStep.FINISH_INTERRUPTED
                 }
                 val settled = session.awaitSettledFingerprint() ?: run {
-                    session.markAutoReachedEnd()
-                    return AutoStep.FINISH_REACHED_END
+                    session.markAutoInterrupted()
+                    return AutoStep.FINISH_INTERRUPTED
+                }
+                if (checkSwitchedAway(appGuard)) {
+                    return AutoStep.FINISH_INTERRUPTED
                 }
 
                 when (planner.afterSwipe(settled, last, session.currentCapturedCount)) {
@@ -127,6 +142,10 @@ class AutoLongCaptureRunner(
                         return AutoStep.FINISH_REACHED_END
                     }
                     AutoStep.FINISH_FULL -> return AutoStep.FINISH_FULL
+                    AutoStep.FINISH_INTERRUPTED -> {
+                        session.markAutoInterrupted()
+                        return AutoStep.FINISH_INTERRUPTED
+                    }
                 }
             }
             session.markAutoReachedEnd()
@@ -135,6 +154,15 @@ class AutoLongCaptureRunner(
             session.endAutoBlock(reverse = direction == ScrollDirection.UP)
             session.autoActive = false
         }
+    }
+
+    private fun checkSwitchedAway(appGuard: ForegroundAppGuard): Boolean {
+        if (appGuard.check(service.currentForegroundSnapshot()) == ForegroundGuardState.SWITCHED_AWAY) {
+            onStatus("检测到切换应用或弹窗，自动长截图已中止")
+            session.markAutoInterrupted()
+            return true
+        }
+        return false
     }
 
     private fun isDeviceInteractiveAndUnlocked(): Boolean {

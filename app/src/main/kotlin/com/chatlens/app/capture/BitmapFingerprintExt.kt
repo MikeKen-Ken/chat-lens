@@ -104,21 +104,26 @@ fun Bitmap.encodeForVisionModel(
     jpegQuality: Int = 82,
 ): Pair<String, Pair<Int, Int>> {
     val longest = max(width, height)
-    val scaled = if (longest > maxLongEdge) {
-        val scale = maxLongEdge.toFloat() / longest
-        val targetW = (width * scale).roundToInt().coerceAtLeast(1)
-        val targetH = (height * scale).roundToInt().coerceAtLeast(1)
-        Bitmap.createScaledBitmap(this, targetW, targetH, true)
-    } else {
-        this
-    }
+    var scaled: Bitmap? = null
+    return try {
+        val targetBitmap = if (longest > maxLongEdge) {
+            val scale = maxLongEdge.toFloat() / longest
+            val targetW = (width * scale).roundToInt().coerceAtLeast(1)
+            val targetH = (height * scale).roundToInt().coerceAtLeast(1)
+            Bitmap.createScaledBitmap(this, targetW, targetH, true).also { scaled = it }
+        } else {
+            this
+        }
 
-    val out = ByteArrayOutputStream()
-    scaled.compress(Bitmap.CompressFormat.JPEG, jpegQuality, out)
-    val finalSize = scaled.width to scaled.height
-    if (scaled !== this) {
-        scaled.recycle()
+        val out = ByteArrayOutputStream()
+        targetBitmap.compress(Bitmap.CompressFormat.JPEG, jpegQuality, out)
+        val finalSize = targetBitmap.width to targetBitmap.height
+        val base64 = Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+        base64 to finalSize
+    } finally {
+        val temp = scaled
+        if (temp != null && temp !== this && !temp.isRecycled) {
+            temp.recycle()
+        }
     }
-    val base64 = Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
-    return base64 to finalSize
 }

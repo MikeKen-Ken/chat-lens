@@ -16,9 +16,11 @@ class ProjectionConsentActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val manager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-        @Suppress("DEPRECATION")
-        startActivityForResult(manager.createScreenCaptureIntent(), REQUEST_CODE_CAPTURE)
+        if (savedInstanceState == null) {
+            val manager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+            @Suppress("DEPRECATION")
+            startActivityForResult(manager.createScreenCaptureIntent(), REQUEST_CODE_CAPTURE)
+        }
     }
 
     @Deprecated("Required for Activity without AppCompat overhead on translucent dialog bridge")

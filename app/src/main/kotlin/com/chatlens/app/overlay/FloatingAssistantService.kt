@@ -9,10 +9,13 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.ClipData
+import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.content.res.Configuration
 import android.graphics.Color
@@ -23,6 +26,7 @@ import android.graphics.drawable.GradientDrawable
 import android.hardware.display.DisplayManager
 import android.os.Build
 import android.os.IBinder
+import android.os.PersistableBundle
 import android.os.SystemClock
 import android.os.VibrationEffect
 import android.os.Vibrator
@@ -41,6 +45,7 @@ import android.view.View
 import android.view.WindowInsets
 import android.view.WindowManager
 import android.view.animation.DecelerateInterpolator
+import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
 import android.widget.FrameLayout
@@ -50,6 +55,7 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import com.chatlens.app.MainActivity
 import com.chatlens.app.R
 import com.chatlens.app.accessibility.ChatLensAccessibilityService
@@ -118,7 +124,30 @@ class FloatingAssistantService : Service() {
 
     private var sessionMode: CaptureMode = CaptureMode.AUTO_SCROLL
     private var lastFrames: List<CapturedFrame> = emptyList()
+    private var lastCaptureIncludesTailFrame: Boolean = false
     private var lastArchiveRecordId: String? = null
+    private var screenOffReceiverRegistered: Boolean = false
+
+    private val screenOffReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action != Intent.ACTION_SCREEN_OFF) return
+            serviceScope.launch {
+                val hadActiveCapture = captureSession != null || autoJob != null
+                cancelAnalysis()
+                stopCaptureSession()
+                clearMemoryFrames()
+                if (hadActiveCapture) {
+                    promoteForeground(capturing = false)
+                }
+                if (Settings.canDrawOverlays(this@FloatingAssistantService)) {
+                    showIdleBubble()
+                } else {
+                    removeOverlay()
+                    stopSelf()
+                }
+            }
+        }
+    }
     private var lastExtraInstruction: String = ""
     private var lastAttemptLoadingLabel: String = ""
     private var lastAttemptFromSettingsEdit: Boolean = false
@@ -150,6 +179,13 @@ class FloatingAssistantService : Service() {
         lastAppliedNightMode = OverlayTheme.nightModeBits(this)
         lastAppliedOrientation = resources.configuration.orientation
         ensureNotificationChannel()
+        ContextCompat.registerReceiver(
+            this,
+            screenOffReceiver,
+            IntentFilter(Intent.ACTION_SCREEN_OFF),
+            ContextCompat.RECEIVER_NOT_EXPORTED,
+        )
+        screenOffReceiverRegistered = true
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -219,6 +255,10 @@ class FloatingAssistantService : Service() {
 
     override fun onDestroy() {
         _isRunning.value = false
+        if (screenOffReceiverRegistered) {
+            runCatching { unregisterReceiver(screenOffReceiver) }
+            screenOffReceiverRegistered = false
+        }
         cancelAnalysis()
         stopCaptureSession()
         removeOverlay()
@@ -230,11 +270,13 @@ class FloatingAssistantService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     private fun startManualScrollCapture(resultCode: Int, data: Intent) {
+        if (!ensureOverlayPermission()) return
         autoJob?.cancel()
         autoJob = null
         cancelAnalysis()
         stopCaptureSession()
         clearMemoryFrames()
+        lastCaptureIncludesTailFrame = false
 
         val settings = settingsStore.load()
         sessionMode = if (settings.captureMode == CaptureMode.AUTO_SCROLL) {
@@ -257,6 +299,7 @@ class FloatingAssistantService : Service() {
         showCapturingPill()
 
         val samplerConfig = ScrollSamplerConfig(maxFramesPerSession = settings.maxFrames)
+        var createdSession: ScreenCaptureSession? = null
         val session = ScreenCaptureSession(
             context = this,
             scope = serviceScope,
@@ -264,20 +307,35 @@ class FloatingAssistantService : Service() {
             imageDetailMode = settings.imageDetailMode,
             excludeOverlayRect = { overlayScreenRect },
             onProgress = { progress ->
-                serviceScope.launch { updateCapturingPill(progress) }
+                serviceScope.launch {
+                    if (createdSession != null && captureSession === createdSession) {
+                        updateCapturingPill(progress)
+                    }
+                }
             },
             onStoppedUnexpectedly = { reason ->
                 serviceScope.launch {
+                    if (createdSession == null || captureSession !== createdSession) return@launch
                     stopCaptureSession()
                     clearMemoryFrames()
                     Toast.makeText(this@FloatingAssistantService, reason, Toast.LENGTH_SHORT).show()
                     promoteForeground(capturing = false)
-                    showIdleBubble()
+                    if (Settings.canDrawOverlays(this@FloatingAssistantService)) {
+                        showIdleBubble()
+                    } else {
+                        removeOverlay()
+                        stopSelf()
+                    }
                 }
             },
         )
+        createdSession = session
         captureSession = session
         if (!session.start(resultCode, data, startInAutoMode = (sessionMode == CaptureMode.AUTO_SCROLL))) {
+            if (captureSession === session) {
+                captureSession = null
+            }
+            session.stop()
             Toast.makeText(this, "屏幕采集启动失败，请重试", Toast.LENGTH_SHORT).show()
             promoteForeground(capturing = false)
             showIdleBubble()
@@ -325,6 +383,7 @@ class FloatingAssistantService : Service() {
                         }
                     }
                 },
+                screenSizeProvider = ::resolveScreenSize,
             )
             val outcome = runner.run()
             if (captureSession === session && pillHintView != null) {
@@ -420,10 +479,10 @@ class FloatingAssistantService : Service() {
 
         showLoadingPill("正在整理画面…")
         analyzeJob = serviceScope.launch {
-            val frames = try {
+            val finalizeResult = try {
                 pendingAuto?.join()
                 withContext(Dispatchers.Default) {
-                    activeSession.finalizeAndSnapshotFrames()
+                    activeSession.finalizeAndSnapshotWithMeta()
                 }
             } catch (ce: CancellationException) {
                 activeSession.stop()
@@ -433,7 +492,9 @@ class FloatingAssistantService : Service() {
             activeSession.stop()
             promoteForeground(capturing = false)
 
+            val frames = finalizeResult.frames
             lastFrames = frames
+            lastCaptureIncludesTailFrame = finalizeResult.tailAutoCaptured
             lastResult = null
             activeAnalysisSession = null
             lastArchiveRecordId = null
@@ -658,6 +719,7 @@ class FloatingAssistantService : Service() {
 
     private fun clearMemoryFrames() {
         lastFrames = emptyList()
+        lastCaptureIncludesTailFrame = false
         lastArchiveRecordId = null
         lastExtraInstruction = ""
         lastAttemptLoadingLabel = ""
@@ -1201,7 +1263,7 @@ class FloatingAssistantService : Service() {
         val modeChip = makePillButton("自动", palette.modeAutoBg, palette.modeAutoFg) {
             toggleCaptureMode()
         }
-        val summarizeBtn = makePillButton("总结", palette.accent, Color.WHITE) {
+        val summarizeBtn = makePillButton("总结", palette.accent, Color.WHITE, filterObscured = true) {
             finishCaptureToPreSend()
         }
         val manualBtn = makePillButton("+1", palette.neutralBtnBg, palette.neutralBtnFg) {
@@ -1290,7 +1352,7 @@ class FloatingAssistantService : Service() {
         container.addView(cancelBtn)
 
         val safeInsets = resolveSafeInsets()
-        val params = baseOverlayParams(focusable = false).apply {
+        val params = baseOverlayParams(focusable = false, secure = true).apply {
             gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
             y = safeInsets.top + dp(10)
         }
@@ -1351,7 +1413,7 @@ class FloatingAssistantService : Service() {
             }
             startActivity(intent)
         }
-        val retryBtn = makePillButton("重试分析", palette.accent, Color.WHITE) {
+        val retryBtn = makePillButton("重试分析", palette.accent, Color.WHITE, filterObscured = true) {
             analyzeCachedFrames(
                 extraInstruction = lastExtraInstruction,
                 loadingLabel = lastAttemptLoadingLabel,
@@ -1383,7 +1445,7 @@ class FloatingAssistantService : Service() {
 
         val (screenW, _) = resolveScreenSize()
         val safeInsets = resolveSafeInsets()
-        val params = baseOverlayParams(focusable = false).apply {
+        val params = baseOverlayParams(focusable = false, secure = true).apply {
             width = (screenW * 0.90f).toInt()
             gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
             y = safeInsets.bottom + dp(16)
@@ -1441,6 +1503,27 @@ class FloatingAssistantService : Service() {
         header.addView(title)
         header.addView(statusTv)
         root.addView(header)
+
+        if (lastCaptureIncludesTailFrame && !fromResult) {
+            val tailNotice = TextView(this).apply {
+                text = "含自动补抓的当前尾屏，请确认无敏感通知"
+                setTextColor(if (palette.isDark) Color.parseColor("#FFE08A") else Color.parseColor("#92400E"))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                setPadding(dp(10), dp(6), dp(10), dp(6))
+                background = roundedBg(
+                    if (palette.isDark) Color.parseColor("#3B3014") else Color.parseColor("#FEF3C7"),
+                    dp(10).toFloat(),
+                    if (palette.isDark) Color.parseColor("#B4881E") else Color.parseColor("#D97706"),
+                )
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ).apply {
+                    topMargin = dp(8)
+                }
+            }
+            root.addView(tailNotice)
+        }
 
         val (screenW, screenH) = resolveScreenSize()
         val safeInsets = resolveSafeInsets()
@@ -1502,6 +1585,8 @@ class FloatingAssistantService : Service() {
             setTextColor(palette.textPrimary)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+            imeOptions = imeOptions or EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
+            importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
             isSingleLine = false
             minLines = 2
             maxLines = 4
@@ -1918,7 +2003,7 @@ class FloatingAssistantService : Service() {
                 showPreSendPanel(fromResult = fromResult, expandSettingsInitially = settingsExpanded)
             }
         }
-        sendBtn = makePillButton("发送分析", palette.accent, Color.WHITE) {
+        sendBtn = makePillButton("发送分析", palette.accent, Color.WHITE, filterObscured = true) {
             analyzeCachedFrames(
                 extraInstruction = draftExtraInstruction.trim(),
                 fromSettingsEdit = fromResult,
@@ -2004,7 +2089,7 @@ class FloatingAssistantService : Service() {
 
         refreshAll()
 
-        val params = baseOverlayParams(focusable = true).apply {
+        val params = baseOverlayParams(focusable = true, secure = true).apply {
             width = (screenW * 0.92f).toInt()
             gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
             y = safeInsets.bottom + dp(12)
@@ -2074,6 +2159,36 @@ class FloatingAssistantService : Service() {
         }
         val body = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
+        }
+
+        val warningLines = buildList {
+            if (result.riskWarning.isNotBlank()) {
+                add("⚠ 风险提示：${result.riskWarning.trim()}")
+            }
+            val localHints = detectLocalRiskHints(result)
+            if (localHints.isNotEmpty()) {
+                add("⚠ 安全提醒：检测到${localHints.joinToString("；")}，请核实对方身份后再操作（不限制正常复制）。")
+            }
+        }
+        if (warningLines.isNotEmpty()) {
+            body.addView(
+                TextView(this).apply {
+                    text = warningLines.joinToString("\n")
+                    setTextColor(if (palette.isDark) Color.parseColor("#FFE08A") else Color.parseColor("#92400E"))
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                    setLineSpacing(dp(2).toFloat(), 1f)
+                    setPadding(dp(10), dp(8), dp(10), dp(8))
+                    background = roundedBg(
+                        if (palette.isDark) Color.parseColor("#3B3014") else Color.parseColor("#FEF3C7"),
+                        dp(10).toFloat(),
+                        if (palette.isDark) Color.parseColor("#B4881E") else Color.parseColor("#D97706"),
+                    )
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                    ).apply { bottomMargin = dp(8) }
+                },
+            )
         }
 
         // Collapsible summary / key points / open questions so suggested replies appear immediately
@@ -2241,7 +2356,7 @@ class FloatingAssistantService : Service() {
             val (label, prompt) = pair
             quickRow.addView(space(dp(6)))
             quickRow.addView(
-                makePillButton(label, palette.chipUnselectedBg, palette.chipUnselectedFg) {
+                makePillButton(label, palette.chipUnselectedBg, palette.chipUnselectedFg, filterObscured = true) {
                     analyzeCachedFrames(
                         extraInstruction = prompt,
                         loadingLabel = label,
@@ -2268,11 +2383,13 @@ class FloatingAssistantService : Service() {
             setTextColor(palette.textPrimary)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             inputType = InputType.TYPE_CLASS_TEXT
+            imeOptions = imeOptions or EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
+            importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
             setPadding(dp(10), dp(8), dp(10), dp(8))
             background = roundedBg(palette.cardBg, dp(10).toFloat(), palette.cardBorder)
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
-        val refineBtn = makePillButton("重写", palette.accent, Color.WHITE) {
+        val refineBtn = makePillButton("重写", palette.accent, Color.WHITE, filterObscured = true) {
             val instruction = refineInput.text.toString().trim()
             if (instruction.isNotEmpty()) {
                 analyzeCachedFrames(
@@ -2299,10 +2416,46 @@ class FloatingAssistantService : Service() {
     // endregion
 
     private fun launchProjectionConsent() {
+        if (!ensureOverlayPermission()) return
         val intent = Intent(this, ProjectionConsentActivity::class.java).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION)
         }
         startActivity(intent)
+    }
+
+    private fun ensureOverlayPermission(): Boolean {
+        if (!Settings.canDrawOverlays(this)) {
+            cancelAnalysis()
+            stopCaptureSession()
+            clearMemoryFrames()
+            removeOverlay()
+            Toast.makeText(this, "悬浮窗权限已失效，请重新授予", Toast.LENGTH_SHORT).show()
+            stopSelf()
+            return false
+        }
+        return true
+    }
+
+    private fun detectLocalRiskHints(result: ChatAnalysisResult): List<String> {
+        val combined = buildString {
+            append(result.summary)
+            append('\n')
+            for (reply in result.replies) {
+                append(reply.text)
+                append('\n')
+            }
+        }
+        val hints = mutableListOf<String>()
+        if (URL_PATTERN.containsMatchIn(combined)) {
+            hints += "外部链接"
+        }
+        if (VERIFY_CODE_PATTERN.containsMatchIn(combined)) {
+            hints += "验证码"
+        }
+        if (MONEY_RISK_PATTERN.containsMatchIn(combined)) {
+            hints += "转账/汇款/银行卡"
+        }
+        return hints
     }
 
     private fun resolveVisualWindowManager(): WindowManager {
@@ -2352,13 +2505,19 @@ class FloatingAssistantService : Service() {
         return Rect(0, top, 0, bottom)
     }
 
-    private fun baseOverlayParams(focusable: Boolean): WindowManager.LayoutParams {
-        val baseFlags = if (focusable) {
+    private fun baseOverlayParams(
+        focusable: Boolean,
+        secure: Boolean = false,
+    ): WindowManager.LayoutParams {
+        var baseFlags = if (focusable) {
             WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
         } else {
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+        }
+        if (secure) {
+            baseFlags = baseFlags or WindowManager.LayoutParams.FLAG_SECURE
         }
         return WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -2459,6 +2618,7 @@ class FloatingAssistantService : Service() {
     }
 
     private fun addOverlay(view: View, params: WindowManager.LayoutParams) {
+        if (!ensureOverlayPermission()) return
         val added = runCatching { windowManager.addView(view, params) }.isSuccess
         if (added) {
             currentView = view
@@ -2491,9 +2651,15 @@ class FloatingAssistantService : Service() {
         manualBtnView = null
     }
 
-    private fun copyToClipboard(text: String) {
+    private fun copyToClipboard(text: String, sensitive: Boolean = false) {
         val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        clipboard.setPrimaryClip(ClipData.newPlainText("ChatLens Reply", text))
+        val clip = ClipData.newPlainText("ChatLens Reply", text)
+        if (sensitive && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            clip.description.extras = PersistableBundle().apply {
+                putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+            }
+        }
+        clipboard.setPrimaryClip(clip)
     }
 
     private fun vibrateSubtleTick() {
@@ -2640,6 +2806,7 @@ class FloatingAssistantService : Service() {
         label: String,
         bgColor: Int,
         fgColor: Int,
+        filterObscured: Boolean = false,
         onClick: () -> Unit,
     ): TextView = TextView(this).apply {
         text = label
@@ -2648,6 +2815,7 @@ class FloatingAssistantService : Service() {
         typeface = Typeface.DEFAULT_BOLD
         setPadding(dp(10), dp(6), dp(10), dp(6))
         background = roundedBg(bgColor, dp(14).toFloat())
+        filterTouchesWhenObscured = filterObscured
         setOnClickListener { onClick() }
     }
 
@@ -2674,6 +2842,9 @@ class FloatingAssistantService : Service() {
 
         private const val CHANNEL_ID = "chatlens_overlay_channel"
         private const val NOTIFICATION_ID = 7102
+        private val URL_PATTERN = Regex("""https?://\S+""", RegexOption.IGNORE_CASE)
+        private val VERIFY_CODE_PATTERN = Regex("""验证码|校验码|动态码""")
+        private val MONEY_RISK_PATTERN = Regex("""转账|汇款|银行卡|安全账户|打款|刷单""")
 
         const val ACTION_START = "com.chatlens.app.ACTION_START"
         const val ACTION_STOP = "com.chatlens.app.ACTION_STOP"

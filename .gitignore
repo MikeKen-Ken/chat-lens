@@ -12,3 +12,11 @@ local.properties
 keystore.properties
 .env
 .env.*
+*.apk
+*.aab
+*.apks
+*.idsig
+*.pfx
+*.pem
+*.key
+mapping.txt

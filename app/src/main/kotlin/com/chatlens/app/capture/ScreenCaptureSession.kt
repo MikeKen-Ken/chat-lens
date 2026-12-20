@@ -42,6 +42,11 @@ data class CaptureProgress(
     val justCaptured: Boolean,
 )
 
+data class FinalizeCaptureResult(
+    val frames: List<CapturedFrame>,
+    val tailAutoCaptured: Boolean,
+)
+
 /**
  * Owns a single MediaProjection + VirtualDisplay + ImageReader session and drives
  * [ScrollFrameSampler] in manual mode or supports [AutoLongCaptureRunner] in auto mode.
@@ -52,6 +57,8 @@ class ScreenCaptureSession(
     private val config: ScrollSamplerConfig = ScrollSamplerConfig(),
     private val imageDetailMode: ImageDetailMode = ImageDetailMode.STANDARD,
     private val excludeOverlayRect: () -> Rect? = { null },
+    private val maxSessionDurationMs: Long = DEFAULT_MAX_SESSION_DURATION_MS,
+    private val idleTimeoutMs: Long = DEFAULT_IDLE_TIMEOUT_MS,
     private val onProgress: (CaptureProgress) -> Unit,
     private val onStoppedUnexpectedly: (String) -> Unit,
 ) {
@@ -69,6 +76,7 @@ class ScreenCaptureSession(
     private var autoBlockStart: Int = -1
 
     private var projection: MediaProjection? = null
+    private var projectionCallback: MediaProjection.Callback? = null
     private var virtualDisplay: VirtualDisplay? = null
     private var imageReader: ImageReader? = null
     private var handlerThread: HandlerThread? = null
@@ -78,6 +86,8 @@ class ScreenCaptureSession(
     private var lastFingerprint: FrameFingerprint? = null
     private var lastCapturedFp: FrameFingerprint? = null
     private var frameVersion: Long = 0L
+    private var sessionStartedAtMs: Long = 0L
+    private var lastFrameCapturedAtMs: Long = 0L
 
     fun start(
         resultCode: Int,
@@ -91,6 +101,7 @@ class ScreenCaptureSession(
 
         val manager = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
         var mp: MediaProjection? = null
+        var callback: MediaProjection.Callback? = null
         var thread: HandlerThread? = null
         var reader: ImageReader? = null
         var display: VirtualDisplay? = null
@@ -104,17 +115,14 @@ class ScreenCaptureSession(
             thread = HandlerThread("ChatLensCapture").apply { start() }
             val handler = Handler(thread.looper)
 
-            mp.registerCallback(
-                object : MediaProjection.Callback() {
-                    override fun onStop() {
-                        if (running.get()) {
-                            stop()
-                            onStoppedUnexpectedly("系统已结束录屏授权。")
-                        }
+            callback = object : MediaProjection.Callback() {
+                override fun onStop() {
+                    if (stopAndReturnWasRunning()) {
+                        onStoppedUnexpectedly("系统已结束录屏授权。")
                     }
-                },
-                handler,
-            )
+                }
+            }
+            mp.registerCallback(callback, handler)
 
             reader = ImageReader.newInstance(captureWidth, captureHeight, PixelFormat.RGBA_8888, 2)
             display = mp.createVirtualDisplay(
@@ -128,34 +136,54 @@ class ScreenCaptureSession(
                 handler,
             )
         } catch (_: Throwable) {
-            runCatching { display?.release() }
-            runCatching { reader?.close() }
-            runCatching { mp?.stop() }
-            runCatching { thread?.quitSafely() }
+            cleanupResources(display, reader, mp, callback, thread)
             running.set(false)
             return false
         }
 
-        projection = mp
-        imageReader = reader
-        virtualDisplay = display
-        handlerThread = thread
+        var committed = false
+        synchronized(probeLock) {
+            if (!running.get()) {
+                committed = false
+            } else {
+                projection = mp
+                projectionCallback = callback
+                imageReader = reader
+                virtualDisplay = display
+                handlerThread = thread
 
-        sampler.reset()
-        capturedFrames.clear()
-        clearCachedFrame()
-        lastCapturedFp = null
-        frameVersion = 0L
-        autoActive = startInAutoMode
-        autoReachedEnd = false
-        autoBlockStart = -1
+                sampler.reset()
+                capturedFrames.clear()
+                clearCachedFrameLocked()
+                lastCapturedFp = null
+                frameVersion = 0L
+                val now = SystemClock.elapsedRealtime()
+                sessionStartedAtMs = now
+                lastFrameCapturedAtMs = now
+                autoActive = startInAutoMode
+                autoReachedEnd = false
+                autoBlockStart = -1
 
-        probeJob = scope.launch(Dispatchers.Default) {
-            delay(350L)
-            while (isActive && running.get()) {
-                probeOnce(manualForce = false)
-                delay(config.probeIntervalMs)
+                probeJob = scope.launch(Dispatchers.Default) {
+                    delay(350L)
+                    while (isActive && running.get()) {
+                        val timeoutReason = checkSessionTimeout()
+                        if (timeoutReason != null) {
+                            if (stopAndReturnWasRunning()) {
+                                onStoppedUnexpectedly(timeoutReason)
+                            }
+                            return@launch
+                        }
+                        probeOnce(manualForce = false)
+                        delay(config.probeIntervalMs)
+                    }
+                }
+                committed = true
             }
+        }
+        if (!committed) {
+            cleanupResources(display, reader, mp, callback, thread)
+            return false
         }
         return true
     }
@@ -280,8 +308,12 @@ class ScreenCaptureSession(
         }
     }
 
-    fun finalizeAndSnapshotFrames(): List<CapturedFrame> {
+    fun finalizeAndSnapshotFrames(): List<CapturedFrame> =
+        finalizeAndSnapshotWithMeta().frames
+
+    fun finalizeAndSnapshotWithMeta(): FinalizeCaptureResult {
         synchronized(probeLock) {
+            var tailAdded = false
             if (running.get()) {
                 refreshLatestFrameLocked()
                 val activeBitmap = lastBitmap
@@ -303,39 +335,91 @@ class ScreenCaptureSession(
                             capturedCount = decision.capturedCount,
                             timestampMs = now,
                         )
+                        tailAdded = true
                     }
                 }
             }
+            return FinalizeCaptureResult(
+                frames = capturedFrames.toList(),
+                tailAutoCaptured = tailAdded,
+            )
         }
-        return capturedFrames.toList()
     }
 
     fun stop() {
-        if (!running.compareAndSet(true, false)) return
-        probeJob?.cancel()
-        probeJob = null
+        stopAndReturnWasRunning()
+    }
+
+    private fun stopAndReturnWasRunning(): Boolean {
+        if (!running.compareAndSet(true, false)) return false
+        val jobToCancel = synchronized(probeLock) {
+            val j = probeJob
+            probeJob = null
+            j
+        }
+        jobToCancel?.cancel()
         synchronized(probeLock) {
-            runCatching { virtualDisplay?.release() }
-            runCatching { imageReader?.close() }
-            runCatching { projection?.stop() }
-            runCatching { handlerThread?.quitSafely() }
+            val display = virtualDisplay
+            val reader = imageReader
+            val mp = projection
+            val cb = projectionCallback
+            val thread = handlerThread
             virtualDisplay = null
             imageReader = null
             projection = null
+            projectionCallback = null
             handlerThread = null
-            lastBitmap?.recycle()
-            lastBitmap = null
-            lastFingerprint = null
+
+            cleanupResources(display, reader, mp, cb, thread)
+
+            clearCachedFrameLocked()
             lastCapturedFp = null
+            capturedFrames.clear()
+            sampler.reset()
+            frameVersion = 0L
+            autoActive = false
+            autoReachedEnd = false
+            autoBlockStart = -1
+            sessionStartedAtMs = 0L
+            lastFrameCapturedAtMs = 0L
         }
+        return true
     }
 
-    private fun clearCachedFrame() {
-        synchronized(probeLock) {
-            lastBitmap?.recycle()
-            lastBitmap = null
-            lastFingerprint = null
+    private fun cleanupResources(
+        display: VirtualDisplay?,
+        reader: ImageReader?,
+        mp: MediaProjection?,
+        callback: MediaProjection.Callback?,
+        thread: HandlerThread?,
+    ) {
+        runCatching { display?.release() }
+        runCatching { reader?.close() }
+        if (mp != null && callback != null) {
+            runCatching { mp.unregisterCallback(callback) }
         }
+        runCatching { mp?.stop() }
+        runCatching { thread?.quitSafely() }
+    }
+
+    private fun checkSessionTimeout(): String? {
+        val (started, lastNew) = synchronized(probeLock) {
+            sessionStartedAtMs to lastFrameCapturedAtMs
+        }
+        val now = SystemClock.elapsedRealtime()
+        if (started > 0L && maxSessionDurationMs > 0L && now - started >= maxSessionDurationMs) {
+            return "单次采集已达 10 分钟上限，已自动停止。"
+        }
+        if (lastNew > 0L && idleTimeoutMs > 0L && now - lastNew >= idleTimeoutMs) {
+            return "已超过 3 分钟无新画面，已自动停止采集。"
+        }
+        return null
+    }
+
+    private fun clearCachedFrameLocked() {
+        lastBitmap?.let { if (!it.isRecycled) it.recycle() }
+        lastBitmap = null
+        lastFingerprint = null
     }
 
     private fun commitCapturedFrameLocked(
@@ -358,6 +442,7 @@ class ScreenCaptureSession(
             ),
         )
         lastCapturedFp = activeFingerprint
+        lastFrameCapturedAtMs = timestampMs
     }
 
     private fun resolvePhysicalScreenSize(): Pair<Int, Int> {
@@ -397,10 +482,19 @@ class ScreenCaptureSession(
         try {
             val freshBitmap = image.toTightBitmap()
             if (freshBitmap != null) {
-                lastBitmap?.recycle()
-                lastBitmap = freshBitmap
-                lastFingerprint = freshBitmap.toChatFingerprint(excludeRect = excludeOverlayRect())
-                frameVersion += 1L
+                val prev = lastBitmap
+                try {
+                    val fp = freshBitmap.toChatFingerprint(excludeRect = excludeOverlayRect())
+                    lastBitmap = freshBitmap
+                    lastFingerprint = fp
+                    frameVersion += 1L
+                    if (prev != null && prev !== freshBitmap && !prev.isRecycled) {
+                        prev.recycle()
+                    }
+                } catch (t: Throwable) {
+                    if (!freshBitmap.isRecycled) freshBitmap.recycle()
+                    throw t
+                }
             }
         } finally {
             image.close()
@@ -465,17 +559,29 @@ class ScreenCaptureSession(
         buffer.rewind()
         val pixelStride = plane.pixelStride
         val rowStride = plane.rowStride
-        if (pixelStride <= 0) return null
+        if (pixelStride <= 0 || width <= 0 || height <= 0) return null
         val rowPadding = rowStride - pixelStride * width
+        if (rowPadding < 0) return null
         val paddedWidth = width + rowPadding / pixelStride
-        val padded = Bitmap.createBitmap(paddedWidth, height, Bitmap.Config.ARGB_8888)
-        padded.copyPixelsFromBuffer(buffer)
-        return if (paddedWidth == width) {
-            padded
-        } else {
-            val cropped = Bitmap.createBitmap(padded, 0, 0, width, height)
-            padded.recycle()
-            cropped
+        if (paddedWidth < width) return null
+        var padded: Bitmap? = null
+        return try {
+            val created = Bitmap.createBitmap(paddedWidth, height, Bitmap.Config.ARGB_8888)
+            padded = created
+            created.copyPixelsFromBuffer(buffer)
+            if (paddedWidth == width) {
+                padded = null
+                created
+            } else {
+                Bitmap.createBitmap(created, 0, 0, width, height)
+            }
+        } finally {
+            padded?.let { if (!it.isRecycled) it.recycle() }
         }
+    }
+
+    companion object {
+        const val DEFAULT_MAX_SESSION_DURATION_MS = 10L * 60L * 1000L
+        const val DEFAULT_IDLE_TIMEOUT_MS = 3L * 60L * 1000L
     }
 }

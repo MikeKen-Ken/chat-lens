@@ -44,71 +44,88 @@ class AnalysisArchiveStore(context: Context) {
             }
             val now = System.currentTimeMillis()
             val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date(now))
-            val suffix = UUID.randomUUID().toString().take(6)
-            val recordId = "${stamp}_$suffix"
-            val recordDir = File(rootDir, recordId).apply { mkdirs() }
+            var recordId: String
+            var recordDir: File
+            do {
+                val suffix = UUID.randomUUID().toString().replace("-", "").take(8)
+                recordId = "${stamp}_$suffix"
+                recordDir = File(rootDir, recordId)
+            } while (recordDir.exists())
 
-            val frameMetas = mutableListOf<ArchivedFrameMeta>()
-            for ((idx, frame) in frames.withIndex()) {
-                val frameNum = idx + 1
-                val fileName = String.format(Locale.US, "frame_%02d.jpg", frameNum)
-                val outFile = File(recordDir, fileName)
-                val bytes = runCatching { Base64.decode(frame.jpegBase64, Base64.DEFAULT) }
-                    .getOrDefault(ByteArray(0))
-                if (bytes.isNotEmpty()) {
-                    outFile.writeBytes(bytes)
+            if (!recordDir.mkdirs() && !recordDir.isDirectory) {
+                throw IllegalStateException("无法创建分析记录目录")
+            }
+
+            var committed = false
+            try {
+                val frameMetas = mutableListOf<ArchivedFrameMeta>()
+                for ((idx, frame) in frames.withIndex()) {
+                    val frameNum = idx + 1
+                    val fileName = String.format(Locale.US, "frame_%02d.jpg", frameNum)
+                    val outFile = File(recordDir, fileName)
+                    val bytes = runCatching { Base64.decode(frame.jpegBase64, Base64.DEFAULT) }
+                        .getOrDefault(ByteArray(0))
+                    if (bytes.isNotEmpty()) {
+                        outFile.writeBytes(bytes)
+                    }
+                    frameMetas.add(
+                        ArchivedFrameMeta(
+                            index = frameNum,
+                            fileName = fileName,
+                            width = frame.width,
+                            height = frame.height,
+                            sizeBytes = outFile.length(),
+                        ),
+                    )
                 }
-                frameMetas.add(
-                    ArchivedFrameMeta(
-                        index = frameNum,
-                        fileName = fileName,
-                        width = frame.width,
-                        height = frame.height,
-                        sizeBytes = outFile.length(),
-                    ),
+
+                val record = AnalysisArchiveRecord(
+                    id = recordId,
+                    createdAtMs = now,
+                    providerName = providerName,
+                    model = model,
+                    captureModeId = captureModeId,
+                    imageDetailModeId = imageDetailModeId,
+                    sentImagesCount = sentImagesCount,
+                    capturedFramesCount = frames.size,
+                    frames = frameMetas,
+                    sentUserPrompt = sentUserPrompt,
+                    extraInstruction = extraInstruction,
+                    latencyMs = latencyMs,
+                    succeeded = succeeded,
+                    errorMessage = errorMessage,
+                    analysis = analysis,
                 )
+
+                val jsonFile = File(recordDir, RECORD_FILE_NAME)
+                val tmpFile = File(recordDir, "${RECORD_FILE_NAME}.tmp")
+                try {
+                    tmpFile.writeText(AnalysisArchiveCodec.encode(record), Charsets.UTF_8)
+                    if (!tmpFile.renameTo(jsonFile)) {
+                        jsonFile.writeText(tmpFile.readText(Charsets.UTF_8), Charsets.UTF_8)
+                    }
+                } finally {
+                    if (tmpFile.exists()) {
+                        runCatching { tmpFile.delete() }
+                    }
+                }
+
+                committed = true
+                pruneExcessLocked()
+                bumpVersion()
+                return record
+            } finally {
+                if (!committed) {
+                    runCatching { recordDir.deleteRecursively() }
+                }
             }
-
-            val record = AnalysisArchiveRecord(
-                id = recordId,
-                createdAtMs = now,
-                providerName = providerName,
-                model = model,
-                captureModeId = captureModeId,
-                imageDetailModeId = imageDetailModeId,
-                sentImagesCount = sentImagesCount,
-                capturedFramesCount = frames.size,
-                frames = frameMetas,
-                sentUserPrompt = sentUserPrompt,
-                extraInstruction = extraInstruction,
-                latencyMs = latencyMs,
-                succeeded = succeeded,
-                errorMessage = errorMessage,
-                analysis = analysis,
-            )
-
-            val jsonFile = File(recordDir, RECORD_FILE_NAME)
-            val tmpFile = File(recordDir, "${RECORD_FILE_NAME}.tmp")
-            tmpFile.writeText(AnalysisArchiveCodec.encode(record), Charsets.UTF_8)
-            if (!tmpFile.renameTo(jsonFile)) {
-                jsonFile.writeText(tmpFile.readText(Charsets.UTF_8), Charsets.UTF_8)
-                tmpFile.delete()
-            }
-
-            pruneExcessLocked()
-            bumpVersion()
-            return record
         }
     }
 
     fun listRecords(): List<AnalysisArchiveRecord> = synchronized(storeLock) {
-        if (!rootDir.exists()) return emptyList()
-        val dirs = rootDir.listFiles()?.filter { it.isDirectory } ?: return emptyList()
-        dirs.mapNotNull { dir ->
-            val file = File(dir, RECORD_FILE_NAME)
-            if (!file.isFile) return@mapNotNull null
-            runCatching { AnalysisArchiveCodec.decode(file.readText(Charsets.UTF_8)) }.getOrNull()
-        }.sortedByDescending { it.createdAtMs }
+        listRecordEntriesInternal()
+            .map { it.second }
+            .sortedByDescending { it.createdAtMs }
     }
 
     fun loadRecord(recordId: String): AnalysisArchiveRecord? = synchronized(storeLock) {
@@ -118,15 +135,15 @@ class AnalysisArchiveStore(context: Context) {
         runCatching { AnalysisArchiveCodec.decode(file.readText(Charsets.UTF_8)) }.getOrNull()
     }
 
-    fun resolveFrameFile(recordId: String, fileName: String): File? {
+    fun resolveFrameFile(recordId: String, fileName: String): File? = synchronized(storeLock) {
         if (!isSafeSegment(recordId) || !isSafeSegment(fileName)) return null
         val dir = safeRecordDir(recordId) ?: return null
         val file = File(dir, fileName)
         if (!file.isFile) return null
-        val rootCanonical = runCatching { rootDir.canonicalPath }.getOrNull() ?: return null
+        val dirCanonical = runCatching { dir.canonicalPath }.getOrNull() ?: return null
         val fileCanonical = runCatching { file.canonicalPath }.getOrNull() ?: return null
-        if (!fileCanonical.startsWith(rootCanonical + File.separator)) return null
-        return file
+        if (!fileCanonical.startsWith(dirCanonical + File.separator)) return null
+        file
     }
 
     fun deleteRecord(recordId: String): Boolean = synchronized(storeLock) {
@@ -149,7 +166,7 @@ class AnalysisArchiveStore(context: Context) {
     fun clearAll(): Boolean = synchronized(storeLock) {
         if (!rootDir.exists()) return true
         val ok = rootDir.deleteRecursively()
-        bumpVersion()
+        if (ok) bumpVersion()
         ok
     }
 
@@ -161,34 +178,90 @@ class AnalysisArchiveStore(context: Context) {
     }
 
     private fun pruneExcessLocked() {
-        val all = listRecordsInternal()
-        val toPrune = AnalysisArchiveCodec.selectIdsToPrune(all, maxKeep = MAX_ARCHIVE_RECORDS)
-        for (id in toPrune) {
-            safeRecordDir(id)?.deleteRecursively()
+        if (!rootDir.exists()) return
+        val rootCanonical = runCatching { rootDir.canonicalPath }.getOrNull() ?: return
+        val entries = rootDir.listFiles() ?: return
+        val validEntries = mutableListOf<Pair<String, AnalysisArchiveRecord>>()
+
+        for (entry in entries) {
+            if (!isSafeSegment(entry.name)) continue
+            val entryCanonical = runCatching { entry.canonicalPath }.getOrNull() ?: continue
+            if (!entryCanonical.startsWith(rootCanonical + File.separator)) continue
+
+            if (entry.isFile) {
+                if (entry.name.endsWith(".tmp", ignoreCase = true)) {
+                    runCatching { entry.delete() }
+                }
+                continue
+            }
+
+            if (!entry.isDirectory) continue
+
+            // Remove leftover .tmp files inside record directories.
+            entry.listFiles()?.forEach { child ->
+                if (child.isFile && child.name.endsWith(".tmp", ignoreCase = true)) {
+                    runCatching { child.delete() }
+                }
+            }
+
+            val recordFile = File(entry, RECORD_FILE_NAME)
+            val decoded = if (recordFile.isFile) {
+                runCatching { AnalysisArchiveCodec.decode(recordFile.readText(Charsets.UTF_8)) }.getOrNull()
+            } else {
+                null
+            }
+
+            if (decoded == null) {
+                // Orphan or corrupt record directory with no valid record.json.
+                runCatching { entry.deleteRecursively() }
+            } else {
+                validEntries.add(entry.name to decoded)
+            }
+        }
+
+        if (validEntries.size <= MAX_ARCHIVE_RECORDS) return
+        val dirNamesToKeep = validEntries
+            .sortedByDescending { it.second.createdAtMs }
+            .take(MAX_ARCHIVE_RECORDS)
+            .map { it.first }
+            .toSet()
+
+        for ((dirName, _) in validEntries) {
+            if (dirName !in dirNamesToKeep) {
+                safeRecordDir(dirName)?.let { runCatching { it.deleteRecursively() } }
+            }
         }
     }
 
-    private fun listRecordsInternal(): List<AnalysisArchiveRecord> {
+    private fun listRecordEntriesInternal(): List<Pair<String, AnalysisArchiveRecord>> {
         if (!rootDir.exists()) return emptyList()
         val dirs = rootDir.listFiles()?.filter { it.isDirectory } ?: return emptyList()
         return dirs.mapNotNull { dir ->
-            val file = File(dir, RECORD_FILE_NAME)
+            val safeDir = safeRecordDir(dir.name) ?: return@mapNotNull null
+            val file = File(safeDir, RECORD_FILE_NAME)
             if (!file.isFile) return@mapNotNull null
-            runCatching { AnalysisArchiveCodec.decode(file.readText(Charsets.UTF_8)) }.getOrNull()
+            val decoded = runCatching { AnalysisArchiveCodec.decode(file.readText(Charsets.UTF_8)) }.getOrNull()
+                ?: return@mapNotNull null
+            safeDir.name to decoded
         }
     }
 
     private fun safeRecordDir(recordId: String): File? {
         if (!isSafeSegment(recordId)) return null
         val dir = File(rootDir, recordId)
-        return if (dir.isDirectory) dir else null
+        if (!dir.isDirectory) return null
+        val rootCanonical = runCatching { rootDir.canonicalPath }.getOrNull() ?: return null
+        val dirCanonical = runCatching { dir.canonicalPath }.getOrNull() ?: return null
+        if (!dirCanonical.startsWith(rootCanonical + File.separator)) return null
+        return dir
     }
 
-    private fun isSafeSegment(segment: String): Boolean =
-        segment.isNotBlank() &&
-            !segment.contains('/') &&
-            !segment.contains('\\') &&
-            !segment.contains("..")
+    private fun isSafeSegment(segment: String): Boolean {
+        if (segment.isEmpty() || segment != segment.trim()) return false
+        if (segment == "." || segment == "..") return false
+        if (segment.contains('/') || segment.contains('\\') || segment.contains("..")) return false
+        return segment.none { ch -> ch.code < 0x20 || ch.code == 0x7F }
+    }
 
     private fun bumpVersion() {
         _archiveVersion.value = _archiveVersion.value + 1L

@@ -24,6 +24,7 @@ data class ProviderProfile(
     val baseUrl: String,
     val model: String,
     val apiKey: String,
+    val apiKeyDecryptFailed: Boolean = false,
     val cachedModels: List<RemoteModelInfo> = emptyList(),
     val modelsFetchedAtMs: Long = 0L,
     val verifiedVisionModels: Set<String> = emptySet(),
@@ -34,10 +35,16 @@ data class BubbleAnchor(
     val yFraction: Float = 0.28f,
 )
 
+sealed interface SettingsSaveResult {
+    data object Saved : SettingsSaveResult
+    data class EncryptFailed(val message: String) : SettingsSaveResult
+}
+
 data class AppSettings(
     val presetId: String = ProviderPresets.all.first().id,
     val baseUrl: String = ProviderPresets.all.first().baseUrl,
     val apiKey: String = "",
+    val apiKeyDecryptFailed: Boolean = false,
     val model: String = ProviderPresets.all.first().defaultModel,
     val relationId: String = ChatPresets.defaultRelationId,
     val goalId: String = ChatPresets.defaultGoalId,
@@ -62,10 +69,16 @@ data class AppSettings(
 
 /**
  * Local settings store. API keys are encrypted with an Android Keystore AES-256-GCM key
- * before persisting into private SharedPreferences, isolated per provider preset.
+ * (versioned `v1:` format with storage-key AAD) before persisting into private SharedPreferences,
+ * isolated per provider preset. Seamlessly reads legacy unprefixed ciphertexts without AAD.
  */
 class SettingsStore(context: Context) {
     private val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    private sealed interface DecryptResult {
+        data class Success(val plainText: String) : DecryptResult
+        data class Failed(val reason: String) : DecryptResult
+    }
 
     fun load(): AppSettings {
         ensureTaxonomyMigratedV3()
@@ -76,6 +89,7 @@ class SettingsStore(context: Context) {
             presetId = activePresetId,
             baseUrl = profile.baseUrl,
             apiKey = profile.apiKey,
+            apiKeyDecryptFailed = profile.apiKeyDecryptFailed,
             model = profile.model,
             relationId = ChatPresets.relationById(prefs.getString(KEY_RELATION_ID, null)).id,
             goalId = ChatPresets.goalById(prefs.getString(KEY_GOAL_ID, null)).id,
@@ -109,9 +123,22 @@ class SettingsStore(context: Context) {
             ?: (if (canUseLegacy) prefs.getString(KEY_MODEL, null) else null)
             ?: preset.defaultModel
 
-        val encryptedKey = prefs.getString(providerApiKeyKey(presetId), null)
-            ?: (if (canUseLegacy) prefs.getString(KEY_API_KEY_ENC, null) else null)
-        val decryptedKey = encryptedKey?.let { decrypt(it) }.orEmpty()
+        val providerKeyName = providerApiKeyKey(presetId)
+        val perProviderEnc = prefs.getString(providerKeyName, null)?.takeIf { it.isNotBlank() }
+        val legacyEnc = if (canUseLegacy) {
+            prefs.getString(KEY_API_KEY_ENC, null)?.takeIf { it.isNotBlank() }
+        } else {
+            null
+        }
+
+        val decryptResult = when {
+            perProviderEnc != null -> decrypt(perProviderEnc, providerKeyName)
+            legacyEnc != null -> decrypt(legacyEnc, KEY_API_KEY_ENC)
+            else -> null
+        }
+
+        val decryptedKey = (decryptResult as? DecryptResult.Success)?.plainText.orEmpty()
+        val apiKeyDecryptFailed = decryptResult is DecryptResult.Failed
 
         val cachedModels = ModelCatalogHelper.decodeCache(prefs.getString(providerModelsCacheKey(presetId), null))
         val fetchedAtMs = prefs.getLong(providerModelsFetchedAtKey(presetId), 0L)
@@ -122,6 +149,7 @@ class SettingsStore(context: Context) {
             baseUrl = baseUrl,
             model = model,
             apiKey = decryptedKey,
+            apiKeyDecryptFailed = apiKeyDecryptFailed,
             cachedModels = cachedModels,
             modelsFetchedAtMs = fetchedAtMs,
             verifiedVisionModels = verifiedVisionModels,
@@ -130,18 +158,50 @@ class SettingsStore(context: Context) {
 
     fun configuredProviderIds(): Set<String> {
         val savedActiveId = prefs.getString(KEY_PRESET_ID, null)
-        val hasLegacyKey = !prefs.getString(KEY_API_KEY_ENC, null).isNullOrBlank()
+        val legacyEnc = prefs.getString(KEY_API_KEY_ENC, null)?.takeIf { it.isNotBlank() }
         return ProviderPresets.all.mapNotNull { preset ->
-            val hasPerProvider = !prefs.getString(providerApiKeyKey(preset.id), null).isNullOrBlank()
-            val hasLegacyForThis = hasLegacyKey && savedActiveId == preset.id
-            if (hasPerProvider || hasLegacyForThis) preset.id else null
+            val providerKeyName = providerApiKeyKey(preset.id)
+            val perProviderEnc = prefs.getString(providerKeyName, null)?.takeIf { it.isNotBlank() }
+            val result = when {
+                perProviderEnc != null -> decrypt(perProviderEnc, providerKeyName)
+                legacyEnc != null && savedActiveId == preset.id -> decrypt(legacyEnc, KEY_API_KEY_ENC)
+                else -> null
+            }
+            if (result is DecryptResult.Success && result.plainText.isNotBlank()) preset.id else null
         }.toSet()
     }
 
-    fun save(settings: AppSettings) {
+    fun failedProviderIds(): Set<String> {
+        val savedActiveId = prefs.getString(KEY_PRESET_ID, null)
+        val legacyEnc = prefs.getString(KEY_API_KEY_ENC, null)?.takeIf { it.isNotBlank() }
+        return ProviderPresets.all.mapNotNull { preset ->
+            val providerKeyName = providerApiKeyKey(preset.id)
+            val perProviderEnc = prefs.getString(providerKeyName, null)?.takeIf { it.isNotBlank() }
+            val result = when {
+                perProviderEnc != null -> decrypt(perProviderEnc, providerKeyName)
+                legacyEnc != null && savedActiveId == preset.id -> decrypt(legacyEnc, KEY_API_KEY_ENC)
+                else -> null
+            }
+            if (result is DecryptResult.Failed) preset.id else null
+        }.toSet()
+    }
+
+    /**
+     * Persists settings. Never removes an existing encrypted API key when the caller marks
+     * [preserveExistingKey], when [settings.apiKeyDecryptFailed] is true, or when the stored
+     * ciphertext cannot currently be decrypted — unless [clearApiKeyExplicitly] is true.
+     * Never falls back to plaintext storage if Keystore encryption fails.
+     */
+    fun save(
+        settings: AppSettings,
+        clearApiKeyExplicitly: Boolean = false,
+        preserveExistingKey: Boolean = settings.apiKeyDecryptFailed,
+    ): SettingsSaveResult {
         val trimmedBaseUrl = settings.baseUrl.trim()
         val trimmedModel = settings.model.trim()
         val trimmedKey = settings.apiKey.trim()
+        val providerKeyName = providerApiKeyKey(settings.presetId)
+        val previousActiveId = prefs.getString(KEY_PRESET_ID, null)
 
         val editor = prefs.edit()
             .putString(KEY_PRESET_ID, settings.presetId)
@@ -162,15 +222,51 @@ class SettingsStore(context: Context) {
             .putString(KEY_AUTO_SCROLL_DIRECTION, settings.autoScrollDirection.id)
             .putLong(KEY_TIMEOUT_SECONDS, settings.timeoutSeconds.coerceIn(30L, 180L))
 
-        if (trimmedKey.isBlank()) {
-            editor.remove(KEY_API_KEY_ENC)
-            editor.remove(providerApiKeyKey(settings.presetId))
+        if (trimmedKey.isNotEmpty()) {
+            val encryptedResult = runCatching {
+                val perProviderCipher = encrypt(trimmedKey, providerKeyName)
+                val legacyCipher = encrypt(trimmedKey, KEY_API_KEY_ENC)
+                perProviderCipher to legacyCipher
+            }
+            val encryptedPair = encryptedResult.getOrNull()
+            if (encryptedPair == null) {
+                // Persist non-sensitive fields without touching existing ciphertext or storing plaintext.
+                editor.apply()
+                return SettingsSaveResult.EncryptFailed("本机密钥库加密失败，已保留原有 API Key 密文，未明文保存。")
+            }
+            editor.putString(providerKeyName, encryptedPair.first)
+            editor.putString(KEY_API_KEY_ENC, encryptedPair.second)
+        } else if (clearApiKeyExplicitly) {
+            editor.remove(providerKeyName)
+            if (previousActiveId == null || previousActiveId == settings.presetId) {
+                editor.remove(KEY_API_KEY_ENC)
+            }
+        } else if (preserveExistingKey || hasUndecryptableStoredKey(settings.presetId, previousActiveId)) {
+            // Defense in depth: never erase existing ciphertext if decryption failed or caller requested preservation.
         } else {
-            val encrypted = encrypt(trimmedKey)
-            editor.putString(KEY_API_KEY_ENC, encrypted)
-            editor.putString(providerApiKeyKey(settings.presetId), encrypted)
+            editor.remove(providerKeyName)
+            if (previousActiveId == null || previousActiveId == settings.presetId) {
+                editor.remove(KEY_API_KEY_ENC)
+            }
         }
+
         editor.apply()
+        return SettingsSaveResult.Saved
+    }
+
+    private fun hasUndecryptableStoredKey(presetId: String, savedActiveId: String?): Boolean {
+        val providerKeyName = providerApiKeyKey(presetId)
+        val perProviderEnc = prefs.getString(providerKeyName, null)?.takeIf { it.isNotBlank() }
+        if (perProviderEnc != null) {
+            return decrypt(perProviderEnc, providerKeyName) is DecryptResult.Failed
+        }
+        if (savedActiveId == presetId) {
+            val legacyEnc = prefs.getString(KEY_API_KEY_ENC, null)?.takeIf { it.isNotBlank() }
+            if (legacyEnc != null) {
+                return decrypt(legacyEnc, KEY_API_KEY_ENC) is DecryptResult.Failed
+            }
+        }
+        return false
     }
 
     fun saveCachedModels(
@@ -344,7 +440,7 @@ class SettingsStore(context: Context) {
     private fun providerModelsFetchedAtKey(presetId: String) = "${KEY_PROVIDER_MODELS_FETCHED_AT_PREFIX}$presetId"
     private fun providerVerifiedVisionKey(presetId: String) = "${KEY_PROVIDER_VERIFIED_VISION_PREFIX}$presetId"
 
-    private fun getOrCreateKey(): SecretKey {
+    private fun getOrCreateKey(): SecretKey = synchronized(keystoreLock) {
         val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
         val existing = keyStore.getKey(KEY_ALIAS, null) as? SecretKey
         if (existing != null) return existing
@@ -362,27 +458,51 @@ class SettingsStore(context: Context) {
         return generator.generateKey()
     }
 
-    private fun encrypt(plainText: String): String {
+    private fun encrypt(plainText: String, aadKey: String): String {
         val cipher = Cipher.getInstance(TRANSFORMATION)
         cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey())
+        cipher.updateAAD(aadKey.toByteArray(Charsets.UTF_8))
         val iv = cipher.iv
         val cipherBytes = cipher.doFinal(plainText.toByteArray(Charsets.UTF_8))
         val combined = ByteArray(1 + iv.size + cipherBytes.size)
         combined[0] = iv.size.toByte()
         System.arraycopy(iv, 0, combined, 1, iv.size)
         System.arraycopy(cipherBytes, 0, combined, 1 + iv.size, cipherBytes.size)
-        return Base64.encodeToString(combined, Base64.NO_WRAP)
+        return CIPHERTEXT_PREFIX_V1 + Base64.encodeToString(combined, Base64.NO_WRAP)
     }
 
-    private fun decrypt(encoded: String): String = runCatching {
-        val combined = Base64.decode(encoded, Base64.NO_WRAP)
-        val ivLen = combined[0].toInt() and 0xFF
-        val iv = combined.copyOfRange(1, 1 + ivLen)
-        val cipherBytes = combined.copyOfRange(1 + ivLen, combined.size)
-        val cipher = Cipher.getInstance(TRANSFORMATION)
-        cipher.init(Cipher.DECRYPT_MODE, getOrCreateKey(), GCMParameterSpec(128, iv))
-        String(cipher.doFinal(cipherBytes), Charsets.UTF_8)
-    }.getOrDefault("")
+    private fun decrypt(encoded: String, aadKey: String): DecryptResult {
+        if (encoded.isBlank()) return DecryptResult.Failed("empty")
+        val useV1 = encoded.startsWith(CIPHERTEXT_PREFIX_V1)
+        val payload = if (useV1) encoded.substring(CIPHERTEXT_PREFIX_V1.length) else encoded
+        if (payload.isBlank()) return DecryptResult.Failed("empty_payload")
+
+        return runCatching {
+            val combined = Base64.decode(payload, Base64.NO_WRAP)
+            if (combined.size < 1 + MIN_IV_BYTES + GCM_TAG_BYTES) {
+                return DecryptResult.Failed("truncated")
+            }
+            val ivLen = combined[0].toInt() and 0xFF
+            if (ivLen !in MIN_IV_BYTES..MAX_IV_BYTES) {
+                return DecryptResult.Failed("invalid_iv_length")
+            }
+            val cipherStart = 1 + ivLen
+            if (combined.size < cipherStart + GCM_TAG_BYTES) {
+                return DecryptResult.Failed("truncated_ciphertext")
+            }
+            val iv = combined.copyOfRange(1, cipherStart)
+            val cipherBytes = combined.copyOfRange(cipherStart, combined.size)
+            val cipher = Cipher.getInstance(TRANSFORMATION)
+            cipher.init(Cipher.DECRYPT_MODE, getOrCreateKey(), GCMParameterSpec(GCM_TAG_BITS, iv))
+            if (useV1) {
+                cipher.updateAAD(aadKey.toByteArray(Charsets.UTF_8))
+            }
+            val plainText = String(cipher.doFinal(cipherBytes), Charsets.UTF_8)
+            DecryptResult.Success(plainText)
+        }.getOrElse { err ->
+            DecryptResult.Failed(err.javaClass.simpleName)
+        }
+    }
 
     companion object {
         private const val PREFS_NAME = "chatlens_settings"
@@ -418,5 +538,12 @@ class SettingsStore(context: Context) {
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"
         private const val KEY_ALIAS = "chatlens_api_key_aes"
         private const val TRANSFORMATION = "AES/GCM/NoPadding"
+        private const val CIPHERTEXT_PREFIX_V1 = "v1:"
+        private const val MIN_IV_BYTES = 12
+        private const val MAX_IV_BYTES = 16
+        private const val GCM_TAG_BITS = 128
+        private const val GCM_TAG_BYTES = 16
+
+        private val keystoreLock = Any()
     }
 }

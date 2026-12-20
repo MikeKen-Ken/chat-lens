@@ -1,5 +1,7 @@
 package com.chatlens.app
 
+import android.os.Build
+import android.view.View
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
@@ -23,6 +25,7 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
@@ -46,6 +49,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -54,7 +58,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.password
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
@@ -65,6 +73,7 @@ import com.chatlens.core.ai.ProviderPresets
 import com.chatlens.core.ai.RemoteModelInfo
 import com.chatlens.core.ai.VisionSupport
 import com.chatlens.core.update.AppReleaseInfo
+import com.chatlens.core.update.AppUpdateChecker
 import com.chatlens.core.update.DownloadProgress
 import java.io.File
 import java.util.Locale
@@ -100,8 +109,8 @@ internal sealed interface AppUpdateState {
 internal sealed interface ApkDownloadState {
     data object Idle : ApkDownloadState
     data class Downloading(val progress: DownloadProgress) : ApkDownloadState
-    data class ReadyToInstall(val apkFile: File) : ApkDownloadState
-    data class NeedsPermission(val apkFile: File) : ApkDownloadState
+    data class ReadyToInstall(val apkFile: File, val expectedSha256: String? = null) : ApkDownloadState
+    data class NeedsPermission(val apkFile: File, val expectedSha256: String? = null) : ApkDownloadState
     data class Error(val message: String) : ApkDownloadState
 }
 
@@ -115,6 +124,8 @@ internal fun SettingsScreenContent(
     model: String,
     currentModelInfo: RemoteModelInfo?,
     apiKey: String,
+    apiKeyDecryptFailed: Boolean = false,
+    keySaveError: String? = null,
     timeoutSeconds: Long,
     showApiKey: Boolean,
     showAdvanced: Boolean,
@@ -147,6 +158,34 @@ internal fun SettingsScreenContent(
     modifier: Modifier = Modifier,
 ) {
     val colors = MaterialTheme.colorScheme
+    val hostView = LocalView.current
+    DisposableEffect(hostView) {
+        val prevAutofill = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            hostView.importantForAutofill
+        } else {
+            0
+        }
+        val prevContentCapture = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            hostView.importantForContentCapture
+        } else {
+            0
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            hostView.importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            hostView.importantForContentCapture = View.IMPORTANT_FOR_CONTENT_CAPTURE_NO_EXCLUDE_DESCENDANTS
+        }
+        onDispose {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                hostView.importantForAutofill = prevAutofill
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                hostView.importantForContentCapture = prevContentCapture
+            }
+        }
+    }
+
     Column(
         modifier = modifier
             .fillMaxSize()
@@ -183,6 +222,8 @@ internal fun SettingsScreenContent(
             model = model,
             currentModelInfo = currentModelInfo,
             apiKey = apiKey,
+            apiKeyDecryptFailed = apiKeyDecryptFailed,
+            keySaveError = keySaveError,
             timeoutSeconds = timeoutSeconds,
             showApiKey = showApiKey,
             showAdvanced = showAdvanced,
@@ -235,6 +276,8 @@ internal fun ModelConfigSection(
     model: String,
     currentModelInfo: RemoteModelInfo?,
     apiKey: String,
+    apiKeyDecryptFailed: Boolean = false,
+    keySaveError: String? = null,
     timeoutSeconds: Long,
     showApiKey: Boolean,
     showAdvanced: Boolean,
@@ -345,6 +388,10 @@ internal fun ModelConfigSection(
                     onValueChange = onBaseUrlChange,
                     label = { Text("接口地址（Base URL）") },
                     placeholder = { Text("例如 https://your-proxy.com/v1") },
+                    keyboardOptions = KeyboardOptions(
+                        keyboardType = KeyboardType.Uri,
+                        autoCorrectEnabled = false,
+                    ),
                     singleLine = true,
                     shape = RoundedCornerShape(12.dp),
                 )
@@ -378,10 +425,16 @@ internal fun ModelConfigSection(
                 }
 
                 OutlinedTextField(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .semantics { password() },
                     value = apiKey,
                     onValueChange = onApiKeyChange,
                     placeholder = { Text(activePreset.keyHint) },
+                    keyboardOptions = KeyboardOptions(
+                        keyboardType = KeyboardType.Password,
+                        autoCorrectEnabled = false,
+                    ),
                     visualTransformation = if (showApiKey) VisualTransformation.None else PasswordVisualTransformation(),
                     trailingIcon = {
                         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -416,6 +469,55 @@ internal fun ModelConfigSection(
                     singleLine = true,
                     shape = RoundedCornerShape(12.dp),
                 )
+
+                if (apiKeyDecryptFailed && apiKey.isBlank()) {
+                    Surface(
+                        color = warnColor.copy(alpha = 0.14f),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Text(
+                                text = "⚠ 密钥读取失败，已保留原密文未被清空。可重启应用重试，或直接重新填写并保存新 Key。",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = warnColor,
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.End,
+                            ) {
+                                TextButton(
+                                    onClick = onClearApiKey,
+                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                ) {
+                                    Text(
+                                        text = "清除旧密文",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = errorColor,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (!keySaveError.isNullOrBlank()) {
+                    Surface(
+                        color = errorColor.copy(alpha = 0.14f),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = "✕ $keySaveError",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = errorColor,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                        )
+                    }
+                }
 
                 Text(
                     text = if (activePreset.requiresManualSetup) {
@@ -657,6 +759,10 @@ internal fun ModelConfigSection(
                             onValueChange = onBaseUrlChange,
                             label = { Text("Base URL（覆盖默认接口地址）") },
                             placeholder = { Text(activePreset.baseUrl) },
+                            keyboardOptions = KeyboardOptions(
+                                keyboardType = KeyboardType.Uri,
+                                autoCorrectEnabled = false,
+                            ),
                             singleLine = true,
                             shape = RoundedCornerShape(12.dp),
                         )
@@ -1329,7 +1435,7 @@ internal fun UpdateReleaseSheetContent(
     downloadState: ApkDownloadState,
     onStartDownload: () -> Unit,
     onCancelDownload: () -> Unit,
-    onInstallFile: (File) -> Unit,
+    onInstallFile: (File, String?) -> Unit,
     onOpenInstallPermission: () -> Unit,
     onOpenBrowser: () -> Unit,
 ) {
@@ -1338,6 +1444,7 @@ internal fun UpdateReleaseSheetContent(
     val warnColor = if (dark) Color(0xFFFBBF24) else Color(0xFFB45309)
     val errorColor = if (dark) Color(0xFFF87171) else Color(0xFFCC3B3B)
     val sizeText = formatFileSize(release.apkSizeBytes)
+    val hasValidSha256 = AppUpdateChecker.isValidSha256(release.expectedSha256)
 
     Column(
         modifier = Modifier
@@ -1358,7 +1465,11 @@ internal fun UpdateReleaseSheetContent(
                 text = buildString {
                     append("当前 v$currentVersion → 最新 v${release.versionName}")
                     if (sizeText.isNotBlank()) append(" · $sizeText")
-                    if (!release.expectedSha256.isNullOrBlank()) append(" · 含 SHA-256 校验")
+                    if (hasValidSha256) {
+                        append(" · 含 SHA-256 校验")
+                    } else {
+                        append(" · 缺 SHA-256 校验（仅浏览器查看）")
+                    }
                 },
                 style = MaterialTheme.typography.bodySmall,
                 color = colors.onSurfaceVariant,
@@ -1408,7 +1519,7 @@ internal fun UpdateReleaseSheetContent(
                             .weight(1.4f)
                             .height(44.dp),
                         shape = RoundedCornerShape(12.dp),
-                        enabled = release.apkDownloadUrl.isNotBlank(),
+                        enabled = release.apkDownloadUrl.isNotBlank() && hasValidSha256,
                         onClick = onStartDownload,
                     ) {
                         Text("下载并安装", fontWeight = FontWeight.SemiBold)
@@ -1482,7 +1593,7 @@ internal fun UpdateReleaseSheetContent(
                             .weight(1f)
                             .height(44.dp),
                         shape = RoundedCornerShape(12.dp),
-                        onClick = { onInstallFile(downloadState.apkFile) },
+                        onClick = { onInstallFile(downloadState.apkFile, downloadState.expectedSha256) },
                     ) {
                         Text("立即安装")
                     }
@@ -1509,7 +1620,7 @@ internal fun UpdateReleaseSheetContent(
                         .fillMaxWidth()
                         .height(44.dp),
                     shape = RoundedCornerShape(12.dp),
-                    onClick = { onInstallFile(downloadState.apkFile) },
+                    onClick = { onInstallFile(downloadState.apkFile, downloadState.expectedSha256) },
                 ) {
                     Text("立即安装 v${release.versionName}", fontWeight = FontWeight.SemiBold)
                 }

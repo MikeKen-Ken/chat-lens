@@ -2,6 +2,7 @@ package com.chatlens.app
 
 import android.Manifest
 import android.content.ClipData
+import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
@@ -10,7 +11,9 @@ import android.graphics.Color as AndroidColor
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.PersistableBundle
 import android.provider.Settings
+import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
@@ -97,9 +100,11 @@ import com.chatlens.app.accessibility.ChatLensAccessibilityService
 import com.chatlens.app.overlay.FloatingAssistantService
 import com.chatlens.app.storage.AnalysisArchiveStore
 import com.chatlens.app.storage.AppSettings
+import com.chatlens.app.storage.SettingsSaveResult
 import com.chatlens.app.storage.SettingsStore
 import com.chatlens.app.update.ApkInstallLaunchResult
 import com.chatlens.app.update.ApkUpdateInstaller
+import com.chatlens.core.ai.AiProviderConfig
 import com.chatlens.core.ai.ChatPresets
 import com.chatlens.core.ai.ImageDetailMode
 import com.chatlens.core.ai.ModelCatalogHelper
@@ -164,6 +169,13 @@ class MainActivity : ComponentActivity() {
                     store = store,
                     requestedArchiveIdFlow = requestedArchiveIdFlow,
                     onConsumeRequestedArchiveId = { requestedArchiveIdFlow.value = null },
+                    onSetWindowSecure = { secure ->
+                        if (secure) {
+                            window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                        } else {
+                            window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                        }
+                    },
                 )
             }
         }
@@ -226,6 +238,7 @@ private fun ChatLensHomeScreen(
     store: SettingsStore,
     requestedArchiveIdFlow: StateFlow<String?>,
     onConsumeRequestedArchiveId: () -> Unit,
+    onSetWindowSecure: (Boolean) -> Unit,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -243,6 +256,9 @@ private fun ChatLensHomeScreen(
     var presetId by remember { mutableStateOf(initial.presetId) }
     var baseUrl by remember { mutableStateOf(initial.baseUrl) }
     var apiKey by remember { mutableStateOf(initial.apiKey) }
+    var apiKeyDecryptFailed by remember { mutableStateOf(initialProfile.apiKeyDecryptFailed) }
+    var keySaveError by remember { mutableStateOf<String?>(null) }
+    var hasUserEditedSettings by remember { mutableStateOf(false) }
     var model by remember { mutableStateOf(initial.model) }
     var relationId by remember { mutableStateOf(initial.relationId) }
     var goalId by remember { mutableStateOf(initial.goalId) }
@@ -265,6 +281,33 @@ private fun ChatLensHomeScreen(
     var verifiedVisionModels by remember { mutableStateOf(initialProfile.verifiedVisionModels) }
 
     var showApiKey by remember { mutableStateOf(false) }
+
+    val shouldSecureWindow = currentScreen == AppScreen.ARCHIVE ||
+        (currentScreen == AppScreen.SETTINGS && showApiKey)
+    DisposableEffect(shouldSecureWindow) {
+        onSetWindowSecure(shouldSecureWindow)
+        onDispose {
+            if (shouldSecureWindow) {
+                onSetWindowSecure(false)
+            }
+        }
+    }
+
+    LaunchedEffect(currentScreen) {
+        if (currentScreen != AppScreen.SETTINGS && showApiKey) {
+            showApiKey = false
+        }
+    }
+
+    LaunchedEffect(initialProfile.apiKeyDecryptFailed) {
+        if (initialProfile.apiKeyDecryptFailed) {
+            Toast.makeText(
+                context,
+                "密钥库读取失败，原有 API Key 密文已保留未被删除，请手动重填或重启后重试",
+                Toast.LENGTH_LONG,
+            ).show()
+        }
+    }
     var showAdvanced by remember { mutableStateOf(false) }
     var showProviderSheet by remember { mutableStateOf(false) }
     var showModelPickerSheet by remember { mutableStateOf(false) }
@@ -349,6 +392,7 @@ private fun ChatLensHomeScreen(
         presetId = presetId,
         baseUrl = baseUrl,
         apiKey = apiKey,
+        apiKeyDecryptFailed = apiKeyDecryptFailed,
         model = model,
         relationId = relationId,
         goalId = goalId,
@@ -363,9 +407,30 @@ private fun ChatLensHomeScreen(
         timeoutSeconds = timeoutSeconds,
     )
 
-    fun persistSettings(): AppSettings {
+    fun persistSettings(
+        clearApiKeyExplicitly: Boolean = false,
+        preserveExistingKey: Boolean = apiKeyDecryptFailed,
+        showErrorToast: Boolean = false,
+    ): AppSettings {
         val current = currentSettings()
-        store.save(current)
+        when (val saveResult = store.save(
+            settings = current,
+            clearApiKeyExplicitly = clearApiKeyExplicitly,
+            preserveExistingKey = preserveExistingKey,
+        )) {
+            SettingsSaveResult.Saved -> {
+                if (clearApiKeyExplicitly || current.apiKey.trim().isNotEmpty()) {
+                    apiKeyDecryptFailed = false
+                }
+                keySaveError = null
+            }
+            is SettingsSaveResult.EncryptFailed -> {
+                keySaveError = saveResult.message
+                if (showErrorToast) {
+                    Toast.makeText(context, saveResult.message, Toast.LENGTH_LONG).show()
+                }
+            }
+        }
         configuredProviders = store.configuredProviderIds()
         return current
     }
@@ -416,14 +481,25 @@ private fun ChatLensHomeScreen(
         }
     }
 
-    fun launchApkInstall(apkFile: File) {
-        when (val launchRes = ApkUpdateInstaller.launchInstaller(context, apkFile)) {
+    fun launchApkInstall(apkFile: File, expectedSha256: String?) {
+        val effectiveSha = expectedSha256
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?: (updateState as? AppUpdateState.Available)?.release?.expectedSha256
+        when (
+            val launchRes = ApkUpdateInstaller.launchInstaller(
+                context = context,
+                apkFile = apkFile,
+                expectedSha256 = effectiveSha,
+                requireSha256 = true,
+            )
+        ) {
             ApkInstallLaunchResult.Launched -> {
-                downloadState = ApkDownloadState.ReadyToInstall(apkFile)
+                downloadState = ApkDownloadState.ReadyToInstall(apkFile, effectiveSha)
             }
             ApkInstallLaunchResult.NeedsInstallPermission -> {
                 val alreadyPrompted = downloadState is ApkDownloadState.NeedsPermission
-                downloadState = ApkDownloadState.NeedsPermission(apkFile)
+                downloadState = ApkDownloadState.NeedsPermission(apkFile, effectiveSha)
                 if (alreadyPrompted) {
                     Toast.makeText(
                         context,
@@ -459,7 +535,7 @@ private fun ChatLensHomeScreen(
             if (activeDownloadToken != token) return@launch
             res.fold(
                 onSuccess = { apkFile ->
-                    launchApkInstall(apkFile)
+                    launchApkInstall(apkFile, release.expectedSha256)
                 },
                 onFailure = { err ->
                     downloadState = ApkDownloadState.Error(err.message ?: "下载安装包失败，请重试")
@@ -491,15 +567,45 @@ private fun ChatLensHomeScreen(
                     hasAccessibilityEnabled = ChatLensAccessibilityService.isEnabledInSettings(context)
                     verifiedVisionModels = store.loadVerifiedVisionModels(presetId)
                     reloadArchives()
+                    if (apiKeyDecryptFailed && apiKey.isBlank()) {
+                        val retryProfile = store.loadProviderProfile(presetId, allowLegacyFallback = true)
+                        if (!retryProfile.apiKeyDecryptFailed && retryProfile.apiKey.isNotBlank()) {
+                            apiKey = retryProfile.apiKey
+                            apiKeyDecryptFailed = false
+                            keySaveError = null
+                            configuredProviders = store.configuredProviderIds()
+                        }
+                    }
                     val curDownload = downloadState
                     if (curDownload is ApkDownloadState.NeedsPermission &&
                         ApkUpdateInstaller.canRequestPackageInstalls(context)
                     ) {
-                        downloadState = ApkDownloadState.ReadyToInstall(curDownload.apkFile)
+                        val expectedSha = curDownload.expectedSha256
+                            ?: (updateState as? AppUpdateState.Available)?.release?.expectedSha256
+                        scope.launch {
+                            val verifyError = withContext(Dispatchers.IO) {
+                                ApkUpdateInstaller.verifyApkBeforeInstall(
+                                    context = context,
+                                    apkFile = curDownload.apkFile,
+                                    expectedSha256 = expectedSha,
+                                    requireSha256 = true,
+                                )
+                            }
+                            if (downloadState === curDownload) {
+                                downloadState = if (verifyError == null) {
+                                    ApkDownloadState.ReadyToInstall(curDownload.apkFile, expectedSha)
+                                } else {
+                                    ApkDownloadState.Error(verifyError)
+                                }
+                            }
+                        }
                     }
                 }
                 Lifecycle.Event.ON_PAUSE -> {
-                    persistSettings()
+                    showApiKey = false
+                    if (hasUserEditedSettings || !(apiKeyDecryptFailed && apiKey.isBlank())) {
+                        persistSettings(preserveExistingKey = apiKeyDecryptFailed)
+                    }
                 }
                 else -> Unit
             }
@@ -508,10 +614,12 @@ private fun ChatLensHomeScreen(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    // Auto-save model settings after a short debounce so users never lose typed keys or selections.
+    // Auto-save model settings after a short debounce without ever wiping undecryptable ciphertexts.
     LaunchedEffect(presetId, baseUrl, apiKey, model, timeoutSeconds) {
+        if (!hasUserEditedSettings) return@LaunchedEffect
+        if (apiKeyDecryptFailed && apiKey.isBlank()) return@LaunchedEffect
         delay(350L)
-        persistSettings()
+        persistSettings(preserveExistingKey = apiKeyDecryptFailed, showErrorToast = false)
     }
 
     var hasNotificationPermission by remember {
@@ -606,7 +714,7 @@ private fun ChatLensHomeScreen(
         }
     }
 
-    // Automatically fetch remote model list shortly after the user pastes/enters a valid API Key + Base URL.
+    // Automatically fetch remote model list shortly after the user pastes/enters a safe HTTPS/loopback Base URL + API Key.
     LaunchedEffect(presetId, baseUrl, apiKey) {
         val trimmedUrl = baseUrl.trim()
         val trimmedKey = apiKey.trim()
@@ -619,6 +727,20 @@ private fun ChatLensHomeScreen(
         val sig = buildTargetSignature(presetId, trimmedUrl, trimmedKey)
         if (sig == lastSyncedSignature) return@LaunchedEffect
 
+        val candidateConfig = AiProviderConfig(
+            baseUrl = trimmedUrl,
+            apiKey = trimmedKey,
+            model = model,
+        )
+        if (!OpenAiVisionClient.isSafeAutoFetchModelsUrl(candidateConfig)) {
+            delay(750L)
+            if (sig != lastSyncedSignature) {
+                lastSyncedSignature = sig
+                modelFetchState = ModelFetchState.Error("非 HTTPS 且非本机回环地址，已跳过自动拉取；请改用 https:// 或点「刷新模型」确认")
+            }
+            return@LaunchedEffect
+        }
+
         delay(750L)
         if (sig != lastSyncedSignature) {
             refreshModels(autoTriggered = true)
@@ -628,23 +750,34 @@ private fun ChatLensHomeScreen(
     fun selectProvider(newPreset: ProviderPreset) {
         cancelConnectionTest()
         cancelModelFetch()
-        // Save current provider edits before switching so user never loses typed keys.
-        persistSettings()
+        showApiKey = false
+        keySaveError = null
+        // Save current provider edits before switching without clearing undecryptable keys.
+        persistSettings(preserveExistingKey = apiKeyDecryptFailed)
         val profile = store.loadProviderProfile(newPreset.id)
         presetId = newPreset.id
         baseUrl = profile.baseUrl
         model = profile.model
         apiKey = profile.apiKey
+        apiKeyDecryptFailed = profile.apiKeyDecryptFailed
         cachedModels = profile.cachedModels
         modelsFetchedAtMs = profile.modelsFetchedAtMs
         verifiedVisionModels = profile.verifiedVisionModels
+        hasUserEditedSettings = false
         showAdvanced = false
         lastSyncedSignature = if (profile.cachedModels.isNotEmpty() && profile.apiKey.isNotBlank()) {
             buildTargetSignature(newPreset.id, profile.baseUrl, profile.apiKey)
         } else {
             ""
         }
-        persistSettings()
+        persistSettings(preserveExistingKey = profile.apiKeyDecryptFailed)
+        if (profile.apiKeyDecryptFailed) {
+            Toast.makeText(
+                context,
+                "该服务商原有 API Key 解密失败，密文已保留未删除，可重填或重启重试",
+                Toast.LENGTH_LONG,
+            ).show()
+        }
     }
 
     fun startOrBringBubbleToFront(toastMessage: String) {
@@ -716,6 +849,8 @@ private fun ChatLensHomeScreen(
                     model = model,
                     currentModelInfo = currentModelInfo,
                     apiKey = apiKey,
+                    apiKeyDecryptFailed = apiKeyDecryptFailed,
+                    keySaveError = keySaveError,
                     timeoutSeconds = timeoutSeconds,
                     showApiKey = showApiKey,
                     showAdvanced = showAdvanced,
@@ -729,26 +864,26 @@ private fun ChatLensHomeScreen(
                     onBack = { currentScreen = AppScreen.HOME },
                     onOpenProviderPicker = { showProviderSheet = true },
                     onOpenKeyPortal = { url ->
-                        runCatching {
-                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
-                        }.onFailure {
-                            Toast.makeText(context, "无法打开浏览器，请手动访问官网控制台", Toast.LENGTH_SHORT).show()
-                        }
+                        openAllowedKeyPortalUrl(context, url)
                     },
                     onOpenModelPicker = { showModelPickerSheet = true },
                     onRefreshModels = { refreshModels(autoTriggered = false) },
                     onModelChange = {
+                        hasUserEditedSettings = true
                         model = it
                         cancelConnectionTest()
                     },
                     onBaseUrlChange = {
+                        hasUserEditedSettings = true
                         baseUrl = it
                         cancelConnectionTest()
                         cancelModelFetch()
                         if (it.isBlank()) lastSyncedSignature = ""
                     },
                     onApiKeyChange = {
+                        hasUserEditedSettings = true
                         apiKey = it
+                        keySaveError = null
                         cancelConnectionTest()
                         cancelModelFetch()
                         if (it.isBlank()) lastSyncedSignature = ""
@@ -758,16 +893,20 @@ private fun ChatLensHomeScreen(
                         if (pasted.isBlank()) {
                             Toast.makeText(context, "剪贴板为空", Toast.LENGTH_SHORT).show()
                         } else {
+                            hasUserEditedSettings = true
                             apiKey = pasted
+                            keySaveError = null
                             lastSyncedSignature = ""
                             cancelConnectionTest()
                             cancelModelFetch()
                             val urlReady = baseUrl.trim().startsWith("http://", ignoreCase = true) ||
                                 baseUrl.trim().startsWith("https://", ignoreCase = true)
+                            val safeAutoUrl = OpenAiVisionClient.isSafeAutoFetchUrl(baseUrl.trim())
                             val keyReady = pasted.length >= 6 &&
                                 pasted.none { it.isWhitespace() || it.code > 0x7E || it.code < 0x20 }
                             val msg = when {
                                 !urlReady -> "已粘贴 API Key，填完接口地址后将自动拉取模型列表"
+                                !safeAutoUrl -> "已粘贴 API Key，非 HTTPS 地址已跳过自动拉取"
                                 !keyReady -> "已粘贴 API Key，请确认格式正确后点「刷新模型」"
                                 else -> "已粘贴 API Key，正在自动拉取模型列表…"
                             }
@@ -775,23 +914,28 @@ private fun ChatLensHomeScreen(
                         }
                     },
                     onClearApiKey = {
+                        hasUserEditedSettings = true
                         apiKey = ""
+                        apiKeyDecryptFailed = false
+                        keySaveError = null
                         lastSyncedSignature = ""
                         cancelConnectionTest()
                         cancelModelFetch()
-                        persistSettings()
+                        persistSettings(clearApiKeyExplicitly = true, preserveExistingKey = false, showErrorToast = true)
                     },
                     onToggleShowApiKey = { showApiKey = !showApiKey },
                     onToggleAdvanced = { showAdvanced = !showAdvanced },
                     onTimeoutChange = {
+                        hasUserEditedSettings = true
                         timeoutSeconds = it
                         store.saveTimeoutSeconds(it)
                     },
                     onResetPresetDefaults = {
+                        hasUserEditedSettings = true
                         if (activePreset.baseUrl.isNotBlank()) baseUrl = activePreset.baseUrl
                         if (activePreset.defaultModel.isNotBlank()) model = activePreset.defaultModel
                         cancelConnectionTest()
-                        persistSettings()
+                        persistSettings(preserveExistingKey = apiKeyDecryptFailed, showErrorToast = true)
                         Toast.makeText(context, "已恢复 ${activePreset.shortName} 默认地址与模型", Toast.LENGTH_SHORT).show()
                     },
                     onClearProviderCache = {
@@ -832,11 +976,7 @@ private fun ChatLensHomeScreen(
                         val url = availableUpdate?.release?.htmlUrl
                             ?.ifBlank { AppUpdateChecker.RELEASES_PAGE_URL }
                             ?: AppUpdateChecker.RELEASES_PAGE_URL
-                        runCatching {
-                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
-                        }.onFailure {
-                            Toast.makeText(context, "无法打开浏览器", Toast.LENGTH_SHORT).show()
-                        }
+                        openExternalHttpsUrl(context, url)
                     },
                 )
             }
@@ -860,28 +1000,41 @@ private fun ChatLensHomeScreen(
                     },
                     onDeleteRecord = { recId ->
                         scope.launch {
-                            withContext(Dispatchers.IO) { archiveStore.deleteRecord(recId) }
+                            val deleted = withContext(Dispatchers.IO) { archiveStore.deleteRecord(recId) }
                             reloadArchives()
-                            Toast.makeText(context, "已删除该条记录", Toast.LENGTH_SHORT).show()
+                            if (deleted) {
+                                if (selectedArchiveRecord?.id == recId) {
+                                    selectedArchiveRecord = null
+                                }
+                                Toast.makeText(context, "已删除该条记录", Toast.LENGTH_SHORT).show()
+                            } else {
+                                Toast.makeText(context, "删除失败，请重试", Toast.LENGTH_SHORT).show()
+                            }
                         }
                     },
                     onDeleteRecords = { ids ->
                         scope.launch {
                             val deleted = withContext(Dispatchers.IO) { archiveStore.deleteRecords(ids) }
                             reloadArchives()
-                            Toast.makeText(context, "已删除 $deleted 条记录", Toast.LENGTH_SHORT).show()
+                            val msg = if (deleted > 0) "已删除 $deleted 条记录" else "未删除任何记录"
+                            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                         }
                     },
                     onClearAll = {
                         scope.launch {
-                            withContext(Dispatchers.IO) { archiveStore.clearAll() }
-                            selectedArchiveRecord = null
-                            reloadArchives()
-                            Toast.makeText(context, "已清空全部留档记录", Toast.LENGTH_SHORT).show()
+                            val cleared = withContext(Dispatchers.IO) { archiveStore.clearAll() }
+                            if (cleared) {
+                                selectedArchiveRecord = null
+                                reloadArchives()
+                                Toast.makeText(context, "已清空全部留档记录", Toast.LENGTH_SHORT).show()
+                            } else {
+                                reloadArchives()
+                                Toast.makeText(context, "清空失败，请重试", Toast.LENGTH_SHORT).show()
+                            }
                         }
                     },
-                    onCopyText = { label, content ->
-                        copyTextToClipboard(context, label, content)
+                    onCopyText = { label, content, isSensitive ->
+                        copyTextToClipboard(context, label, content, isSensitive = isSensitive)
                         Toast.makeText(context, "已复制$label", Toast.LENGTH_SHORT).show()
                     },
                     onBack = {
@@ -944,9 +1097,14 @@ private fun ChatLensHomeScreen(
 
                     // 2. Conditional Alert / Update Banners (zero footprint when healthy)
                     if (!isAiConfigured) {
+                        val bannerText = if (apiKeyDecryptFailed) {
+                            "API Key 读取异常，原有密文已保留未删除"
+                        } else {
+                            "尚未配置 AI 模型，配一次即可长期使用"
+                        }
                         CompactBannerRow(
-                            text = "尚未配置 AI 模型，配一次即可长期使用",
-                            actionLabel = "去配置 →",
+                            text = bannerText,
+                            actionLabel = if (apiKeyDecryptFailed) "去检查 →" else "去配置 →",
                             tint = warnAmber,
                             onClick = { currentScreen = AppScreen.SETTINGS },
                         )
@@ -1540,20 +1698,14 @@ private fun ChatLensHomeScreen(
                     downloadJob = null
                     downloadState = ApkDownloadState.Idle
                 },
-                onInstallFile = { file -> launchApkInstall(file) },
+                onInstallFile = { file, expectedSha -> launchApkInstall(file, expectedSha) },
                 onOpenInstallPermission = {
                     runCatching { ApkUpdateInstaller.openInstallPermissionSettings(context) }
                         .onFailure { Toast.makeText(context, "无法打开安装权限设置", Toast.LENGTH_SHORT).show() }
                 },
                 onOpenBrowser = {
-                    val targetUrl = releaseToShow.htmlUrl.ifBlank {
-                        releaseToShow.apkDownloadUrl.ifBlank { AppUpdateChecker.RELEASES_PAGE_URL }
-                    }
-                    runCatching {
-                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(targetUrl)))
-                    }.onFailure {
-                        Toast.makeText(context, "无法打开浏览器", Toast.LENGTH_SHORT).show()
-                    }
+                    val targetUrl = releaseToShow.htmlUrl.ifBlank { AppUpdateChecker.RELEASES_PAGE_URL }
+                    openExternalHttpsUrl(context, targetUrl)
                 },
             )
         }
@@ -1893,9 +2045,48 @@ private fun readClipboardText(context: Context): String? {
     return clip.getItemAt(0)?.coerceToText(context)?.toString()
 }
 
-private fun copyTextToClipboard(context: Context, label: String, text: String) {
+private fun copyTextToClipboard(
+    context: Context,
+    label: String,
+    text: String,
+    isSensitive: Boolean = false,
+) {
     val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
-    clipboard.setPrimaryClip(ClipData.newPlainText(label, text))
+    val clip = ClipData.newPlainText(label, text)
+    if (isSensitive && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        clip.description.extras = PersistableBundle().apply {
+            putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+        }
+    }
+    clipboard.setPrimaryClip(clip)
+}
+
+private fun openExternalHttpsUrl(context: Context, rawUrl: String) {
+    val trimmed = rawUrl.trim()
+    if (!AppUpdateChecker.isAllowedReleaseBrowserUrl(trimmed)) {
+        Toast.makeText(context, "链接未通过安全校验，已阻止打开", Toast.LENGTH_SHORT).show()
+        return
+    }
+    runCatching {
+        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(trimmed)))
+    }.onFailure {
+        Toast.makeText(context, "无法打开浏览器", Toast.LENGTH_SHORT).show()
+    }
+}
+
+private fun openAllowedKeyPortalUrl(context: Context, rawUrl: String) {
+    val trimmed = rawUrl.trim()
+    val isBuiltInHttpsPortal = trimmed.startsWith("https://", ignoreCase = true) &&
+        ProviderPresets.all.any { it.keyPortalUrl == trimmed }
+    if (!isBuiltInHttpsPortal) {
+        Toast.makeText(context, "链接未通过安全校验，已阻止打开", Toast.LENGTH_SHORT).show()
+        return
+    }
+    runCatching {
+        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(trimmed)))
+    }.onFailure {
+        Toast.makeText(context, "无法打开浏览器，请手动访问官网控制台", Toast.LENGTH_SHORT).show()
+    }
 }
 
 private fun splitPersonaParts(current: String): MutableList<String> =

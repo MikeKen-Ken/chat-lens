@@ -68,6 +68,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.SecureFlagPolicy
 import com.chatlens.core.ai.ImageDetailMode
 import com.chatlens.core.archive.AnalysisArchiveRecord
 import com.chatlens.core.capture.CaptureMode
@@ -90,7 +91,7 @@ internal fun ArchiveScreenContent(
     onDeleteRecord: (String) -> Unit,
     onDeleteRecords: (Set<String>) -> Unit,
     onClearAll: () -> Unit,
-    onCopyText: (label: String, text: String) -> Unit,
+    onCopyText: (label: String, text: String, isSensitive: Boolean) -> Unit,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -101,7 +102,6 @@ internal fun ArchiveScreenContent(
             onBack = { onSelectRecord(null) },
             onDelete = {
                 onDeleteRecord(selectedRecord.id)
-                onSelectRecord(null)
             },
             onCopyText = onCopyText,
             modifier = modifier,
@@ -276,7 +276,7 @@ private fun ArchiveListView(
                         color = colors.onSurface,
                     )
                     Text(
-                        text = "保存发出截图与 AI 返回（上限 50 条）",
+                        text = "保存发出截图与 AI 返回（应用私有目录，上限 50 条）",
                         style = MaterialTheme.typography.bodySmall,
                         color = colors.onSurfaceVariant,
                     )
@@ -518,12 +518,13 @@ private fun ArchiveDetailView(
     resolveFrameFile: (recordId: String, fileName: String) -> File?,
     onBack: () -> Unit,
     onDelete: () -> Unit,
-    onCopyText: (label: String, text: String) -> Unit,
+    onCopyText: (label: String, text: String, isSensitive: Boolean) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val colors = MaterialTheme.colorScheme
     val dark = isSystemInDarkTheme()
     val successColor = if (dark) Color(0xFF34D399) else Color(0xFF13865B)
+    val warnColor = if (dark) Color(0xFFFBBF24) else Color(0xFFB45309)
     val errorColor = if (dark) Color(0xFFF87171) else Color(0xFFCC3B3B)
 
     var previewIndex by remember { mutableIntStateOf(-1) }
@@ -723,7 +724,7 @@ private fun ArchiveDetailView(
                                     color = errorColor,
                                 )
                                 TextButton(
-                                    onClick = { onCopyText("错误信息", record.errorMessage) },
+                                    onClick = { onCopyText("错误信息", record.errorMessage, true) },
                                     contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
                                 ) {
                                     Text("复制报错", style = MaterialTheme.typography.labelSmall, color = errorColor)
@@ -734,6 +735,21 @@ private fun ArchiveDetailView(
 
                     val analysis = record.analysis
                     if (analysis != null) {
+                        if (analysis.riskWarning.isNotBlank()) {
+                            Surface(
+                                color = warnColor.copy(alpha = 0.14f),
+                                border = BorderStroke(1.dp, warnColor.copy(alpha = 0.45f)),
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text(
+                                    text = "⚠ 风险提示：${analysis.riskWarning}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = warnColor,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                )
+                            }
+                        }
                         if (analysis.summary.isNotBlank()) {
                             Row(
                                 modifier = Modifier
@@ -768,7 +784,7 @@ private fun ArchiveDetailView(
                                         horizontalArrangement = Arrangement.End,
                                     ) {
                                         TextButton(
-                                            onClick = { onCopyText("总结", analysis.summary) },
+                                            onClick = { onCopyText("总结", analysis.summary, true) },
                                             contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
                                         ) {
                                             Text("复制总结", style = MaterialTheme.typography.labelSmall)
@@ -872,7 +888,7 @@ private fun ArchiveDetailView(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .clip(RoundedCornerShape(10.dp))
-                                        .clickable { onCopyText(reply.style, reply.text) },
+                                        .clickable { onCopyText(reply.style, reply.text, false) },
                                     color = colors.surfaceVariant.copy(alpha = 0.55f),
                                     shape = RoundedCornerShape(10.dp),
                                 ) {
@@ -931,7 +947,7 @@ private fun ArchiveDetailView(
                                         horizontalArrangement = Arrangement.End,
                                     ) {
                                         TextButton(
-                                            onClick = { onCopyText("AI 原文", analysis.rawText) },
+                                            onClick = { onCopyText("AI 原文", analysis.rawText, true) },
                                             contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
                                         ) {
                                             Text("复制原文", style = MaterialTheme.typography.labelSmall)
@@ -995,7 +1011,7 @@ private fun ArchiveDetailView(
                                     horizontalArrangement = Arrangement.End,
                                 ) {
                                     TextButton(
-                                        onClick = { onCopyText("发送指令", record.sentUserPrompt) },
+                                        onClick = { onCopyText("发送指令", record.sentUserPrompt, true) },
                                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
                                     ) {
                                         Text("复制指令", style = MaterialTheme.typography.labelSmall)
@@ -1033,7 +1049,10 @@ private fun ArchiveDetailView(
         }
         Dialog(
             onDismissRequest = { previewIndex = -1 },
-            properties = DialogProperties(usePlatformDefaultWidth = false),
+            properties = DialogProperties(
+                usePlatformDefaultWidth = false,
+                securePolicy = SecureFlagPolicy.SecureOn,
+            ),
         ) {
             Surface(
                 modifier = Modifier.fillMaxSize(),

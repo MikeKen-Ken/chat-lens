@@ -15,6 +15,11 @@ import kotlinx.serialization.json.contentOrNull
  */
 object ModelCatalogHelper {
 
+    const val MAX_MODELS = 2000
+    const val MAX_FIELD_LENGTH = 128
+    private const val MAX_RAW_RESPONSE_CHARS = 2 * 1024 * 1024
+    private const val MAX_RAW_ITEMS_SCANNED = 5000
+
     private val json = Json { ignoreUnknownKeys = true }
 
     private val nonChatTokens = listOf(
@@ -63,7 +68,6 @@ object ModelCatalogHelper {
         Regex("""claude[-_.]?[3-9]"""),
         Regex("""claude[-_.]?(sonnet|opus|haiku)[-_.]?[3-9]"""),
         Regex("""glm[-_.]?[4-9](\.\d+)?v"""),
-        Regex("""doubao.*(vision|seed[-_.]?(1[-_.]?[6-9]|[2-9]))"""),
         Regex("""pixtral"""),
         Regex("""internvl"""),
         Regex("""minicpm[-_.]?v"""),
@@ -77,6 +81,8 @@ object ModelCatalogHelper {
         Regex("""qvq"""),
         Regex("""qwen[\d.]*[-_.]?(omni|vl)"""),
     )
+
+    private val doubaoSeedVisionPattern = Regex("""seed[-_.]?(1[-_.]?[6-9]|[2-9])""")
 
     private val unlikelyVisionPatterns = listOf(
         Regex("""gpt-3\.5"""),
@@ -92,6 +98,9 @@ object ModelCatalogHelper {
         recommendedModelIds: List<String> = emptyList(),
         verifiedVisionModelIds: Set<String> = emptySet(),
     ): List<RemoteModelInfo> {
+        if (responseBody.length > MAX_RAW_RESPONSE_CHARS) {
+            throw IllegalArgumentException("模型列表响应体积超过安全上限。")
+        }
         val root = runCatching { json.parseToJsonElement(responseBody) }.getOrNull()
             ?: throw IllegalArgumentException("模型列表响应不是合法 JSON。")
 
@@ -106,10 +115,14 @@ object ModelCatalogHelper {
         }
 
         val deduped = LinkedHashMap<String, RemoteModelInfo>()
-        for (item in array) {
-            val parsed = parseSingleModel(item) ?: continue
+        val limit = minOf(array.size, MAX_RAW_ITEMS_SCANNED)
+        for (i in 0 until limit) {
+            val parsed = parseSingleModel(array[i]) ?: continue
             val existing = deduped[parsed.id]
-            if (existing == null || parsed.visionSupport.ordinal < existing.visionSupport.ordinal) {
+            if (existing == null) {
+                if (deduped.size >= MAX_MODELS) break
+                deduped[parsed.id] = parsed
+            } else if (parsed.visionSupport.ordinal < existing.visionSupport.ordinal) {
                 deduped[parsed.id] = parsed
             }
         }
@@ -214,13 +227,30 @@ object ModelCatalogHelper {
             ?: sorted.firstOrNull()?.id
     }
 
-    fun encodeCache(models: List<RemoteModelInfo>): String =
-        runCatching { json.encodeToString(models) }.getOrDefault("[]")
+    fun encodeCache(models: List<RemoteModelInfo>): String {
+        val sanitized = models.asSequence()
+            .mapNotNull(::sanitizeModelEntry)
+            .take(MAX_MODELS)
+            .toList()
+        return runCatching { json.encodeToString(sanitized) }.getOrDefault("[]")
+    }
 
     fun decodeCache(raw: String?): List<RemoteModelInfo> {
-        if (raw.isNullOrBlank()) return emptyList()
-        return runCatching { json.decodeFromString<List<RemoteModelInfo>>(raw) }
-            .getOrDefault(emptyList())
+        if (raw.isNullOrBlank() || raw.length > MAX_RAW_RESPONSE_CHARS) return emptyList()
+        return runCatching {
+            json.decodeFromString<List<RemoteModelInfo>>(raw)
+                .asSequence()
+                .mapNotNull(::sanitizeModelEntry)
+                .take(MAX_MODELS)
+                .toList()
+        }.getOrDefault(emptyList())
+    }
+
+    private fun sanitizeModelEntry(entry: RemoteModelInfo): RemoteModelInfo? {
+        val cleanId = sanitizeTextControlAndBidi(normalizeModelId(entry.id), MAX_FIELD_LENGTH)
+        if (cleanId.isBlank()) return null
+        val cleanOwner = sanitizeTextControlAndBidi(entry.ownedBy, MAX_FIELD_LENGTH)
+        return entry.copy(id = cleanId, ownedBy = cleanOwner)
     }
 
     private fun parseSingleModel(element: JsonElement): RemoteModelInfo? {
@@ -230,10 +260,10 @@ object ModelCatalogHelper {
                 ?: (element["name"] as? JsonPrimitive)?.contentOrNull
                 ?: (element["model"] as? JsonPrimitive)?.contentOrNull
             else -> null
-        }?.trim().orEmpty()
+        }.orEmpty()
 
-        if (rawId.isBlank()) return null
         val normalizedId = normalizeModelId(rawId)
+        if (normalizedId.isBlank()) return null
         val obj = element as? JsonObject
         val ownedBy = (obj?.get("owned_by") as? JsonPrimitive)?.contentOrNull
             ?: (obj?.get("owner") as? JsonPrimitive)?.contentOrNull
@@ -249,20 +279,21 @@ object ModelCatalogHelper {
 
         return RemoteModelInfo(
             id = normalizedId,
-            ownedBy = ownedBy.trim(),
+            ownedBy = sanitizeTextControlAndBidi(ownedBy, MAX_FIELD_LENGTH),
             visionSupport = visionSupport,
             isChatCandidate = isChat,
         )
     }
 
     private fun normalizeModelId(raw: String): String {
-        val trimmed = raw.trim()
+        val cleaned = sanitizeTextControlAndBidi(raw, MAX_FIELD_LENGTH + "models/".length)
         // Google Gemini OpenAI-compatible /models often returns "models/gemini-2.5-flash".
-        return if (trimmed.startsWith("models/", ignoreCase = true) && trimmed.length > "models/".length) {
-            trimmed.substring("models/".length)
+        val stripped = if (cleaned.startsWith("models/", ignoreCase = true) && cleaned.length > "models/".length) {
+            cleaned.substring("models/".length)
         } else {
-            trimmed
+            cleaned
         }
+        return stripped.take(MAX_FIELD_LENGTH).trim()
     }
 
     private fun extractVisionFromMetadata(obj: JsonObject): VisionSupport? {
@@ -318,13 +349,20 @@ object ModelCatalogHelper {
     }
 
     private fun inferVisionFromId(modelId: String): VisionSupport {
-        val lower = modelId.lowercase()
-        if (likelyVisionPatterns.any { it.containsMatchIn(lower) }) {
+        val lower = modelId.lowercase().take(MAX_FIELD_LENGTH)
+        if (isDoubaoVisionModel(lower) || likelyVisionPatterns.any { it.containsMatchIn(lower) }) {
             return VisionSupport.LIKELY
         }
         if (unlikelyVisionPatterns.any { it.containsMatchIn(lower) }) {
             return VisionSupport.UNLIKELY
         }
         return VisionSupport.UNKNOWN
+    }
+
+    private fun isDoubaoVisionModel(lower: String): Boolean {
+        val idx = lower.indexOf("doubao")
+        if (idx < 0) return false
+        val tail = lower.substring(idx + "doubao".length)
+        return tail.contains("vision") || doubaoSeedVisionPattern.containsMatchIn(tail)
     }
 }

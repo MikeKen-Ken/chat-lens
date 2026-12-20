@@ -1,6 +1,9 @@
 package com.chatlens.core.ai
 
 import kotlinx.serialization.Serializable
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import java.net.URI
 
 enum class ImageDetailMode(
     val id: String,
@@ -390,16 +393,24 @@ data class AiProviderConfig(
     val model: String,
     val timeoutSeconds: Long = 90L,
     val imageDetailMode: ImageDetailMode = ImageDetailMode.STANDARD,
+    val allowCleartextHttp: Boolean = false,
 ) {
     fun normalizedBaseUrl(): String {
-        val trimmed = baseUrl.trim().trimEnd('/')
-        return when {
-            trimmed.endsWith("/chat/completions", ignoreCase = true) ->
-                trimmed.dropLast("/chat/completions".length)
-            trimmed.endsWith("/models", ignoreCase = true) ->
-                trimmed.dropLast("/models".length)
-            else -> trimmed
-        }
+        val httpUrl = parseAndValidateBaseUrl(baseUrl).httpUrl ?: return ""
+        val rawPath = httpUrl.encodedPath.trimEnd('/')
+        val cleanedPath = when {
+            rawPath.endsWith("/chat/completions", ignoreCase = true) ->
+                rawPath.dropLast("/chat/completions".length)
+            rawPath.endsWith("/models", ignoreCase = true) ->
+                rawPath.dropLast("/models".length)
+            else -> rawPath
+        }.trimEnd('/')
+        val origin = httpUrl.newBuilder()
+            .encodedPath("/")
+            .build()
+            .toString()
+            .trimEnd('/')
+        return origin + cleanedPath
     }
 
     fun normalizedEndpoint(): String {
@@ -411,6 +422,110 @@ data class AiProviderConfig(
         val base = normalizedBaseUrl()
         return if (base.isBlank()) "" else "$base/models"
     }
+}
+
+private const val MAX_BASE_URL_LENGTH = 2048
+
+private val LOOPBACK_HOSTS: Set<String> = setOf(
+    "localhost",
+    "127.0.0.1",
+    "::1",
+    "0:0:0:0:0:0:0:1",
+    "10.0.2.2",
+)
+
+fun isLoopbackHost(host: String): Boolean {
+    val normalized = host.trim()
+        .removePrefix("[")
+        .removeSuffix("]")
+        .lowercase()
+    return normalized in LOOPBACK_HOSTS
+}
+
+internal fun isControlOrBidiChar(ch: Char): Boolean =
+    ch.code < 0x20 ||
+        ch.code == 0x7F ||
+        ch.code in 0x80..0x9F ||
+        ch == '\u200E' ||
+        ch == '\u200F' ||
+        ch in '\u202A'..'\u202E' ||
+        ch in '\u2066'..'\u2069'
+
+internal fun sanitizeTextControlAndBidi(
+    raw: String,
+    maxLen: Int,
+    preserveNewlines: Boolean = false,
+): String {
+    if (maxLen <= 0 || raw.isEmpty()) return ""
+    val sb = StringBuilder(minOf(raw.length, maxLen))
+    for (ch in raw) {
+        if (sb.isEmpty() && ch.isWhitespace()) {
+            continue
+        }
+        if (preserveNewlines && ch == '\n') {
+            sb.append(ch)
+        } else if (preserveNewlines && ch == '\r') {
+            continue
+        } else if (isControlOrBidiChar(ch)) {
+            if (!preserveNewlines && (ch == '\n' || ch == '\r' || ch == '\t')) {
+                sb.append(' ')
+            }
+        } else {
+            sb.append(ch)
+        }
+        if (sb.length >= maxLen) break
+    }
+    return sb.toString().trim()
+}
+
+internal data class ValidatedBaseUrl(
+    val httpUrl: HttpUrl?,
+    val error: String?,
+)
+
+internal fun parseAndValidateBaseUrl(rawUrl: String): ValidatedBaseUrl {
+    val trimmed = rawUrl.trim()
+    if (trimmed.isEmpty()) {
+        return ValidatedBaseUrl(null, "请先填写 AI 服务地址（Base URL）。")
+    }
+    if (trimmed.length > MAX_BASE_URL_LENGTH) {
+        return ValidatedBaseUrl(null, "Base URL 长度超过安全上限。")
+    }
+    if (trimmed.any { it.isWhitespace() || isControlOrBidiChar(it) || it == '\\' }) {
+        return ValidatedBaseUrl(null, "Base URL 包含非法空白、反斜杠或控制字符。")
+    }
+    if (!trimmed.startsWith("http://", ignoreCase = true) &&
+        !trimmed.startsWith("https://", ignoreCase = true)
+    ) {
+        return ValidatedBaseUrl(null, "Base URL 需以 http:// 或 https:// 开头。")
+    }
+    val uri = runCatching { URI(trimmed) }.getOrNull()
+        ?: return ValidatedBaseUrl(null, "Base URL 格式不合法，请检查是否包含非法字符。")
+    val scheme = uri.scheme?.lowercase()
+    if (scheme != "http" && scheme != "https") {
+        return ValidatedBaseUrl(null, "Base URL 需以 http:// 或 https:// 开头。")
+    }
+    if (uri.rawUserInfo != null) {
+        return ValidatedBaseUrl(null, "Base URL 不允许包含账号信息（user:pass@）。")
+    }
+    if (uri.rawFragment != null) {
+        return ValidatedBaseUrl(null, "Base URL 不允许包含锚点（#）。")
+    }
+    if (uri.rawQuery != null) {
+        return ValidatedBaseUrl(null, "Base URL 不允许包含查询参数（?）。")
+    }
+    if (uri.host.isNullOrBlank()) {
+        return ValidatedBaseUrl(null, "Base URL 缺少合法主机名。")
+    }
+    val httpUrl = trimmed.toHttpUrlOrNull()
+        ?: return ValidatedBaseUrl(null, "Base URL 格式不合法，请检查地址。")
+    if (httpUrl.username.isNotEmpty() || httpUrl.password.isNotEmpty()) {
+        return ValidatedBaseUrl(null, "Base URL 不允许包含账号信息（user:pass@）。")
+    }
+    if (httpUrl.fragment != null || httpUrl.query != null) {
+        return ValidatedBaseUrl(null, "Base URL 不允许包含查询参数或锚点。")
+    }
+    return ValidatedBaseUrl(httpUrl, null)
 }
 
 @Serializable
@@ -490,6 +605,7 @@ data class ChatAnalysisResult(
     val openQuestions: List<String> = emptyList(),
     val replies: List<ReplySuggestion> = emptyList(),
     val rawText: String = "",
+    val riskWarning: String = "",
 )
 
 data class ConversationTurn(

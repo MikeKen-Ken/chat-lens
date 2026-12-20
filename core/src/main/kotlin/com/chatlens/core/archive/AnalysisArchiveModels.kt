@@ -34,6 +34,8 @@ data class AnalysisArchiveRecord(
 )
 
 object AnalysisArchiveCodec {
+    private const val MAX_ARCHIVE_JSON_CHARS = 512 * 1024
+
     private val json = Json {
         ignoreUnknownKeys = true
         encodeDefaults = true
@@ -42,9 +44,12 @@ object AnalysisArchiveCodec {
 
     fun encode(record: AnalysisArchiveRecord): String = json.encodeToString(record)
 
-    fun decode(raw: String): AnalysisArchiveRecord? = runCatching {
-        json.decodeFromString<AnalysisArchiveRecord>(raw)
-    }.getOrNull()
+    fun decode(raw: String): AnalysisArchiveRecord? {
+        if (raw.isBlank() || raw.length > MAX_ARCHIVE_JSON_CHARS) return null
+        return runCatching {
+            json.decodeFromString<AnalysisArchiveRecord>(raw)
+        }.getOrNull()
+    }
 
     /**
      * Returns record IDs exceeding [maxKeep] (keeping the newest records by [AnalysisArchiveRecord.createdAtMs]).

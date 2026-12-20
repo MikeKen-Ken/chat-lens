@@ -17,11 +17,15 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import okhttp3.Call
 import okhttp3.Callback
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
+import okhttp3.ResponseBody
+import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
@@ -30,7 +34,12 @@ import kotlin.coroutines.resumeWithException
 class OpenAiVisionClient internal constructor(
     private val baseClient: OkHttpClient,
 ) {
-    constructor() : this(OkHttpClient())
+    constructor() : this(
+        OkHttpClient.Builder()
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .build(),
+    )
 
     private val json = Json { ignoreUnknownKeys = true }
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
@@ -43,6 +52,7 @@ class OpenAiVisionClient internal constructor(
         if (request.frames.isEmpty()) {
             return@withContext Result.failure(IllegalArgumentException("尚未采集到任何聊天画面。"))
         }
+        validateImagePayloadSize(request.frames)?.let { return@withContext Result.failure(it) }
 
         try {
             val bodyText = executeChatWithTempFallback(config) { includeTemperature ->
@@ -71,6 +81,7 @@ class OpenAiVisionClient internal constructor(
         if (session.initialRequest.frames.isEmpty()) {
             return@withContext Result.failure(IllegalArgumentException("缺少初始聊天截图，无法续写对话。"))
         }
+        validateImagePayloadSize(session.initialRequest.frames)?.let { return@withContext Result.failure(it) }
 
         try {
             val alreadyHasHumorousPlaybook = session.initialRequest.usesHumorousStyle() ||
@@ -119,12 +130,23 @@ class OpenAiVisionClient internal constructor(
         buildPayload: (includeTemperature: Boolean) -> JsonObject,
     ): String {
         val initialIncludeTemp = supportsCustomTemperature(config.model)
-        val httpClient = buildClient(config.timeoutSeconds)
+        val rwTimeout = config.timeoutSeconds.coerceIn(15L, 300L)
+        val callTimeout = (rwTimeout + 30L).coerceIn(30L, 300L)
+        val httpClient = buildClient(timeoutSeconds = rwTimeout, callTimeoutSeconds = callTimeout)
+        val secret = config.apiKey.trim()
         return try {
-            executeCancellable(httpClient.newCall(buildHttpRequest(config, buildPayload(initialIncludeTemp))))
+            executeCancellable(
+                call = httpClient.newCall(buildHttpRequest(config, buildPayload(initialIncludeTemp))),
+                maxSuccessBytes = MAX_CHAT_RESPONSE_BYTES,
+                apiKey = secret,
+            )
         } catch (apiErr: HttpApiException) {
-            if (initialIncludeTemp && isUnsupportedTemperatureError(apiErr.code, apiErr.rawBody, apiErr.message)) {
-                executeCancellable(httpClient.newCall(buildHttpRequest(config, buildPayload(false))))
+            if (initialIncludeTemp && apiErr.unsupportedTemperature) {
+                executeCancellable(
+                    call = httpClient.newCall(buildHttpRequest(config, buildPayload(false))),
+                    maxSuccessBytes = MAX_CHAT_RESPONSE_BYTES,
+                    apiKey = secret,
+                )
             } else {
                 throw apiErr
             }
@@ -140,10 +162,18 @@ class OpenAiVisionClient internal constructor(
 
         val endpoint = config.normalizedModelsEndpoint()
         try {
-            val httpClient = buildClient(minOf(config.timeoutSeconds, 20L))
+            val httpClient = buildClient(
+                timeoutSeconds = minOf(config.timeoutSeconds, 20L).coerceIn(10L, 20L),
+                callTimeoutSeconds = MODELS_CALL_TIMEOUT_SECONDS,
+            )
             val httpRequest = buildGetRequest(endpoint, config)
             val startNs = System.nanoTime()
-            val bodyText = executeCancellable(httpClient.newCall(httpRequest), forModelsEndpoint = true)
+            val bodyText = executeCancellable(
+                call = httpClient.newCall(httpRequest),
+                maxSuccessBytes = MAX_MODELS_RESPONSE_BYTES,
+                apiKey = config.apiKey.trim(),
+                forModelsEndpoint = true,
+            )
             val latencyMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
             val models = ModelCatalogHelper.parseModelsResponse(
                 responseBody = bodyText,
@@ -212,12 +242,19 @@ class OpenAiVisionClient internal constructor(
         }
 
         try {
-            val httpClient = buildClient(minOf(config.timeoutSeconds, 30L))
+            val httpClient = buildClient(
+                timeoutSeconds = minOf(config.timeoutSeconds, 30L).coerceIn(15L, 30L),
+                callTimeoutSeconds = TEST_CALL_TIMEOUT_SECONDS,
+            )
             val httpRequest = buildHttpRequest(config, payload)
             val startNs = System.nanoTime()
-            val bodyText = executeCancellable(httpClient.newCall(httpRequest))
+            val bodyText = executeCancellable(
+                call = httpClient.newCall(httpRequest),
+                maxSuccessBytes = MAX_CHAT_RESPONSE_BYTES,
+                apiKey = config.apiKey.trim(),
+            )
             val latencyMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
-            val root = runCatching { json.parseToJsonElement(bodyText).jsonObject }.getOrNull()
+            val root = runCatching { json.parseToJsonElement(bodyText) as? JsonObject }.getOrNull()
             val echoedModel = (root?.get("model") as? JsonPrimitive)?.contentOrNull
                 .orEmpty()
                 .ifBlank { config.model.trim() }
@@ -238,14 +275,10 @@ class OpenAiVisionClient internal constructor(
     }
 
     private fun validateConnectionTarget(config: AiProviderConfig): IllegalArgumentException? {
-        val trimmedUrl = config.baseUrl.trim()
-        if (trimmedUrl.isBlank()) {
-            return IllegalArgumentException("请先填写 AI 服务地址（Base URL）。")
-        }
-        if (!trimmedUrl.startsWith("http://", ignoreCase = true) &&
-            !trimmedUrl.startsWith("https://", ignoreCase = true)
-        ) {
-            return IllegalArgumentException("Base URL 需以 http:// 或 https:// 开头。")
+        val validated = parseAndValidateBaseUrl(config.baseUrl)
+        val httpUrl = validated.httpUrl ?: return IllegalArgumentException(validated.error ?: "Base URL 格式不合法。")
+        if (!httpUrl.isHttps && !isLoopbackHost(httpUrl.host) && !config.allowCleartextHttp) {
+            return IllegalArgumentException("出于安全考虑，公网服务默认要求使用 https://（仅本地回环地址允许 http://）。")
         }
         val trimmedKey = config.apiKey.trim()
         if (trimmedKey.isBlank()) {
@@ -265,32 +298,64 @@ class OpenAiVisionClient internal constructor(
         return null
     }
 
-    private fun buildClient(timeoutSeconds: Long): OkHttpClient = baseClient.newBuilder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(timeoutSeconds.coerceIn(15L, 300L), TimeUnit.SECONDS)
-        .writeTimeout(timeoutSeconds.coerceIn(15L, 300L), TimeUnit.SECONDS)
-        .build()
+    private fun validateImagePayloadSize(frames: List<CapturedFrame>): IllegalArgumentException? {
+        var totalChars = 0L
+        for (frame in frames) {
+            totalChars += frame.jpegBase64.length.toLong()
+            if (totalChars > MAX_TOTAL_IMAGE_BASE64_CHARS) {
+                return IllegalArgumentException(
+                    "待发送截图总体积超过安全上限（${MAX_TOTAL_IMAGE_BASE64_CHARS / (1024L * 1024L)} MB），请减少采屏数量或切换标准省流。",
+                )
+            }
+        }
+        return null
+    }
 
-    private fun buildHttpRequest(config: AiProviderConfig, payload: JsonObject): Request =
-        Request.Builder()
-            .url(config.normalizedEndpoint())
+    private fun buildClient(
+        timeoutSeconds: Long,
+        callTimeoutSeconds: Long,
+    ): OkHttpClient {
+        val rwTimeout = timeoutSeconds.coerceIn(10L, 300L)
+        return baseClient.newBuilder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(rwTimeout, TimeUnit.SECONDS)
+            .writeTimeout(rwTimeout, TimeUnit.SECONDS)
+            .callTimeout(callTimeoutSeconds.coerceIn(15L, 300L), TimeUnit.SECONDS)
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .build()
+    }
+
+    internal fun buildHttpRequest(config: AiProviderConfig, payload: JsonObject): Request {
+        val endpoint = config.normalizedEndpoint()
+        val parsedUrl = endpoint.toHttpUrlOrNull()
+            ?: throw IllegalArgumentException("AI 接口地址不合法。")
+        return Request.Builder()
+            .url(parsedUrl)
             .header("Authorization", "Bearer ${config.apiKey.trim()}")
             .header("Content-Type", "application/json")
-            .applyProviderHeaders(config)
+            .applyProviderHeaders(parsedUrl)
             .post(payload.toString().toRequestBody(jsonMediaType))
             .build()
+    }
 
-    private fun buildGetRequest(url: String, config: AiProviderConfig): Request =
-        Request.Builder()
-            .url(url)
+    internal fun buildGetRequest(url: String, config: AiProviderConfig): Request {
+        val parsedUrl = url.toHttpUrlOrNull()
+            ?: throw IllegalArgumentException("AI 接口地址不合法。")
+        return Request.Builder()
+            .url(parsedUrl)
             .header("Authorization", "Bearer ${config.apiKey.trim()}")
             .header("Accept", "application/json")
-            .applyProviderHeaders(config)
+            .applyProviderHeaders(parsedUrl)
             .get()
             .build()
+    }
 
-    private fun Request.Builder.applyProviderHeaders(config: AiProviderConfig): Request.Builder {
-        if (config.baseUrl.contains("openrouter.ai", ignoreCase = true)) {
+    private fun Request.Builder.applyProviderHeaders(url: HttpUrl): Request.Builder {
+        val host = url.host
+        if (host.equals("openrouter.ai", ignoreCase = true) ||
+            host.endsWith(".openrouter.ai", ignoreCase = true)
+        ) {
             header("X-Title", "ChatLens")
         }
         return this
@@ -298,6 +363,8 @@ class OpenAiVisionClient internal constructor(
 
     private suspend fun executeCancellable(
         call: Call,
+        maxSuccessBytes: Int,
+        apiKey: String,
         forModelsEndpoint: Boolean = false,
     ): String = suspendCancellableCoroutine { cont ->
         cont.invokeOnCancellation { call.cancel() }
@@ -305,22 +372,53 @@ class OpenAiVisionClient internal constructor(
             object : Callback {
                 override fun onFailure(call: Call, e: IOException) {
                     if (cont.isActive) {
-                        cont.resumeWithException(IOException(formatNetworkError(e), e))
+                        cont.resumeWithException(IOException(formatNetworkError(e, apiKey)))
                     }
                 }
 
                 override fun onResponse(call: Call, response: Response) {
                     response.use { res ->
-                        val bodyText = runCatching { res.body?.string().orEmpty() }.getOrDefault("")
                         if (!res.isSuccessful) {
+                            val boundedErrorBody = res.body?.let { body ->
+                                runCatching { readBoundedUtf8(body, MAX_ERROR_BODY_BYTES, failOnExceed = false) }
+                                    .getOrDefault("")
+                            }.orEmpty()
+                            val extracted = extractErrorMessage(boundedErrorBody)
+                                ?: boundedErrorBody.ifBlank { res.message }
+                            val safeSnippet = sanitizeErrorText(
+                                text = extracted,
+                                secret = apiKey,
+                                maxLen = MAX_ERROR_MESSAGE_LENGTH,
+                            )
+                            val unsupportedTemp = isUnsupportedTemperatureError(
+                                code = res.code,
+                                rawBody = boundedErrorBody,
+                                formattedMessage = extracted,
+                            )
                             val err = formatHttpError(
                                 code = res.code,
-                                bodyText = bodyText,
+                                bodyText = boundedErrorBody,
                                 fallbackMessage = res.message,
                                 forModelsEndpoint = forModelsEndpoint,
+                                secretToRedact = apiKey,
                             )
                             if (cont.isActive) {
-                                cont.resumeWithException(HttpApiException(res.code, bodyText, err))
+                                cont.resumeWithException(HttpApiException(res.code, safeSnippet, err, unsupportedTemp))
+                            }
+                            return
+                        }
+                        val body = res.body
+                        if (body == null) {
+                            if (cont.isActive) {
+                                cont.resume("")
+                            }
+                            return
+                        }
+                        val bodyText = try {
+                            readBoundedUtf8(body, maxSuccessBytes, failOnExceed = true)
+                        } catch (ioe: IOException) {
+                            if (cont.isActive) {
+                                cont.resumeWithException(ioe)
                             }
                             return
                         }
@@ -331,6 +429,48 @@ class OpenAiVisionClient internal constructor(
                 }
             },
         )
+    }
+
+    private fun readBoundedUtf8(
+        body: ResponseBody,
+        maxBytes: Int,
+        failOnExceed: Boolean,
+    ): String {
+        val declared = body.contentLength()
+        if (failOnExceed && declared > maxBytes) {
+            throw IOException("响应体积超过安全上限（${maxBytes / 1024} KB），已中止读取。")
+        }
+        val charset = body.contentType()?.charset(Charsets.UTF_8) ?: Charsets.UTF_8
+        val out = ByteArrayOutputStream(minOf(maxBytes, 8192))
+        val buffer = ByteArray(8192)
+        var total = 0
+        body.byteStream().use { input ->
+            while (true) {
+                val remaining = if (failOnExceed) (maxBytes - total + 1) else (maxBytes - total)
+                if (remaining <= 0) {
+                    if (failOnExceed) {
+                        throw IOException("响应体积超过安全上限（${maxBytes / 1024} KB），已中止读取。")
+                    }
+                    break
+                }
+                val toRead = minOf(buffer.size, remaining)
+                val read = input.read(buffer, 0, toRead)
+                if (read < 0) break
+                total += read
+                if (total > maxBytes) {
+                    if (failOnExceed) {
+                        throw IOException("响应体积超过安全上限（${maxBytes / 1024} KB），已中止读取。")
+                    }
+                    val allowed = read - (total - maxBytes)
+                    if (allowed > 0) {
+                        out.write(buffer, 0, allowed)
+                    }
+                    break
+                }
+                out.write(buffer, 0, read)
+            }
+        }
+        return String(out.toByteArray(), charset)
     }
 
     internal fun buildRequestPayload(
@@ -490,8 +630,14 @@ class OpenAiVisionClient internal constructor(
         bodyText: String,
         fallbackMessage: String,
         forModelsEndpoint: Boolean = false,
+        secretToRedact: String = "",
     ): String {
-        val apiMessage = extractErrorMessage(bodyText) ?: bodyText.take(200).ifBlank { fallbackMessage }
+        val rawApiMessage = extractErrorMessage(bodyText) ?: bodyText.ifBlank { fallbackMessage }
+        val apiMessage = sanitizeErrorText(
+            text = rawApiMessage,
+            secret = secretToRedact,
+            maxLen = MAX_ERROR_MESSAGE_LENGTH,
+        )
         val lowerMsg = apiMessage.lowercase()
         val looksLikeNoVision = !forModelsEndpoint &&
             (code == 400 || code == 422) &&
@@ -511,6 +657,7 @@ class OpenAiVisionClient internal constructor(
                 )
 
         val hint = when {
+            code in 300..399 -> "服务返回重定向，出于安全考虑已禁止自动跟随，请核对 Base URL"
             looksLikeNoVision -> "该模型不支持图片识图，请换选带「支持识图」标记的视觉模型"
             forModelsEndpoint && (code == 404 || code == 405) ->
                 "该服务未开放 /models 模型列表接口，可点击下方手动填写模型名"
@@ -521,43 +668,53 @@ class OpenAiVisionClient internal constructor(
             code in 500..599 -> "模型服务端暂时异常"
             else -> "AI 接口返回错误"
         }
-        return "$hint (HTTP $code): $apiMessage"
+        return if (apiMessage.isNotBlank()) "$hint (HTTP $code): $apiMessage" else "$hint (HTTP $code)"
     }
 
-    private fun formatNetworkError(e: IOException): String {
-        val msg = e.message.orEmpty()
+    private fun formatNetworkError(e: IOException, apiKey: String): String {
+        val rawMsg = e.message.orEmpty()
         return when {
-            msg.contains("timeout", ignoreCase = true) -> "请求超时，可调大高级设置中的超时时间、切换「标准省流」画质或减少采屏数量后重试"
-            msg.contains("Unable to resolve host", ignoreCase = true) -> "无法解析服务地址，请检查网络或代理设置"
-            else -> "网络请求失败：${msg.ifBlank { e.javaClass.simpleName }}"
+            rawMsg.contains("timeout", ignoreCase = true) ->
+                "请求超时，可调大高级设置中的超时时间、切换「标准省流」画质或减少采屏数量后重试"
+            rawMsg.contains("Unable to resolve host", ignoreCase = true) ->
+                "无法解析服务地址，请检查网络或代理设置"
+            else -> {
+                val safeMsg = sanitizeErrorText(rawMsg, secret = apiKey, maxLen = MAX_ERROR_MESSAGE_LENGTH)
+                "网络请求失败：${safeMsg.ifBlank { e.javaClass.simpleName }}"
+            }
         }
     }
 
     private fun extractErrorMessage(bodyText: String): String? = runCatching {
-        val root = json.parseToJsonElement(bodyText).jsonObject
+        val root = json.parseToJsonElement(bodyText) as? JsonObject ?: return@runCatching null
         val errorObj = root["error"]
         when (errorObj) {
-            is JsonObject -> errorObj["message"]?.jsonPrimitive?.content
-            is JsonPrimitive -> errorObj.content
-            else -> root["message"]?.jsonPrimitive?.content
+            is JsonObject -> (errorObj["message"] as? JsonPrimitive)?.contentOrNull
+            is JsonPrimitive -> errorObj.contentOrNull
+            else -> (root["message"] as? JsonPrimitive)?.contentOrNull
         }?.trim()?.takeIf { it.isNotEmpty() }
     }.getOrNull()
 
     internal fun extractAssistantContent(responseBody: String): String {
-        val root = json.parseToJsonElement(responseBody).jsonObject
-        val choices = root["choices"]?.jsonArray
+        val root = runCatching { json.parseToJsonElement(responseBody) as? JsonObject }.getOrNull()
+            ?: throw IOException("AI 响应不是合法的 JSON 对象。")
+        val choices = root["choices"] as? JsonArray
             ?: throw IOException("响应缺少 choices 字段。")
-        val first = choices.firstOrNull()?.jsonObject
+        val first = choices.firstOrNull() as? JsonObject
             ?: throw IOException("响应 choices 为空。")
-        val message = first["message"]?.jsonObject
+        val message = first["message"] as? JsonObject
             ?: throw IOException("响应缺少 message 字段。")
         val contentElem = message["content"]
             ?: throw IOException("响应缺少 content 字段。")
 
         return when (contentElem) {
-            is JsonPrimitive -> contentElem.content
+            is JsonPrimitive -> contentElem.contentOrNull
+                ?: throw IOException("响应 content 内容为空。")
             is JsonArray -> contentElem
-                .mapNotNull { it.jsonObject["text"]?.jsonPrimitive?.content }
+                .mapNotNull { item ->
+                    val obj = item as? JsonObject ?: return@mapNotNull null
+                    (obj["text"] as? JsonPrimitive)?.contentOrNull
+                }
                 .joinToString("\n")
             else -> contentElem.toString()
         }
@@ -565,17 +722,61 @@ class OpenAiVisionClient internal constructor(
 
     private class HttpApiException(
         val code: Int,
-        val rawBody: String,
+        val safeSnippet: String,
         message: String,
+        val unsupportedTemperature: Boolean,
     ) : IOException(message)
 
     companion object {
+        const val MAX_MODELS_RESPONSE_BYTES = 2 * 1024 * 1024
+        const val MAX_CHAT_RESPONSE_BYTES = 2 * 1024 * 1024
+        const val MAX_ERROR_BODY_BYTES = 8 * 1024
+        const val MAX_ERROR_MESSAGE_LENGTH = 200
+        const val MAX_TOTAL_IMAGE_BASE64_CHARS = 24L * 1024L * 1024L
+
+        private const val MODELS_CALL_TIMEOUT_SECONDS = 30L
+        private const val TEST_CALL_TIMEOUT_SECONDS = 45L
+
+        private val BEARER_TOKEN_REGEX = Regex("""(?i)\bbearer\s+[A-Za-z0-9._~+/=-]+""")
+        private val SK_KEY_REGEX = Regex("""\bsk-[A-Za-z0-9._-]{4,}""")
+        private val AIZA_KEY_REGEX = Regex("""\bAIza[0-9A-Za-z_-]{8,}""")
+
         private val FIXED_TEMPERATURE_MODEL_PATTERNS = listOf(
             // o1 / o3 / o4 / o5+ reasoning models (including proxy prefixes/suffixes)
             Regex("""(^|[^a-z0-9])o[1-9]($|[^a-z0-9])"""),
             // GPT-5 / GPT-6+ families, both hyphenated (gpt-5.2, gpt-6.2) and compact (GPT6.2SOL)
             Regex("""(^|[^a-z0-9])gpt[-_.]?([5-9]|\d{2})($|[^a-z0-9]|\d|\.)"""),
         )
+
+        fun isLoopbackUrl(rawUrl: String): Boolean {
+            val httpUrl = parseAndValidateBaseUrl(rawUrl).httpUrl ?: return false
+            return isLoopbackHost(httpUrl.host)
+        }
+
+        fun isSafeAutoFetchUrl(rawUrl: String): Boolean {
+            val httpUrl = parseAndValidateBaseUrl(rawUrl).httpUrl ?: return false
+            return httpUrl.isHttps || isLoopbackHost(httpUrl.host)
+        }
+
+        fun isSafeAutoFetchModelsUrl(config: AiProviderConfig): Boolean =
+            isSafeAutoFetchUrl(config.normalizedBaseUrl())
+
+        fun sanitizeErrorText(
+            text: String,
+            secret: String = "",
+            maxLen: Int = MAX_ERROR_MESSAGE_LENGTH,
+        ): String {
+            if (text.isEmpty() || maxLen <= 0) return ""
+            var redacted = text
+            val trimmedSecret = secret.trim()
+            if (trimmedSecret.length >= 6) {
+                redacted = redacted.replace(trimmedSecret, "[REDACTED]")
+            }
+            redacted = BEARER_TOKEN_REGEX.replace(redacted, "Bearer [REDACTED]")
+            redacted = SK_KEY_REGEX.replace(redacted, "[REDACTED_KEY]")
+            redacted = AIZA_KEY_REGEX.replace(redacted, "[REDACTED_KEY]")
+            return sanitizeTextControlAndBidi(redacted, maxLen = maxLen, preserveNewlines = false)
+        }
 
         // Minimal valid 32x32 white JFIF JPEG (643 bytes) satisfying >=28px vision model minimum bounds.
         internal const val VISION_PROBE_JPEG_BASE64 =

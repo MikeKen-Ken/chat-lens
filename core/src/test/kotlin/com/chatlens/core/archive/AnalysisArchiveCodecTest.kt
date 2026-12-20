@@ -85,12 +85,22 @@ class AnalysisArchiveCodecTest {
               "imageDetailModeId": "standard",
               "sentImagesCount": 2,
               "capturedFramesCount": 2,
-              "ocrTranscript": "[左] 旧记录"
+              "ocrTranscript": "[左] 旧记录",
+              "analysis": {
+                "summary": "旧记录摘要"
+              }
             }
         """.trimIndent()
         val decoded = AnalysisArchiveCodec.decode(legacyJson)
         assertNotNull(decoded)
         assertEquals("rec_legacy", decoded!!.id)
         assertEquals(2, decoded.sentImagesCount)
+        assertEquals("旧记录摘要", decoded.analysis?.summary)
+        assertEquals("", decoded.analysis?.riskWarning)
+    }
+
+    @Test
+    fun rejectsOversizedArchiveJson() {
+        assertNull(AnalysisArchiveCodec.decode("a".repeat(512 * 1024 + 1)))
     }
 }

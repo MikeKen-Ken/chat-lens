@@ -57,6 +57,7 @@ data class AppSettings(
     val captureMode: CaptureMode = CaptureMode.AUTO_SCROLL,
     val autoScrollDirection: ScrollDirection = ScrollDirection.DOWN,
     val timeoutSeconds: Long = 90L,
+    val cropSensitiveBars: Boolean = true,
 ) {
     fun toAiProviderConfig(): AiProviderConfig = AiProviderConfig(
         baseUrl = baseUrl,
@@ -104,6 +105,7 @@ class SettingsStore(context: Context) {
             captureMode = CaptureMode.byId(prefs.getString(KEY_CAPTURE_MODE, null)),
             autoScrollDirection = ScrollDirection.byId(prefs.getString(KEY_AUTO_SCROLL_DIRECTION, null)),
             timeoutSeconds = prefs.getLong(KEY_TIMEOUT_SECONDS, 90L).coerceIn(30L, 180L),
+            cropSensitiveBars = prefs.getBoolean(KEY_CROP_SENSITIVE_BARS, true),
         )
     }
 
@@ -221,6 +223,7 @@ class SettingsStore(context: Context) {
             .putString(KEY_CAPTURE_MODE, settings.captureMode.id)
             .putString(KEY_AUTO_SCROLL_DIRECTION, settings.autoScrollDirection.id)
             .putLong(KEY_TIMEOUT_SECONDS, settings.timeoutSeconds.coerceIn(30L, 180L))
+            .putBoolean(KEY_CROP_SENSITIVE_BARS, settings.cropSensitiveBars)
 
         if (trimmedKey.isNotEmpty()) {
             val encryptedResult = runCatching {
@@ -403,6 +406,12 @@ class SettingsStore(context: Context) {
             .apply()
     }
 
+    fun saveCropSensitiveBars(enabled: Boolean) {
+        prefs.edit()
+            .putBoolean(KEY_CROP_SENSITIVE_BARS, enabled)
+            .apply()
+    }
+
     fun saveCaptureMode(mode: CaptureMode) {
         prefs.edit()
             .putString(KEY_CAPTURE_MODE, mode.id)
@@ -520,6 +529,7 @@ class SettingsStore(context: Context) {
         private const val KEY_MAX_FRAMES = "max_frames"
         private const val KEY_IMAGE_DETAIL_MODE = "image_detail_mode"
         private const val KEY_AUTO_SAVE_ARCHIVE = "auto_save_archive"
+        private const val KEY_CROP_SENSITIVE_BARS = "crop_sensitive_bars"
         private const val KEY_CAPTURE_MODE = "capture_mode"
         private const val KEY_AUTO_SCROLL_DIRECTION = "auto_scroll_direction"
         private const val KEY_TIMEOUT_SECONDS = "timeout_seconds"

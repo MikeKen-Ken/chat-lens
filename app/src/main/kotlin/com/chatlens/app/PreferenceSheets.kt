@@ -24,6 +24,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -278,11 +279,13 @@ internal fun CapturePrefsSheetContent(
     autoScrollDirection: ScrollDirection,
     imageDetailMode: ImageDetailMode,
     maxFrames: Int,
+    cropSensitiveBars: Boolean,
     onCaptureModeChange: (CaptureMode) -> Unit,
     onAutoScrollDirectionChange: (ScrollDirection) -> Unit,
     onDetailModeChange: (ImageDetailMode) -> Unit,
     onMaxFramesChange: (Int) -> Unit,
     onMaxFramesFinished: () -> Unit,
+    onCropSensitiveBarsChange: (Boolean) -> Unit,
     onDone: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
@@ -448,6 +451,37 @@ internal fun CapturePrefsSheetContent(
                 onValueChangeFinished = onMaxFramesFinished,
                 valueRange = 4f..20f,
                 steps = 15,
+            )
+        }
+
+        HorizontalDivider(color = colors.outline.copy(alpha = 0.6f))
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(end = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Text(
+                    text = "隐私裁剪：自动遮蔽状态栏与底栏",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = colors.onSurface,
+                )
+                Text(
+                    text = "默认裁掉顶部通知/验证码栏与底部输入草稿区，减少敏感信息误发",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.onSurfaceVariant,
+                )
+            }
+            Switch(
+                checked = cropSensitiveBars,
+                onCheckedChange = onCropSensitiveBarsChange,
             )
         }
     }

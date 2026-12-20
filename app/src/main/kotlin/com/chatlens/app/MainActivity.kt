@@ -268,6 +268,7 @@ private fun ChatLensHomeScreen(
     var maxFrames by remember { mutableIntStateOf(initial.maxFrames) }
     var imageDetailMode by remember { mutableStateOf(initial.imageDetailMode) }
     var autoSaveArchive by remember { mutableStateOf(initial.autoSaveArchive) }
+    var cropSensitiveBars by remember { mutableStateOf(initial.cropSensitiveBars) }
     var captureMode by remember { mutableStateOf(initial.captureMode) }
     var autoScrollDirection by remember { mutableStateOf(initial.autoScrollDirection) }
     var timeoutSeconds by remember { mutableLongStateOf(initial.timeoutSeconds) }
@@ -405,6 +406,7 @@ private fun ChatLensHomeScreen(
         captureMode = captureMode,
         autoScrollDirection = autoScrollDirection,
         timeoutSeconds = timeoutSeconds,
+        cropSensitiveBars = cropSensitiveBars,
     )
 
     fun persistSettings(
@@ -563,6 +565,7 @@ private fun ChatLensHomeScreen(
                     selectedReplyStyleIds = fresh.selectedReplyStyleIds
                     repliesPerStyle = fresh.repliesPerStyle
                     captureMode = fresh.captureMode
+                    cropSensitiveBars = fresh.cropSensitiveBars
                     hasOverlayPermission = Settings.canDrawOverlays(context)
                     hasAccessibilityEnabled = ChatLensAccessibilityService.isEnabledInSettings(context)
                     verifiedVisionModels = store.loadVerifiedVisionModels(presetId)
@@ -988,8 +991,8 @@ private fun ChatLensHomeScreen(
                     selectedRecord = selectedArchiveRecord,
                     totalBytes = archiveTotalBytes,
                     autoSaveArchive = autoSaveArchive,
-                    resolveFrameFile = { recId, fileName ->
-                        archiveStore.resolveFrameFile(recId, fileName)
+                    loadFrameBytes = { recId, fileName ->
+                        archiveStore.readFrameBytes(recId, fileName)
                     },
                     onToggleAutoSave = { enabled ->
                         autoSaveArchive = enabled
@@ -1573,6 +1576,7 @@ private fun ChatLensHomeScreen(
                 autoScrollDirection = autoScrollDirection,
                 imageDetailMode = imageDetailMode,
                 maxFrames = maxFrames,
+                cropSensitiveBars = cropSensitiveBars,
                 onCaptureModeChange = {
                     captureMode = it
                     store.saveCaptureMode(it)
@@ -1587,6 +1591,10 @@ private fun ChatLensHomeScreen(
                 },
                 onMaxFramesChange = { maxFrames = it },
                 onMaxFramesFinished = { store.saveCapturePrefs(maxFrames, imageDetailMode) },
+                onCropSensitiveBarsChange = { enabled ->
+                    cropSensitiveBars = enabled
+                    store.saveCropSensitiveBars(enabled)
+                },
                 onDone = { showCapturePrefsSheet = false },
             )
         }

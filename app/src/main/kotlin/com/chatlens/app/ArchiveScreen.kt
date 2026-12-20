@@ -74,7 +74,6 @@ import com.chatlens.core.archive.AnalysisArchiveRecord
 import com.chatlens.core.capture.CaptureMode
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -85,7 +84,7 @@ internal fun ArchiveScreenContent(
     selectedRecord: AnalysisArchiveRecord?,
     totalBytes: Long,
     autoSaveArchive: Boolean,
-    resolveFrameFile: (recordId: String, fileName: String) -> File?,
+    loadFrameBytes: (recordId: String, fileName: String) -> ByteArray?,
     onToggleAutoSave: (Boolean) -> Unit,
     onSelectRecord: (AnalysisArchiveRecord?) -> Unit,
     onDeleteRecord: (String) -> Unit,
@@ -98,7 +97,7 @@ internal fun ArchiveScreenContent(
     if (selectedRecord != null) {
         ArchiveDetailView(
             record = selectedRecord,
-            resolveFrameFile = resolveFrameFile,
+            loadFrameBytes = loadFrameBytes,
             onBack = { onSelectRecord(null) },
             onDelete = {
                 onDeleteRecord(selectedRecord.id)
@@ -111,7 +110,7 @@ internal fun ArchiveScreenContent(
             records = records,
             totalBytes = totalBytes,
             autoSaveArchive = autoSaveArchive,
-            resolveFrameFile = resolveFrameFile,
+            loadFrameBytes = loadFrameBytes,
             onToggleAutoSave = onToggleAutoSave,
             onSelectRecord = { onSelectRecord(it) },
             onDeleteRecord = onDeleteRecord,
@@ -128,7 +127,7 @@ private fun ArchiveListView(
     records: List<AnalysisArchiveRecord>,
     totalBytes: Long,
     autoSaveArchive: Boolean,
-    resolveFrameFile: (recordId: String, fileName: String) -> File?,
+    loadFrameBytes: (recordId: String, fileName: String) -> ByteArray?,
     onToggleAutoSave: (Boolean) -> Unit,
     onSelectRecord: (AnalysisArchiveRecord) -> Unit,
     onDeleteRecord: (String) -> Unit,
@@ -276,7 +275,7 @@ private fun ArchiveListView(
                         color = colors.onSurface,
                     )
                     Text(
-                        text = "保存发出截图与 AI 返回（应用私有目录，上限 50 条）",
+                        text = "保存发出截图与 AI 返回（本机私有目录 AES-256-GCM 加密存储，上限 50 条）",
                         style = MaterialTheme.typography.bodySmall,
                         color = colors.onSurfaceVariant,
                     )
@@ -305,7 +304,7 @@ private fun ArchiveListView(
                         color = colors.onSurface,
                     )
                     Text(
-                        text = "每次点「总结」后会自动保存在本机私有目录，方便核对发给 AI 的截图清晰度与完整回复。",
+                        text = "每次点「总结」后会自动保存在本机私有目录（AES-256-GCM 加密存储，上限 50 条），方便核对发给 AI 的截图清晰度与完整回复。",
                         style = MaterialTheme.typography.bodySmall,
                         color = colors.onSurfaceVariant,
                     )
@@ -421,20 +420,17 @@ private fun ArchiveListView(
                             if (record.frames.isNotEmpty()) {
                                 LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                     items(record.frames.take(4), key = { it.fileName }) { meta ->
-                                        val file = remember(record.id, meta.fileName) {
-                                            resolveFrameFile(record.id, meta.fileName)
-                                        }
-                                        if (file != null) {
-                                            ArchiveThumbnail(
-                                                file = file,
-                                                sampleSize = 4,
-                                                modifier = Modifier
-                                                    .width(46.dp)
-                                                    .height(82.dp)
-                                                    .clip(RoundedCornerShape(6.dp))
-                                                    .background(colors.surfaceVariant),
-                                            )
-                                        }
+                                        ArchiveThumbnail(
+                                            recordId = record.id,
+                                            fileName = meta.fileName,
+                                            loadFrameBytes = loadFrameBytes,
+                                            sampleSize = 4,
+                                            modifier = Modifier
+                                                .width(46.dp)
+                                                .height(82.dp)
+                                                .clip(RoundedCornerShape(6.dp))
+                                                .background(colors.surfaceVariant),
+                                        )
                                     }
                                     if (record.frames.size > 4) {
                                         item(key = "__more__") {
@@ -515,7 +511,7 @@ private fun ArchiveListView(
 @Composable
 private fun ArchiveDetailView(
     record: AnalysisArchiveRecord,
-    resolveFrameFile: (recordId: String, fileName: String) -> File?,
+    loadFrameBytes: (recordId: String, fileName: String) -> ByteArray?,
     onBack: () -> Unit,
     onDelete: () -> Unit,
     onCopyText: (label: String, text: String, isSensitive: Boolean) -> Unit,
@@ -656,29 +652,26 @@ private fun ArchiveDetailView(
                     } else {
                         LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             itemsIndexed(record.frames, key = { _, f -> f.fileName }) { index, meta ->
-                                val file = remember(record.id, meta.fileName) {
-                                    resolveFrameFile(record.id, meta.fileName)
-                                }
                                 Surface(
                                     modifier = Modifier
                                         .width(108.dp)
                                         .clip(RoundedCornerShape(10.dp))
-                                        .clickable(enabled = file != null) { previewIndex = index },
+                                        .clickable { previewIndex = index },
                                     color = colors.surfaceVariant.copy(alpha = 0.5f),
                                     border = BorderStroke(1.dp, colors.outline),
                                     shape = RoundedCornerShape(10.dp),
                                 ) {
                                     Column(modifier = Modifier.padding(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                        if (file != null) {
-                                            ArchiveThumbnail(
-                                                file = file,
-                                                sampleSize = 3,
-                                                modifier = Modifier
-                                                    .fillMaxWidth()
-                                                    .height(176.dp)
-                                                    .clip(RoundedCornerShape(6.dp)),
-                                            )
-                                        }
+                                        ArchiveThumbnail(
+                                            recordId = record.id,
+                                            fileName = meta.fileName,
+                                            loadFrameBytes = loadFrameBytes,
+                                            sampleSize = 3,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .height(176.dp)
+                                                .clip(RoundedCornerShape(6.dp)),
+                                        )
                                         Text(
                                             text = "第 ${meta.index} 屏 · ${meta.width}×${meta.height}",
                                             style = MaterialTheme.typography.labelSmall,
@@ -1044,9 +1037,6 @@ private fun ArchiveDetailView(
     // Full-screen Image Preview Dialog
     if (previewIndex in record.frames.indices) {
         val currentMeta = record.frames[previewIndex]
-        val currentFile = remember(record.id, currentMeta.fileName) {
-            resolveFrameFile(record.id, currentMeta.fileName)
-        }
         Dialog(
             onDismissRequest = { previewIndex = -1 },
             properties = DialogProperties(
@@ -1090,14 +1080,14 @@ private fun ArchiveDetailView(
                             .padding(vertical = 8.dp),
                         contentAlignment = Alignment.Center,
                     ) {
-                        if (currentFile != null) {
-                            ArchiveThumbnail(
-                                file = currentFile,
-                                sampleSize = 1,
-                                contentScale = ContentScale.Fit,
-                                modifier = Modifier.fillMaxSize(),
-                            )
-                        }
+                        ArchiveThumbnail(
+                            recordId = record.id,
+                            fileName = currentMeta.fileName,
+                            loadFrameBytes = loadFrameBytes,
+                            sampleSize = 1,
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier.fillMaxSize(),
+                        )
                     }
 
                     Row(
@@ -1180,18 +1170,30 @@ private fun StatusBadge(
 
 @Composable
 private fun ArchiveThumbnail(
-    file: File,
+    recordId: String,
+    fileName: String,
+    loadFrameBytes: (String, String) -> ByteArray?,
     sampleSize: Int,
     modifier: Modifier = Modifier,
     contentScale: ContentScale = ContentScale.Crop,
 ) {
-    val imageBitmap by produceState<ImageBitmap?>(initialValue = null, key1 = file.absolutePath, key2 = sampleSize) {
+    val imageBitmap by produceState<ImageBitmap?>(
+        initialValue = null,
+        key1 = recordId,
+        key2 = fileName,
+        key3 = sampleSize,
+    ) {
         value = withContext(Dispatchers.IO) {
             runCatching {
-                val opts = BitmapFactory.Options().apply {
-                    inSampleSize = sampleSize.coerceAtLeast(1)
+                val bytes = loadFrameBytes(recordId, fileName)
+                if (bytes != null && bytes.isNotEmpty()) {
+                    val opts = BitmapFactory.Options().apply {
+                        inSampleSize = sampleSize.coerceAtLeast(1)
+                    }
+                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)?.asImageBitmap()
+                } else {
+                    null
                 }
-                BitmapFactory.decodeFile(file.absolutePath, opts)?.asImageBitmap()
             }.getOrNull()
         }
     }
@@ -1199,7 +1201,7 @@ private fun ArchiveThumbnail(
     if (bmp != null) {
         Image(
             bitmap = bmp,
-            contentDescription = file.name,
+            contentDescription = fileName,
             contentScale = contentScale,
             modifier = modifier,
         )

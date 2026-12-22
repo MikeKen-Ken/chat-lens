@@ -1,7 +1,9 @@
 package com.chatlens.app
 
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.util.Base64
+import android.util.LruCache
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
@@ -34,6 +36,7 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.Refresh
@@ -52,6 +55,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -114,30 +118,26 @@ private fun detectImportLocalRiskHints(result: ChatAnalysisResult): List<String>
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun ImportAnalyzeScreenContent(
-    phase: ImportAnalyzePhase,
-    frames: List<CapturedFrame>,
-    sourceImageCount: Int,
-    longScreenshotCount: Int,
-    droppedTopSlicesCount: Int,
-    skippedCount: Int,
+    state: ImportUiState,
     cropSensitiveBars: Boolean,
     relationId: String,
     goalId: String,
     selectedReplyStyleIds: List<String>,
     repliesPerStyle: Int,
     personaHint: String,
-    extraInstruction: String,
-    lastArchiveRecordId: String?,
     onBack: () -> Unit,
     onPickImages: () -> Unit,
-    onRemoveFrame: (Int) -> Unit,
+    onRemoveFrame: (Long) -> Unit,
     onToggleCropSensitiveBars: (Boolean) -> Unit,
     onRelationChange: (String) -> Unit,
     onGoalChange: (String) -> Unit,
     onOpenReplyStyleSheet: () -> Unit,
     onOpenPersonaSheet: () -> Unit,
     onExtraInstructionChange: (String) -> Unit,
+    onConsumeExpandSettings: () -> Unit,
     onStartAnalyze: () -> Unit,
+    onRetryAnalyze: () -> Unit,
+    onReturnToResult: () -> Unit,
     onCancelAnalyze: () -> Unit,
     onQuickRefine: (label: String, prompt: String) -> Unit,
     onCustomRefine: (instruction: String) -> Unit,
@@ -145,6 +145,9 @@ internal fun ImportAnalyzeScreenContent(
     onOpenArchive: (String) -> Unit,
     onOpenSettings: () -> Unit,
     onCopyText: (label: String, text: String, isSensitive: Boolean) -> Unit,
+    onCopyAndReturn: (text: String) -> Unit,
+    onReturnToSourceApp: () -> Unit,
+    onRequestDeleteOriginalImages: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val colors = MaterialTheme.colorScheme
@@ -153,10 +156,30 @@ internal fun ImportAnalyzeScreenContent(
     val warnColor = if (dark) Color(0xFFFBBF24) else Color(0xFFB45309)
     val errorColor = if (dark) Color(0xFFF87171) else Color(0xFFCC3B3B)
 
-    var previewIndex by remember { mutableIntStateOf(-1) }
+    val phase = state.phase
+    val frames = state.frames
+    val thumbCache = remember(state.generationId) { LruCache<Long, ImageBitmap>(24) }
+
+    var previewUid by remember(state.generationId) { mutableStateOf<Long?>(null) }
     var expandSettings by remember { mutableStateOf(false) }
     var customRefineText by remember { mutableStateOf("") }
     var lastCopiedText by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(state.expandSettingsOnPreSend) {
+        if (state.expandSettingsOnPreSend) {
+            expandSettings = true
+            onConsumeExpandSettings()
+        }
+    }
+
+    LaunchedEffect(frames.size) {
+        val activeUid = previewUid
+        if (activeUid != null && frames.none { it.uid == activeUid }) {
+            previewUid = null
+        }
+    }
+
+    val canDeleteGalleryOriginals = state.deletableMediaStoreUris.isNotEmpty()
 
     Column(
         modifier = modifier
@@ -185,27 +208,25 @@ internal fun ImportAnalyzeScreenContent(
                         tint = colors.onBackground,
                     )
                 }
-                Column {
-                    Text(
-                        text = when (phase) {
-                            is ImportAnalyzePhase.Result -> "分析结果 · ${frames.size} 屏"
-                            else -> "截图分析（免悬浮窗）"
-                        },
-                        style = MaterialTheme.typography.titleLarge,
-                        fontWeight = FontWeight.Bold,
-                        color = colors.onBackground,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
+                Text(
+                    text = when (phase) {
+                        is ImportAnalyzePhase.Result -> "分析结果 · ${frames.size} 屏"
+                        else -> "截图分析"
+                    },
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.Bold,
+                    color = colors.onBackground,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
             Row(
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                if (phase is ImportAnalyzePhase.Result && !lastArchiveRecordId.isNullOrBlank()) {
+                if (phase is ImportAnalyzePhase.Result && !state.lastArchiveRecordId.isNullOrBlank()) {
                     TextButton(
-                        onClick = { onOpenArchive(lastArchiveRecordId) },
+                        onClick = { onOpenArchive(state.lastArchiveRecordId) },
                         contentPadding = PaddingValues(horizontal = 8.dp),
                     ) {
                         Text("留档", style = MaterialTheme.typography.labelMedium)
@@ -216,7 +237,7 @@ internal fun ImportAnalyzeScreenContent(
                         onClick = onPickImages,
                         contentPadding = PaddingValues(horizontal = 8.dp),
                     ) {
-                        Text("重选图片", style = MaterialTheme.typography.labelMedium)
+                        Text("重选", style = MaterialTheme.typography.labelMedium)
                     }
                 }
             }
@@ -244,7 +265,7 @@ internal fun ImportAnalyzeScreenContent(
                                 color = colors.onSurface,
                             )
                             Text(
-                                text = "长截图会自动按屏高带重叠切分，避免文字过小",
+                                text = "长截图会自动按屏高均匀带重叠切分，避免文字过小",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = colors.onSurfaceVariant,
                             )
@@ -310,7 +331,7 @@ internal fun ImportAnalyzeScreenContent(
                             ) {
                                 if (frames.isNotEmpty()) {
                                     Button(
-                                        onClick = onStartAnalyze,
+                                        onClick = onRetryAnalyze,
                                         shape = RoundedCornerShape(10.dp),
                                     ) {
                                         Icon(
@@ -320,6 +341,14 @@ internal fun ImportAnalyzeScreenContent(
                                         )
                                         Spacer(modifier = Modifier.width(4.dp))
                                         Text("重试分析")
+                                    }
+                                }
+                                if (state.session != null) {
+                                    OutlinedButton(
+                                        onClick = onReturnToResult,
+                                        shape = RoundedCornerShape(10.dp),
+                                    ) {
+                                        Text("返回结果")
                                     }
                                 }
                                 OutlinedButton(
@@ -333,12 +362,6 @@ internal fun ImportAnalyzeScreenContent(
                                     )
                                     Spacer(modifier = Modifier.width(4.dp))
                                     Text("去设置")
-                                }
-                                OutlinedButton(
-                                    onClick = onPickImages,
-                                    shape = RoundedCornerShape(10.dp),
-                                ) {
-                                    Text("重新选图")
                                 }
                             }
                         }
@@ -379,13 +402,10 @@ internal fun ImportAnalyzeScreenContent(
                             }
                         }
                     } else {
-                        // Slice summary banner
-                        val summaryLine = buildString {
-                            if (longScreenshotCount > 0) {
-                                append("已将 $sourceImageCount 张图（含 $longScreenshotCount 张长截图）切分为 ${frames.size} 屏")
-                            } else {
-                                append("已准备 ${frames.size} 张聊天截图，点击缩略图可放大检查")
-                            }
+                        val summaryLine = if (state.longScreenshotCount > 0) {
+                            "已将 ${state.sourceImageCount} 张图（含 ${state.longScreenshotCount} 张长截图）切分为 ${frames.size} 屏"
+                        } else {
+                            "已准备 ${frames.size} 张聊天截图，点击缩略图可放大检查"
                         }
                         Surface(
                             color = colors.primaryContainer.copy(alpha = 0.55f),
@@ -402,16 +422,30 @@ internal fun ImportAnalyzeScreenContent(
                                     fontWeight = FontWeight.Medium,
                                     color = colors.onPrimaryContainer,
                                 )
-                                if (droppedTopSlicesCount > 0) {
+                                if (state.wasAutoSortedByTime) {
                                     Text(
-                                        text = "长图超过单次屏数上限，已自动保留最新（底部）${frames.size} 屏（跳过顶部 $droppedTopSlicesCount 屏）",
+                                        text = "已按截图时间从早到晚自动排序，防止聊天顺序倒置",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = colors.onPrimaryContainer.copy(alpha = 0.85f),
+                                    )
+                                }
+                                if (state.droppedTopSlicesCount > 0) {
+                                    Text(
+                                        text = "截图超过单次屏数上限，已自动保留最新（底部）${frames.size} 屏（跳过前面 ${state.droppedTopSlicesCount} 屏）",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = warnColor,
                                     )
                                 }
-                                if (skippedCount > 0) {
+                                if (state.failedSlicesCount > 0) {
                                     Text(
-                                        text = "已忽略 $skippedCount 个不支持或无法读取的项目",
+                                        text = "有 ${state.failedSlicesCount} 屏解码失败已跳过",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = errorColor,
+                                    )
+                                }
+                                if (state.skippedCount > 0) {
+                                    Text(
+                                        text = "已忽略 ${state.skippedCount} 个不支持或无法读取的项目",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = colors.onSurfaceVariant,
                                     )
@@ -419,7 +453,7 @@ internal fun ImportAnalyzeScreenContent(
                             }
                         }
 
-                        // Thumbnail strip
+                        // Thumbnail strip with stable uid keys
                         FlatCard(contentPadding = PaddingValues(12.dp)) {
                             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Text(
@@ -429,12 +463,13 @@ internal fun ImportAnalyzeScreenContent(
                                     color = colors.onSurface,
                                 )
                                 LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    itemsIndexed(frames, key = { idx, f -> "${f.index}_${idx}_${f.width}x${f.height}" }) { idx, frame ->
+                                    itemsIndexed(frames, key = { _, item -> item.uid }) { idx, item ->
                                         ImportFrameThumbnailCard(
-                                            index = idx,
-                                            frame = frame,
-                                            onClick = { previewIndex = idx },
-                                            onRemove = { onRemoveFrame(idx) },
+                                            displayIndex = idx,
+                                            item = item,
+                                            cache = thumbCache,
+                                            onClick = { previewUid = item.uid },
+                                            onRemove = { onRemoveFrame(item.uid) },
                                         )
                                     }
                                 }
@@ -461,7 +496,7 @@ internal fun ImportAnalyzeScreenContent(
                                         color = colors.onSurface,
                                     )
                                     Text(
-                                        text = "长图按宽度比例仅裁顶底窄边，不误裁聊天内容",
+                                        text = "长图按宽度比例仅裁顶底窄边；手动裁剪过的图可关闭",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = colors.onSurfaceVariant,
                                     )
@@ -579,10 +614,9 @@ internal fun ImportAnalyzeScreenContent(
                             }
                         }
 
-                        // Extra instruction
                         OutlinedTextField(
                             modifier = Modifier.fillMaxWidth(),
-                            value = extraInstruction,
+                            value = state.extraInstruction,
                             onValueChange = onExtraInstructionChange,
                             label = { Text("额外要求（可选）") },
                             placeholder = { Text("例如：帮我委婉拒绝 / 约明天下午 3 点") },
@@ -619,7 +653,51 @@ internal fun ImportAnalyzeScreenContent(
                         }
                     }
 
-                    // Collapsible summary / key points / open questions
+                    // Convenient privacy/navigation row for shared screenshots
+                    if (state.launchedFromShare || canDeleteGalleryOriginals) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            if (state.launchedFromShare) {
+                                OutlinedButton(
+                                    onClick = onReturnToSourceApp,
+                                    shape = RoundedCornerShape(10.dp),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    Text(
+                                        text = "返回原应用",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
+                            if (canDeleteGalleryOriginals) {
+                                OutlinedButton(
+                                    onClick = onRequestDeleteOriginalImages,
+                                    shape = RoundedCornerShape(10.dp),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Delete,
+                                        contentDescription = null,
+                                        tint = errorColor,
+                                        modifier = Modifier.size(15.dp),
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text(
+                                        text = "删相册原图",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = errorColor,
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
+                        }
+                    }
+
                     if (result.summary.isNotBlank()) {
                         CollapsibleResultSection(
                             title = "对话脉络",
@@ -683,7 +761,7 @@ internal fun ImportAnalyzeScreenContent(
 
                     if (result.replies.isNotEmpty()) {
                         Text(
-                            text = "建议回复（点任意一条一键复制）",
+                            text = "建议回复（点卡片复制，或点「复制并返回」）",
                             style = MaterialTheme.typography.labelLarge,
                             fontWeight = FontWeight.SemiBold,
                             color = colors.onSurfaceVariant,
@@ -732,28 +810,51 @@ internal fun ImportAnalyzeScreenContent(
                                                 maxLines = 1,
                                                 overflow = TextOverflow.Ellipsis,
                                             )
-                                            Surface(
-                                                color = if (copied) successColor.copy(alpha = 0.18f) else colors.primaryContainer,
-                                                shape = RoundedCornerShape(8.dp),
-                                            ) {
-                                                Row(
-                                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
-                                                    verticalAlignment = Alignment.CenterVertically,
-                                                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                            Spacer(modifier = Modifier.width(6.dp))
+                                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                Surface(
+                                                    color = if (copied) successColor.copy(alpha = 0.18f) else colors.surfaceVariant,
+                                                    shape = RoundedCornerShape(8.dp),
                                                 ) {
-                                                    if (copied) {
-                                                        Icon(
-                                                            imageVector = Icons.Rounded.Check,
-                                                            contentDescription = null,
-                                                            tint = successColor,
-                                                            modifier = Modifier.size(12.dp),
+                                                    Row(
+                                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                                    ) {
+                                                        if (copied) {
+                                                            Icon(
+                                                                imageVector = Icons.Rounded.Check,
+                                                                contentDescription = null,
+                                                                tint = successColor,
+                                                                modifier = Modifier.size(12.dp),
+                                                            )
+                                                        }
+                                                        Text(
+                                                            text = if (copied) "已复制" else "复制",
+                                                            style = MaterialTheme.typography.labelSmall,
+                                                            fontWeight = FontWeight.SemiBold,
+                                                            color = if (copied) successColor else colors.onSurfaceVariant,
+                                                            maxLines = 1,
                                                         )
                                                     }
+                                                }
+                                                Surface(
+                                                    modifier = Modifier
+                                                        .clip(RoundedCornerShape(8.dp))
+                                                        .clickable {
+                                                            lastCopiedText = reply.text
+                                                            onCopyAndReturn(reply.text)
+                                                        },
+                                                    color = colors.primaryContainer,
+                                                    shape = RoundedCornerShape(8.dp),
+                                                ) {
                                                     Text(
-                                                        text = if (copied) "已复制" else "复制",
+                                                        text = "复制并返回",
                                                         style = MaterialTheme.typography.labelSmall,
                                                         fontWeight = FontWeight.SemiBold,
-                                                        color = if (copied) successColor else colors.onPrimaryContainer,
+                                                        color = colors.onPrimaryContainer,
+                                                        maxLines = 1,
+                                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
                                                     )
                                                 }
                                             }
@@ -779,7 +880,6 @@ internal fun ImportAnalyzeScreenContent(
                         }
                     }
 
-                    // Follow-up refine row
                     FlatCard(contentPadding = PaddingValues(12.dp)) {
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             Text(
@@ -841,6 +941,7 @@ internal fun ImportAnalyzeScreenContent(
 
         // Fixed bottom bar in PreSend state
         if (phase is ImportAnalyzePhase.PreSend && frames.isNotEmpty()) {
+            val continueFromResult = state.canReturnToResult && state.session != null && !state.framesChangedSinceSession
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -848,11 +949,11 @@ internal fun ImportAnalyzeScreenContent(
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 OutlinedButton(
-                    onClick = onPickImages,
+                    onClick = if (continueFromResult) onReturnToResult else onPickImages,
                     shape = RoundedCornerShape(12.dp),
                     modifier = Modifier.height(46.dp),
                 ) {
-                    Text("重选")
+                    Text(if (continueFromResult) "返回结果" else "重选")
                 }
                 Button(
                     onClick = onStartAnalyze,
@@ -862,7 +963,11 @@ internal fun ImportAnalyzeScreenContent(
                         .height(46.dp),
                 ) {
                     Text(
-                        text = "开始分析（${frames.size} 屏）",
+                        text = if (continueFromResult) {
+                            "按新设定续写（${frames.size} 屏）"
+                        } else {
+                            "开始分析（${frames.size} 屏）"
+                        },
                         fontWeight = FontWeight.SemiBold,
                     )
                 }
@@ -870,16 +975,17 @@ internal fun ImportAnalyzeScreenContent(
         }
     }
 
+    val previewIndex = previewUid?.let { uid -> frames.indexOfFirst { it.uid == uid } } ?: -1
     if (previewIndex in frames.indices) {
+        val targetItem = frames[previewIndex]
         ImportFramePreviewDialog(
-            frame = frames[previewIndex],
+            frame = targetItem.frame,
             index = previewIndex,
             total = frames.size,
-            onDismiss = { previewIndex = -1 },
+            onDismiss = { previewUid = null },
             onDelete = {
-                val delIdx = previewIndex
-                previewIndex = -1
-                onRemoveFrame(delIdx)
+                previewUid = null
+                onRemoveFrame(targetItem.uid)
             },
         )
     }
@@ -930,15 +1036,25 @@ private fun CollapsibleResultSection(
 
 @Composable
 private fun ImportFrameThumbnailCard(
-    index: Int,
-    frame: CapturedFrame,
+    displayIndex: Int,
+    item: ImportFrameItem,
+    cache: LruCache<Long, ImageBitmap>,
     onClick: () -> Unit,
     onRemove: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
-    val bitmap by produceState<ImageBitmap?>(initialValue = null, frame.jpegBase64) {
-        value = withContext(Dispatchers.Default) {
-            decodeBase64Thumbnail(frame.jpegBase64, sampleSize = 4)
+    val bitmap by produceState<ImageBitmap?>(initialValue = cache.get(item.uid), item.uid, item.frame.jpegBase64) {
+        val cached = cache.get(item.uid)
+        if (cached != null) {
+            value = cached
+        } else {
+            val decoded = withContext(Dispatchers.Default) {
+                decodeBase64Thumbnail(item.frame.jpegBase64, sampleSize = 4, useRgb565 = true)
+            }
+            if (decoded != null) {
+                cache.put(item.uid, decoded)
+            }
+            value = decoded
         }
     }
     Box(modifier = Modifier.width(86.dp)) {
@@ -960,7 +1076,7 @@ private fun ImportFrameThumbnailCard(
                 if (img != null) {
                     Image(
                         bitmap = img,
-                        contentDescription = "第 ${index + 1} 屏",
+                        contentDescription = "第 ${displayIndex + 1} 屏",
                         contentScale = ContentScale.Crop,
                         modifier = Modifier
                             .fillMaxWidth()
@@ -979,7 +1095,7 @@ private fun ImportFrameThumbnailCard(
                     }
                 }
                 Text(
-                    text = "第 ${index + 1} 屏",
+                    text = "第 ${displayIndex + 1} 屏",
                     style = MaterialTheme.typography.labelSmall,
                     color = colors.onSurfaceVariant,
                 )
@@ -998,7 +1114,7 @@ private fun ImportFrameThumbnailCard(
             Box(contentAlignment = Alignment.Center) {
                 Icon(
                     imageVector = Icons.Rounded.Close,
-                    contentDescription = "删除第 ${index + 1} 屏",
+                    contentDescription = "删除第 ${displayIndex + 1} 屏",
                     tint = Color.White,
                     modifier = Modifier.size(14.dp),
                 )
@@ -1017,7 +1133,7 @@ private fun ImportFramePreviewDialog(
 ) {
     val bitmap by produceState<ImageBitmap?>(initialValue = null, frame.jpegBase64) {
         value = withContext(Dispatchers.Default) {
-            decodeBase64Thumbnail(frame.jpegBase64, sampleSize = 1)
+            decodeBase64Thumbnail(frame.jpegBase64, sampleSize = 1, useRgb565 = true)
         }
     }
     Dialog(
@@ -1077,9 +1193,18 @@ private fun ImportFramePreviewDialog(
     }
 }
 
-private fun decodeBase64Thumbnail(jpegBase64: String, sampleSize: Int): ImageBitmap? {
+private fun decodeBase64Thumbnail(
+    jpegBase64: String,
+    sampleSize: Int,
+    useRgb565: Boolean,
+): ImageBitmap? {
     if (jpegBase64.isBlank()) return null
     val bytes = runCatching { Base64.decode(jpegBase64, Base64.DEFAULT) }.getOrNull() ?: return null
-    val opts = BitmapFactory.Options().apply { inSampleSize = sampleSize.coerceAtLeast(1) }
+    val opts = BitmapFactory.Options().apply {
+        inSampleSize = sampleSize.coerceAtLeast(1)
+        if (useRgb565) {
+            inPreferredConfig = Bitmap.Config.RGB_565
+        }
+    }
     return runCatching { BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)?.asImageBitmap() }.getOrNull()
 }

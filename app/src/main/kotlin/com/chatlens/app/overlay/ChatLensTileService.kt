@@ -15,8 +15,9 @@ import com.chatlens.app.R
 import com.chatlens.app.storage.SettingsStore
 
 /**
- * Quick Settings tile to toggle the ChatLens floating bubble on demand so users do not need
- * to keep an overlay or accessibility service running while using banking or payment apps.
+ * Passive Quick Settings tile to toggle the ChatLens floating bubble on demand so users
+ * do not need to keep an overlay or accessibility service running while using banking apps.
+ * Does NOT declare ACTIVE_TILE=true so the system refreshes state on every shade pull.
  */
 class ChatLensTileService : TileService() {
 
@@ -82,14 +83,14 @@ class ChatLensTileService : TileService() {
         }.isSuccess
 
         if (started) {
-            updateTileAppearance(running = true)
-            Toast.makeText(this, "屏语悬浮球已开启", Toast.LENGTH_SHORT).show()
+            // Do not optimistically flip to ACTIVE before FloatingAssistantService promotes to foreground.
+            requestTileRefresh(this)
+            Toast.makeText(this, "正在开启屏语悬浮球", Toast.LENGTH_SHORT).show()
         } else {
             // Some strict OEM ROMs block background FGS start directly from QS tiles.
             launchActivityCompat(
-                Intent(this, MainActivity::class.java).apply {
+                Intent(this, TileLaunchBridgeActivity::class.java).apply {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    putExtra(MainActivity.EXTRA_START_FLOATING_AND_FINISH, true)
                 },
             )
         }

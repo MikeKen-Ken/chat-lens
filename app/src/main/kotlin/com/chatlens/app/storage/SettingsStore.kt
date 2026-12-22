@@ -58,6 +58,8 @@ data class AppSettings(
     val autoScrollDirection: ScrollDirection = ScrollDirection.DOWN,
     val timeoutSeconds: Long = 90L,
     val cropSensitiveBars: Boolean = true,
+    val autoStopBubbleOnScreenOff: Boolean = true,
+    val autoStopBubbleIdleMinutes: Int = 5,
 ) {
     fun toAiProviderConfig(): AiProviderConfig = AiProviderConfig(
         baseUrl = baseUrl,
@@ -83,6 +85,7 @@ class SettingsStore(context: Context) {
 
     fun load(): AppSettings {
         ensureTaxonomyMigratedV3()
+        ensureCaptureModeMigratedV4()
         val defaultPreset = ProviderPresets.all.first()
         val activePresetId = prefs.getString(KEY_PRESET_ID, defaultPreset.id) ?: defaultPreset.id
         val profile = loadProviderProfile(activePresetId, allowLegacyFallback = true)
@@ -106,6 +109,10 @@ class SettingsStore(context: Context) {
             autoScrollDirection = ScrollDirection.byId(prefs.getString(KEY_AUTO_SCROLL_DIRECTION, null)),
             timeoutSeconds = prefs.getLong(KEY_TIMEOUT_SECONDS, 90L).coerceIn(30L, 180L),
             cropSensitiveBars = prefs.getBoolean(KEY_CROP_SENSITIVE_BARS, true),
+            autoStopBubbleOnScreenOff = prefs.getBoolean(KEY_AUTO_STOP_BUBBLE_SCREEN_OFF, true),
+            autoStopBubbleIdleMinutes = normalizeIdleStopMinutes(
+                prefs.getInt(KEY_AUTO_STOP_BUBBLE_IDLE_MINUTES, DEFAULT_IDLE_STOP_MINUTES),
+            ),
         )
     }
 
@@ -224,6 +231,9 @@ class SettingsStore(context: Context) {
             .putString(KEY_AUTO_SCROLL_DIRECTION, settings.autoScrollDirection.id)
             .putLong(KEY_TIMEOUT_SECONDS, settings.timeoutSeconds.coerceIn(30L, 180L))
             .putBoolean(KEY_CROP_SENSITIVE_BARS, settings.cropSensitiveBars)
+            .putBoolean(KEY_AUTO_STOP_BUBBLE_SCREEN_OFF, settings.autoStopBubbleOnScreenOff)
+            .putInt(KEY_AUTO_STOP_BUBBLE_IDLE_MINUTES, normalizeIdleStopMinutes(settings.autoStopBubbleIdleMinutes))
+            .putBoolean(KEY_CAPTURE_MODE_MANUAL_MIGRATED_V4, true)
 
         if (trimmedKey.isNotEmpty()) {
             val encryptedResult = runCatching {
@@ -412,9 +422,33 @@ class SettingsStore(context: Context) {
             .apply()
     }
 
+    private fun ensureCaptureModeMigratedV4() {
+        if (prefs.getBoolean(KEY_CAPTURE_MODE_MANUAL_MIGRATED_V4, false)) return
+        prefs.edit()
+            .putString(KEY_CAPTURE_MODE, CaptureMode.MANUAL.id)
+            .putBoolean(KEY_CAPTURE_MODE_MANUAL_MIGRATED_V4, true)
+            .apply()
+    }
+
+    private fun normalizeIdleStopMinutes(minutes: Int): Int =
+        if (minutes in ALLOWED_IDLE_STOP_MINUTES) minutes else DEFAULT_IDLE_STOP_MINUTES
+
     fun saveCaptureMode(mode: CaptureMode) {
         prefs.edit()
             .putString(KEY_CAPTURE_MODE, mode.id)
+            .putBoolean(KEY_CAPTURE_MODE_MANUAL_MIGRATED_V4, true)
+            .apply()
+    }
+
+    fun saveAutoStopBubbleOnScreenOff(enabled: Boolean) {
+        prefs.edit()
+            .putBoolean(KEY_AUTO_STOP_BUBBLE_SCREEN_OFF, enabled)
+            .apply()
+    }
+
+    fun saveAutoStopBubbleIdleMinutes(minutes: Int) {
+        prefs.edit()
+            .putInt(KEY_AUTO_STOP_BUBBLE_IDLE_MINUTES, normalizeIdleStopMinutes(minutes))
             .apply()
     }
 
@@ -526,12 +560,17 @@ class SettingsStore(context: Context) {
         private const val KEY_REPLIES_PER_STYLE = "replies_per_style"
         private const val KEY_STYLE_DEFAULT_MIGRATED_V2 = "style_default_migrated_v2"
         private const val KEY_TAXONOMY_MIGRATED_V3 = "taxonomy_migrated_v3"
+        private const val KEY_CAPTURE_MODE_MANUAL_MIGRATED_V4 = "capture_mode_manual_migrated_v4"
         private const val KEY_MAX_FRAMES = "max_frames"
         private const val KEY_IMAGE_DETAIL_MODE = "image_detail_mode"
         private const val KEY_AUTO_SAVE_ARCHIVE = "auto_save_archive"
         private const val KEY_CROP_SENSITIVE_BARS = "crop_sensitive_bars"
         private const val KEY_CAPTURE_MODE = "capture_mode"
         private const val KEY_AUTO_SCROLL_DIRECTION = "auto_scroll_direction"
+        private const val KEY_AUTO_STOP_BUBBLE_SCREEN_OFF = "auto_stop_bubble_screen_off"
+        private const val KEY_AUTO_STOP_BUBBLE_IDLE_MINUTES = "auto_stop_bubble_idle_minutes"
+        private const val DEFAULT_IDLE_STOP_MINUTES = 5
+        val ALLOWED_IDLE_STOP_MINUTES = listOf(3, 5, 10, 0)
         private const val KEY_TIMEOUT_SECONDS = "timeout_seconds"
         private const val KEY_LAST_UPDATE_CHECK_AT = "last_update_check_at"
 

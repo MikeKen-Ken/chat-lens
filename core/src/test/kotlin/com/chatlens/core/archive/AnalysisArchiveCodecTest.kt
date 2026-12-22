@@ -103,4 +103,21 @@ class AnalysisArchiveCodecTest {
     fun rejectsOversizedArchiveJson() {
         assertNull(AnalysisArchiveCodec.decode("a".repeat(512 * 1024 + 1)))
     }
+
+    @Test
+    fun roundTripsSharedCaptureModeRecord() {
+        val sharedRecord = AnalysisArchiveRecord(
+            id = "rec_shared",
+            createdAtMs = 1730000001000L,
+            providerName = "OpenAI 官方",
+            model = "gpt-4.1-mini",
+            captureModeId = AnalysisArchiveRecord.CAPTURE_MODE_SHARED,
+            imageDetailModeId = "high",
+            sentImagesCount = 3,
+            capturedFramesCount = 3,
+        )
+        val decoded = AnalysisArchiveCodec.decode(AnalysisArchiveCodec.encode(sharedRecord))
+        assertEquals(AnalysisArchiveRecord.CAPTURE_MODE_SHARED, decoded?.captureModeId)
+        assertEquals(sharedRecord, decoded)
+    }
 }

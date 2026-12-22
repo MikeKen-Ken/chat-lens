@@ -280,12 +280,16 @@ internal fun CapturePrefsSheetContent(
     imageDetailMode: ImageDetailMode,
     maxFrames: Int,
     cropSensitiveBars: Boolean,
+    autoStopBubbleOnScreenOff: Boolean,
+    autoStopBubbleIdleMinutes: Int,
     onCaptureModeChange: (CaptureMode) -> Unit,
     onAutoScrollDirectionChange: (ScrollDirection) -> Unit,
     onDetailModeChange: (ImageDetailMode) -> Unit,
     onMaxFramesChange: (Int) -> Unit,
     onMaxFramesFinished: () -> Unit,
     onCropSensitiveBarsChange: (Boolean) -> Unit,
+    onAutoStopBubbleOnScreenOffChange: (Boolean) -> Unit,
+    onAutoStopBubbleIdleMinutesChange: (Int) -> Unit,
     onDone: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
@@ -483,6 +487,64 @@ internal fun CapturePrefsSheetContent(
                 checked = cropSensitiveBars,
                 onCheckedChange = onCropSensitiveBarsChange,
             )
+        }
+
+        HorizontalDivider(color = colors.outline.copy(alpha = 0.6f))
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(end = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Text(
+                    text = "防遗忘：息屏自动关闭悬浮球",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = colors.onSurface,
+                )
+                Text(
+                    text = "默认开启，锁屏或息屏时自动收起并退出悬浮球，避免忘记关闭触发风控",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.onSurfaceVariant,
+                )
+            }
+            Switch(
+                checked = autoStopBubbleOnScreenOff,
+                onCheckedChange = onAutoStopBubbleOnScreenOffChange,
+            )
+        }
+
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(
+                text = "悬浮球空闲自动关闭",
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold,
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                val options = listOf(
+                    3 to "3分钟",
+                    5 to "5分钟",
+                    10 to "10分钟",
+                    0 to "不自动",
+                )
+                for ((minutes, label) in options) {
+                    OptionPill(
+                        modifier = Modifier.weight(1f),
+                        label = label,
+                        selected = autoStopBubbleIdleMinutes == minutes,
+                        onClick = { onAutoStopBubbleIdleMinutesChange(minutes) },
+                    )
+                }
+            }
         }
     }
 }

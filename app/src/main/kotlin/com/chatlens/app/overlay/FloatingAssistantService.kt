@@ -128,6 +128,7 @@ class FloatingAssistantService : Service() {
     private var analyzeJob: Job? = null
     private var autoJob: Job? = null
     private var idleDimJob: Job? = null
+    private var idleAutoStopJob: Job? = null
     private var collapsedMemoryTtlJob: Job? = null
 
     private var sessionMode: CaptureMode = CaptureMode.MANUAL
@@ -141,16 +142,26 @@ class FloatingAssistantService : Service() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action != Intent.ACTION_SCREEN_OFF) return
             serviceScope.launch {
+                val shouldAutoStop = runCatching {
+                    settingsStore.load().autoStopBubbleOnScreenOff
+                }.getOrDefault(true)
                 val hadActiveCapture = captureSession != null || autoJob != null
                 cancelAnalysis()
                 stopCaptureSession()
                 clearMemoryFrames()
+                if (shouldAutoStop) {
+                    setRunningState(false)
+                    removeOverlay()
+                    stopSelf()
+                    return@launch
+                }
                 if (hadActiveCapture) {
-                    promoteForeground(capturing = false)
+                    if (!promoteForeground(capturing = false)) return@launch
                 }
                 if (Settings.canDrawOverlays(this@FloatingAssistantService)) {
                     showIdleBubble()
                 } else {
+                    setRunningState(false)
                     removeOverlay()
                     stopSelf()
                 }
@@ -211,47 +222,54 @@ class FloatingAssistantService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // Always handle ACTION_STOP first before checking overlay permission.
+        if (intent?.action == ACTION_STOP) {
+            setRunningState(false)
+            cancelIdleAutoStop()
+            cancelAnalysis()
+            stopCaptureSession()
+            clearMemoryFrames()
+            removeOverlay()
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
         if (!Settings.canDrawOverlays(this)) {
+            // Satisfy Android 12-15 startForegroundService contract before stopping.
+            promoteForeground(capturing = false)
             Toast.makeText(this, "请先授予悬浮窗权限", Toast.LENGTH_SHORT).show()
+            setRunningState(false)
+            removeOverlay()
             stopSelf()
             return START_NOT_STICKY
         }
 
         when (intent?.action) {
-            ACTION_STOP -> {
-                setRunningState(false)
-                cancelAnalysis()
-                stopCaptureSession()
-                clearMemoryFrames()
-                removeOverlay()
-                stopSelf()
-                return START_NOT_STICKY
-            }
-
             ACTION_PROJECTION_GRANTED -> {
-                setRunningState(true)
                 val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
                 @Suppress("DEPRECATION")
                 val data = intent.getParcelableExtra<Intent>(EXTRA_RESULT_DATA)
                 if (resultCode == Activity.RESULT_OK && data != null) {
-                    promoteForeground(capturing = true)
+                    if (!promoteForeground(capturing = true)) return START_NOT_STICKY
+                    setRunningState(true)
                     startManualScrollCapture(resultCode, data)
                 } else {
-                    promoteForeground(capturing = false)
+                    if (!promoteForeground(capturing = false)) return START_NOT_STICKY
+                    setRunningState(true)
                     showIdleBubble()
                 }
             }
 
             ACTION_PROJECTION_DENIED -> {
+                if (!promoteForeground(capturing = false)) return START_NOT_STICKY
                 setRunningState(true)
-                promoteForeground(capturing = false)
                 Toast.makeText(this, "已取消屏幕采集授权", Toast.LENGTH_SHORT).show()
                 showIdleBubble()
             }
 
             else -> {
+                if (!promoteForeground(capturing = false)) return START_NOT_STICKY
                 setRunningState(true)
-                promoteForeground(capturing = false)
                 if (currentView == null) {
                     showIdleBubble()
                 } else {
@@ -264,6 +282,7 @@ class FloatingAssistantService : Service() {
 
     override fun onDestroy() {
         setRunningState(false)
+        cancelIdleAutoStop()
         cancelCollapsedMemoryTtl()
         if (screenOffReceiverRegistered) {
             runCatching { unregisterReceiver(screenOffReceiver) }
@@ -771,12 +790,41 @@ class FloatingAssistantService : Service() {
 
     // region Overlay Views
 
+    private fun cancelIdleAutoStop() {
+        idleAutoStopJob?.cancel()
+        idleAutoStopJob = null
+    }
+
+    private fun scheduleIdleAutoStop() {
+        cancelIdleAutoStop()
+        val minutes = runCatching { settingsStore.load().autoStopBubbleIdleMinutes }.getOrDefault(5)
+        if (minutes <= 0) return
+        val timeoutMs = minutes * 60L * 1000L
+        idleAutoStopJob = serviceScope.launch {
+            delay(timeoutMs)
+            idleAutoStopJob = null
+            if (captureSession == null && analyzeJob?.isActive != true && collapsedRestore == null) {
+                setRunningState(false)
+                clearMemoryFrames()
+                removeOverlay()
+                Toast.makeText(
+                    this@FloatingAssistantService,
+                    "悬浮球空闲满 $minutes 分钟，已自动关闭防风控",
+                    Toast.LENGTH_SHORT,
+                ).show()
+                stopSelf()
+            }
+        }
+    }
+
     private fun showIdleBubble() {
         cancelCollapsedMemoryTtl()
         collapsedRestore = null
         showBubble(label = "屏语", accent = false) {
+            cancelIdleAutoStop()
             launchProjectionConsent()
         }
+        scheduleIdleAutoStop()
     }
 
     private fun collapseTo(label: String, restore: () -> Unit) {
@@ -2764,18 +2812,16 @@ class FloatingAssistantService : Service() {
             typeface = Typeface.DEFAULT_BOLD
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
+            setPadding(0, 0, dp(6), 0)
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
         val archiveId = lastArchiveRecordId
         val collapseBtn = makePillButton("收起", palette.neutralBtnBg, palette.neutralBtnFg) {
             collapseTo("屏语·结果") { showResultSheet(result, frameCount) }
         }
-        val clearBtn = makePillButton("清空", palette.neutralBtnBg, palette.neutralBtnFg) {
-            clearMemoryFrames()
-            showIdleBubble()
-        }
         val exitBubbleBtn = makePillButton("关球", palette.dangerBtnBg, palette.dangerBtnFg) {
             setRunningState(false)
+            cancelIdleAutoStop()
             cancelAnalysis()
             stopCaptureSession()
             clearMemoryFrames()
@@ -2790,12 +2836,10 @@ class FloatingAssistantService : Service() {
                     openArchiveInApp(archiveId)
                 },
             )
-            header.addView(space(dp(4)))
+            header.addView(space(dp(5)))
         }
         header.addView(collapseBtn)
-        header.addView(space(dp(4)))
-        header.addView(clearBtn)
-        header.addView(space(dp(4)))
+        header.addView(space(dp(5)))
         header.addView(exitBubbleBtn)
         root.addView(header)
 
@@ -3070,6 +3114,7 @@ class FloatingAssistantService : Service() {
     // endregion
 
     private fun setRunningState(running: Boolean) {
+        if (_isRunning.value == running) return
         _isRunning.value = running
         ChatLensTileService.requestTileRefresh(this)
     }
@@ -3296,6 +3341,7 @@ class FloatingAssistantService : Service() {
     private fun removeOverlay() {
         idleDimJob?.cancel()
         idleDimJob = null
+        cancelIdleAutoStop()
         bubbleSnapAnimator?.cancel()
         bubbleSnapAnimator = null
         activeBubbleExpander = null
@@ -3333,24 +3379,36 @@ class FloatingAssistantService : Service() {
         }
     }
 
-    private fun promoteForeground(capturing: Boolean) {
+    private fun promoteForeground(capturing: Boolean): Boolean {
         val notification = buildNotification(capturing)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val fgsType = if (capturing) {
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
-            } else {
-                0
-            }
-            if (fgsType != 0) {
-                startForeground(NOTIFICATION_ID, notification, fgsType)
+        val ok = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val fgsType = if (capturing) {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                } else {
+                    0
+                }
+                if (fgsType != 0) {
+                    startForeground(NOTIFICATION_ID, notification, fgsType)
+                } else {
+                    startForeground(NOTIFICATION_ID, notification)
+                }
             } else {
                 startForeground(NOTIFICATION_ID, notification)
             }
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
+        }.isSuccess
+        if (!ok) {
+            setRunningState(false)
+            cancelIdleAutoStop()
+            cancelAnalysis()
+            stopCaptureSession()
+            clearMemoryFrames()
+            removeOverlay()
+            stopSelf()
         }
+        return ok
     }
 
     private fun ensureNotificationChannel() {
@@ -3469,6 +3527,8 @@ class FloatingAssistantService : Service() {
         onClick: () -> Unit,
     ): TextView = TextView(this).apply {
         text = label
+        maxLines = 1
+        isSingleLine = true
         setTextColor(fgColor)
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
         typeface = Typeface.DEFAULT_BOLD

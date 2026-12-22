@@ -15,6 +15,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.PersistableBundle
+import android.provider.MediaStore
 import android.provider.Settings
 import android.view.WindowManager
 import android.widget.Toast
@@ -24,8 +25,10 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.lifecycle.ViewModelProvider
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -104,7 +107,6 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.chatlens.app.accessibility.ChatLensAccessibilityService
 import com.chatlens.app.capture.SharedImageImporter
-import com.chatlens.app.capture.cropBase64JpegFrame
 import com.chatlens.app.overlay.ChatLensTileService
 import com.chatlens.app.overlay.FloatingAssistantService
 import com.chatlens.app.storage.AnalysisArchiveStore
@@ -114,15 +116,10 @@ import com.chatlens.app.storage.SettingsStore
 import com.chatlens.app.update.ApkInstallLaunchResult
 import com.chatlens.app.update.ApkUpdateInstaller
 import com.chatlens.core.ai.AiProviderConfig
-import com.chatlens.core.ai.AnalysisRequest
-import com.chatlens.core.ai.AnalysisSession
-import com.chatlens.core.ai.CapturedFrame
 import com.chatlens.core.ai.ChatPresets
-import com.chatlens.core.ai.FollowUpRequest
 import com.chatlens.core.ai.ImageDetailMode
 import com.chatlens.core.ai.ModelCatalogHelper
 import com.chatlens.core.ai.OpenAiVisionClient
-import com.chatlens.core.ai.PromptBuilder
 import com.chatlens.core.ai.ProviderPreset
 import com.chatlens.core.ai.ProviderPresets
 import com.chatlens.core.archive.AnalysisArchiveRecord
@@ -132,7 +129,6 @@ import com.chatlens.core.update.AppReleaseInfo
 import com.chatlens.core.update.AppUpdateChecker
 import com.chatlens.core.update.DownloadProgress
 import com.chatlens.core.update.UpdateCheckOutcome
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -161,12 +157,11 @@ class MainActivity : ComponentActivity() {
     private val requestedArchiveIdFlow = MutableStateFlow<String?>(null)
     private val incomingSharedImportFlow = MutableStateFlow<SharedImportPayload?>(null)
     private val shareSeq = AtomicLong(0L)
+    private lateinit var importViewModel: ImportAnalyzeViewModel
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        if (handleStartFloatingAndFinishIntent(intent)) {
-            return
-        }
+        importViewModel = ViewModelProvider(this)[ImportAnalyzeViewModel::class.java]
         requestedArchiveIdFlow.value = intent?.getStringExtra(EXTRA_OPEN_ARCHIVE_ID)
         consumeShareIntent(intent)
         enableEdgeToEdge()
@@ -195,10 +190,12 @@ class MainActivity : ComponentActivity() {
             ChatLensTheme(darkTheme = darkTheme) {
                 ChatLensHomeScreen(
                     store = store,
+                    importViewModel = importViewModel,
                     requestedArchiveIdFlow = requestedArchiveIdFlow,
                     onConsumeRequestedArchiveId = { requestedArchiveIdFlow.value = null },
                     incomingSharedImportFlow = incomingSharedImportFlow,
                     onConsumeIncomingSharedImport = { incomingSharedImportFlow.value = null },
+                    onReturnToSourceApp = { moveTaskToBack(true) },
                     onSetWindowSecure = { secure ->
                         if (secure) {
                             window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
@@ -214,35 +211,11 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        if (handleStartFloatingAndFinishIntent(intent)) {
-            return
-        }
         val openId = intent.getStringExtra(EXTRA_OPEN_ARCHIVE_ID)
         if (!openId.isNullOrBlank()) {
             requestedArchiveIdFlow.value = openId
         }
         consumeShareIntent(intent)
-    }
-
-    private fun handleStartFloatingAndFinishIntent(intent: Intent?): Boolean {
-        if (intent?.getBooleanExtra(EXTRA_START_FLOATING_AND_FINISH, false) != true) {
-            return false
-        }
-        intent.removeExtra(EXTRA_START_FLOATING_AND_FINISH)
-        if (Settings.canDrawOverlays(this)) {
-            runCatching {
-                ContextCompat.startForegroundService(
-                    this,
-                    Intent(this, FloatingAssistantService::class.java).apply {
-                        action = FloatingAssistantService.ACTION_START
-                    },
-                )
-            }
-            Toast.makeText(this, "悬浮球已开启", Toast.LENGTH_SHORT).show()
-            finish()
-            return true
-        }
-        return false
     }
 
     private fun consumeShareIntent(intent: Intent?) {
@@ -288,13 +261,12 @@ class MainActivity : ComponentActivity() {
             }
         }
         return collected
-            .filter { it.scheme.equals("content", ignoreCase = true) }
+            .filter { SharedImageImporter.isSafeExternalContentUri(this, it) }
             .take(SharedImageImporter.MAX_IMPORT_URIS)
     }
 
     companion object {
         const val EXTRA_OPEN_ARCHIVE_ID = "open_archive_id"
-        const val EXTRA_START_FLOATING_AND_FINISH = "start_floating_and_finish"
     }
 }
 
@@ -339,10 +311,12 @@ private fun ChatLensTheme(
 @Composable
 private fun ChatLensHomeScreen(
     store: SettingsStore,
+    importViewModel: ImportAnalyzeViewModel,
     requestedArchiveIdFlow: StateFlow<String?>,
     onConsumeRequestedArchiveId: () -> Unit,
     incomingSharedImportFlow: StateFlow<SharedImportPayload?>,
     onConsumeIncomingSharedImport: () -> Unit,
+    onReturnToSourceApp: () -> Unit,
     onSetWindowSecure: (Boolean) -> Unit,
 ) {
     val context = LocalContext.current
@@ -357,21 +331,13 @@ private fun ChatLensHomeScreen(
     val archiveVersion by AnalysisArchiveStore.archiveVersion.collectAsStateWithLifecycle()
     val requestedArchiveId by requestedArchiveIdFlow.collectAsStateWithLifecycle()
     val incomingSharedImport by incomingSharedImportFlow.collectAsStateWithLifecycle()
+    val importState by importViewModel.uiState.collectAsStateWithLifecycle()
 
-    var importPhase by remember { mutableStateOf<ImportAnalyzePhase>(ImportAnalyzePhase.PreSend) }
-    var importSourceUris by remember { mutableStateOf<List<Uri>>(emptyList()) }
-    var importFrames by remember { mutableStateOf<List<CapturedFrame>>(emptyList()) }
-    var importSourceImageCount by remember { mutableIntStateOf(0) }
-    var importLongScreenshotCount by remember { mutableIntStateOf(0) }
-    var importDroppedTopCount by remember { mutableIntStateOf(0) }
-    var importSkippedCount by remember { mutableIntStateOf(0) }
-    var importExtraInstruction by remember { mutableStateOf("") }
-    var importLastArchiveId by remember { mutableStateOf<String?>(null) }
-    var importSession by remember { mutableStateOf<AnalysisSession?>(null) }
-    var importLoadJob by remember { mutableStateOf<Job?>(null) }
-    var importAnalyzeJob by remember { mutableStateOf<Job?>(null) }
-
-    var currentScreen by remember { mutableStateOf(AppScreen.HOME) }
+    var currentScreen by remember {
+        mutableStateOf(if (importViewModel.uiState.value.active) AppScreen.IMPORT_ANALYZE else AppScreen.HOME)
+    }
+    var returnScreenAfterSubPage by remember { mutableStateOf<AppScreen?>(null) }
+    var pendingDeleteUris by remember { mutableStateOf<List<Uri>>(emptyList()) }
     var presetId by remember { mutableStateOf(initial.presetId) }
     var baseUrl by remember { mutableStateOf(initial.baseUrl) }
     var apiKey by remember { mutableStateOf(initial.apiKey) }
@@ -390,6 +356,8 @@ private fun ChatLensHomeScreen(
     var cropSensitiveBars by remember { mutableStateOf(initial.cropSensitiveBars) }
     var captureMode by remember { mutableStateOf(initial.captureMode) }
     var autoScrollDirection by remember { mutableStateOf(initial.autoScrollDirection) }
+    var autoStopBubbleOnScreenOff by remember { mutableStateOf(initial.autoStopBubbleOnScreenOff) }
+    var autoStopBubbleIdleMinutes by remember { mutableIntStateOf(initial.autoStopBubbleIdleMinutes) }
     var timeoutSeconds by remember { mutableLongStateOf(initial.timeoutSeconds) }
 
     var archiveRecords by remember { mutableStateOf<List<AnalysisArchiveRecord>>(emptyList()) }
@@ -449,21 +417,24 @@ private fun ChatLensHomeScreen(
     var downloadJob by remember { mutableStateOf<Job?>(null) }
     var activeDownloadToken by remember { mutableLongStateOf(0L) }
 
-    fun clearImportState() {
-        importLoadJob?.cancel()
-        importLoadJob = null
-        importAnalyzeJob?.cancel()
-        importAnalyzeJob = null
-        importSourceUris = emptyList()
-        importFrames = emptyList()
-        importSourceImageCount = 0
-        importLongScreenshotCount = 0
-        importDroppedTopCount = 0
-        importSkippedCount = 0
-        importExtraInstruction = ""
-        importLastArchiveId = null
-        importSession = null
-        importPhase = ImportAnalyzePhase.PreSend
+    fun closeAllModalSheets() {
+        showProviderSheet = false
+        showModelPickerSheet = false
+        showUpdateSheet = false
+        showHelpSheet = false
+        showReplyStyleSheet = false
+        showPersonaSheet = false
+        showCapturePrefsSheet = false
+    }
+
+    fun leaveSubPageToParent() {
+        val target = returnScreenAfterSubPage
+        returnScreenAfterSubPage = null
+        currentScreen = if (target == AppScreen.IMPORT_ANALYZE && importViewModel.uiState.value.active) {
+            AppScreen.IMPORT_ANALYZE
+        } else {
+            AppScreen.HOME
+        }
     }
 
     BackHandler(enabled = currentScreen != AppScreen.HOME) {
@@ -471,8 +442,12 @@ private fun ChatLensHomeScreen(
             currentScreen == AppScreen.ARCHIVE && selectedArchiveRecord != null -> {
                 selectedArchiveRecord = null
             }
+            currentScreen == AppScreen.SETTINGS || currentScreen == AppScreen.ARCHIVE -> {
+                leaveSubPageToParent()
+            }
             currentScreen == AppScreen.IMPORT_ANALYZE -> {
-                clearImportState()
+                returnScreenAfterSubPage = null
+                importViewModel.clearAndClose()
                 currentScreen = AppScreen.HOME
             }
             else -> currentScreen = AppScreen.HOME
@@ -510,42 +485,32 @@ private fun ChatLensHomeScreen(
         }
     }
 
-    fun startImportFromUris(uris: List<Uri>, cropEnabled: Boolean = cropSensitiveBars) {
+    fun startImportFromUris(
+        uris: List<Uri>,
+        cropEnabled: Boolean = cropSensitiveBars,
+        launchedFromShare: Boolean = false,
+    ) {
         if (uris.isEmpty()) return
-        importLoadJob?.cancel()
-        importAnalyzeJob?.cancel()
-        importSourceUris = uris
-        importSession = null
-        importLastArchiveId = null
-        importPhase = ImportAnalyzePhase.LoadingImages
-        currentScreen = AppScreen.IMPORT_ANALYZE
-        val targetMaxFrames = maxFrames
-        val targetDetail = imageDetailMode
-        importLoadJob = scope.launch {
-            val imported = SharedImageImporter.importImageUris(
-                context = context,
-                uris = uris,
-                maxFrames = targetMaxFrames,
-                imageDetailMode = targetDetail,
-                cropSensitiveBars = cropEnabled,
-            )
-            importFrames = imported.frames
-            importSourceImageCount = imported.sourceImageCount
-            importLongScreenshotCount = imported.longScreenshotCount
-            importDroppedTopCount = imported.droppedTopSlicesCount
-            importSkippedCount = imported.skippedCount
-            importPhase = ImportAnalyzePhase.PreSend
-            if (imported.frames.isEmpty()) {
+        closeAllModalSheets()
+        returnScreenAfterSubPage = null
+        importViewModel.startImportFromUris(
+            context = context,
+            uris = uris,
+            maxFrames = maxFrames,
+            imageDetailMode = imageDetailMode,
+            cropSensitiveBars = cropEnabled,
+            launchedFromShare = launchedFromShare,
+            onFinishedEmpty = {
                 Toast.makeText(context, "未能读取所选图片，请重新选择聊天截图", Toast.LENGTH_SHORT).show()
-            }
-        }
+            },
+        )
+        currentScreen = AppScreen.IMPORT_ANALYZE
     }
 
     LaunchedEffect(incomingSharedImport?.id) {
         val payload = incomingSharedImport ?: return@LaunchedEffect
         onConsumeIncomingSharedImport()
-        importExtraInstruction = ""
-        startImportFromUris(payload.uris, cropEnabled = cropSensitiveBars)
+        startImportFromUris(payload.uris, cropEnabled = cropSensitiveBars, launchedFromShare = true)
     }
 
     fun buildTargetSignature(pId: String, url: String, key: String): String =
@@ -587,6 +552,8 @@ private fun ChatLensHomeScreen(
         autoScrollDirection = autoScrollDirection,
         timeoutSeconds = timeoutSeconds,
         cropSensitiveBars = cropSensitiveBars,
+        autoStopBubbleOnScreenOff = autoStopBubbleOnScreenOff,
+        autoStopBubbleIdleMinutes = autoStopBubbleIdleMinutes,
     )
 
     fun persistSettings(
@@ -615,157 +582,6 @@ private fun ChatLensHomeScreen(
         }
         configuredProviders = store.configuredProviderIds()
         return current
-    }
-
-    fun runImportAnalysis(
-        extraInstruction: String,
-        loadingLabel: String = "",
-        fromSettingsEdit: Boolean = false,
-        forceFresh: Boolean = false,
-    ) {
-        val framesToSend = importFrames
-        if (framesToSend.isEmpty()) {
-            Toast.makeText(context, "请先选择聊天截图", Toast.LENGTH_SHORT).show()
-            return
-        }
-        val saved = persistSettings(preserveExistingKey = apiKeyDecryptFailed)
-        if (saved.baseUrl.isBlank() || saved.apiKey.isBlank() || saved.model.isBlank()) {
-            importPhase = ImportAnalyzePhase.Error("模型配置尚未完成（缺少地址、API Key 或模型名），点「去设置」填好后回来点「重试分析」即可。")
-            return
-        }
-        importAnalyzeJob?.cancel()
-        val providerName = ProviderPresets.byId(saved.presetId).shortName
-        val existingSession = if (forceFresh) null else importSession
-        val canContinue = existingSession != null && existingSession.canContinueWith(saved.imageDetailMode)
-
-        importAnalyzeJob = scope.launch {
-            try {
-                if (canContinue && existingSession != null) {
-                    val statusText = when {
-                        loadingLabel.isNotBlank() -> "正在延续对话按「$loadingLabel」重写…"
-                        fromSettingsEdit -> "正在按新设定续写回复…"
-                        else -> "正在延续对话重写回复…"
-                    }
-                    importPhase = ImportAnalyzePhase.Analyzing(statusText)
-                    val followUp = FollowUpRequest(
-                        instruction = extraInstruction,
-                        relationHint = ChatPresets.relationById(saved.relationId).promptDesc,
-                        goalHint = ChatPresets.goalById(saved.goalId).promptDesc,
-                        preferredStyles = ChatPresets.resolveStylePrompts(saved.selectedReplyStyleIds),
-                        repliesPerStyle = saved.repliesPerStyle,
-                        personaHint = saved.personaHint,
-                        fromSettingsEdit = fromSettingsEdit,
-                        loadingLabel = loadingLabel,
-                    )
-                    val startedAtMs = System.currentTimeMillis()
-                    val result = withContext(Dispatchers.IO) {
-                        aiClient.analyzeFollowUp(
-                            config = saved.toAiProviderConfig(),
-                            session = existingSession,
-                            followUp = followUp,
-                        )
-                    }
-                    val latencyMs = (System.currentTimeMillis() - startedAtMs).coerceAtLeast(1L)
-                    val outcome = result.getOrNull()
-                    if (saved.autoSaveArchive) {
-                        val savedRecord = withContext(Dispatchers.IO) {
-                            runCatching {
-                                archiveStore.saveRecord(
-                                    providerName = providerName,
-                                    model = saved.model.trim(),
-                                    captureModeId = AnalysisArchiveRecord.CAPTURE_MODE_SHARED,
-                                    imageDetailModeId = saved.imageDetailMode.id,
-                                    sentImagesCount = outcome?.sentImagesCount ?: existingSession.sentImagesCount(),
-                                    frames = framesToSend,
-                                    sentUserPrompt = "[多轮续聊 · 截图导入]\n${outcome?.sentPrompt ?: extraInstruction}",
-                                    extraInstruction = extraInstruction,
-                                    latencyMs = latencyMs,
-                                    succeeded = result.isSuccess,
-                                    errorMessage = result.exceptionOrNull()?.message.orEmpty(),
-                                    analysis = outcome?.result,
-                                )
-                            }.getOrNull()
-                        }
-                        if (savedRecord != null) {
-                            importLastArchiveId = savedRecord.id
-                            reloadArchives()
-                        }
-                    }
-                    result.fold(
-                        onSuccess = { followUpOutcome ->
-                            importSession = followUpOutcome.updatedSession
-                            verifiedVisionModels = store.markVisionModelVerified(saved.presetId, saved.model)
-                            importPhase = ImportAnalyzePhase.Result(followUpOutcome.result)
-                        },
-                        onFailure = { err ->
-                            importPhase = ImportAnalyzePhase.Error(err.message ?: "AI 续写失败，请检查网络或模型配置")
-                        },
-                    )
-                    return@launch
-                }
-
-                importSession = null
-                val request = AnalysisRequest(
-                    frames = framesToSend,
-                    userInstruction = extraInstruction,
-                    personaHint = saved.personaHint,
-                    relationHint = ChatPresets.relationById(saved.relationId).promptDesc,
-                    goalHint = ChatPresets.goalById(saved.goalId).promptDesc,
-                    preferredStyles = ChatPresets.resolveStylePrompts(saved.selectedReplyStyleIds),
-                    repliesPerStyle = saved.repliesPerStyle,
-                )
-                importPhase = ImportAnalyzePhase.Analyzing("正在发送 ${framesToSend.size} 屏截图给视觉模型…")
-                val sentPrompt = PromptBuilder.buildUserInstruction(request)
-                val startedAtMs = System.currentTimeMillis()
-                val result = withContext(Dispatchers.IO) {
-                    aiClient.analyze(
-                        config = saved.toAiProviderConfig(),
-                        request = request,
-                    )
-                }
-                val latencyMs = (System.currentTimeMillis() - startedAtMs).coerceAtLeast(1L)
-                if (saved.autoSaveArchive) {
-                    val savedRecord = withContext(Dispatchers.IO) {
-                        runCatching {
-                            archiveStore.saveRecord(
-                                providerName = providerName,
-                                model = saved.model.trim(),
-                                captureModeId = AnalysisArchiveRecord.CAPTURE_MODE_SHARED,
-                                imageDetailModeId = saved.imageDetailMode.id,
-                                sentImagesCount = framesToSend.size,
-                                frames = framesToSend,
-                                sentUserPrompt = sentPrompt,
-                                extraInstruction = extraInstruction,
-                                latencyMs = latencyMs,
-                                succeeded = result.isSuccess,
-                                errorMessage = result.exceptionOrNull()?.message.orEmpty(),
-                                analysis = result.getOrNull(),
-                            )
-                        }.getOrNull()
-                    }
-                    if (savedRecord != null) {
-                        importLastArchiveId = savedRecord.id
-                        reloadArchives()
-                    }
-                }
-                result.fold(
-                    onSuccess = { analysis ->
-                        importSession = AnalysisSession.createFromInitial(
-                            request = request,
-                            imageDetailMode = saved.imageDetailMode,
-                            result = analysis,
-                        )
-                        verifiedVisionModels = store.markVisionModelVerified(saved.presetId, saved.model)
-                        importPhase = ImportAnalyzePhase.Result(analysis)
-                    },
-                    onFailure = { err ->
-                        importPhase = ImportAnalyzePhase.Error(err.message ?: "AI 总结失败，请检查网络或模型配置")
-                    },
-                )
-            } catch (_: CancellationException) {
-                importPhase = ImportAnalyzePhase.PreSend
-            }
-        }
     }
 
     fun triggerAppUpdateCheck(manual: Boolean) {
@@ -974,8 +790,7 @@ private fun ChatLensHomeScreen(
         ActivityResultContracts.GetMultipleContents(),
     ) { uris ->
         if (uris.isNotEmpty()) {
-            importExtraInstruction = ""
-            startImportFromUris(uris, cropEnabled = cropSensitiveBars)
+            startImportFromUris(uris, cropEnabled = cropSensitiveBars, launchedFromShare = false)
         }
     }
 
@@ -983,8 +798,40 @@ private fun ChatLensHomeScreen(
         ActivityResultContracts.PickMultipleVisualMedia(SharedImageImporter.MAX_IMPORT_URIS),
     ) { uris ->
         if (uris.isNotEmpty()) {
-            importExtraInstruction = ""
-            startImportFromUris(uris, cropEnabled = cropSensitiveBars)
+            startImportFromUris(uris, cropEnabled = cropSensitiveBars, launchedFromShare = false)
+        }
+    }
+
+    val deleteOriginalsLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartIntentSenderForResult(),
+    ) { result ->
+        val attempted = pendingDeleteUris.toSet()
+        pendingDeleteUris = emptyList()
+        if (result.resultCode == android.app.Activity.RESULT_OK) {
+            importViewModel.markSourceUrisClearedAfterDelete(attempted)
+            Toast.makeText(context, "已删除相册中的原截图", Toast.LENGTH_SHORT).show()
+        } else {
+            Toast.makeText(context, "已取消删除原截图", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    fun requestDeleteOriginalGalleryImages() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            Toast.makeText(context, "当前系统版本暂不支持一键删除，请到相册手动清理", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val targets = importViewModel.uiState.value.deletableMediaStoreUris
+        if (targets.isEmpty()) {
+            Toast.makeText(context, "未找到可删除的相册原图", Toast.LENGTH_SHORT).show()
+            return
+        }
+        runCatching {
+            val pi = MediaStore.createDeleteRequest(context.contentResolver, targets)
+            pendingDeleteUris = targets
+            deleteOriginalsLauncher.launch(IntentSenderRequest.Builder(pi.intentSender).build())
+        }.onFailure {
+            pendingDeleteUris = emptyList()
+            Toast.makeText(context, "无法发起删除确认，请到相册手动清理", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -1263,7 +1110,7 @@ private fun ChatLensHomeScreen(
                     modelFetchState = modelFetchState,
                     checkState = checkState,
                     updateState = updateState,
-                    onBack = { currentScreen = AppScreen.HOME },
+                    onBack = { leaveSubPageToParent() },
                     onOpenProviderPicker = { showProviderSheet = true },
                     onOpenKeyPortal = { url ->
                         openAllowedKeyPortalUrl(context, url)
@@ -1443,7 +1290,7 @@ private fun ChatLensHomeScreen(
                         if (selectedArchiveRecord != null) {
                             selectedArchiveRecord = null
                         } else {
-                            currentScreen = AppScreen.HOME
+                            leaveSubPageToParent()
                         }
                     },
                 )
@@ -1452,44 +1299,37 @@ private fun ChatLensHomeScreen(
             AppScreen.IMPORT_ANALYZE -> {
                 ImportAnalyzeScreenContent(
                     modifier = Modifier.padding(innerPadding),
-                    phase = importPhase,
-                    frames = importFrames,
-                    sourceImageCount = importSourceImageCount,
-                    longScreenshotCount = importLongScreenshotCount,
-                    droppedTopSlicesCount = importDroppedTopCount,
-                    skippedCount = importSkippedCount,
+                    state = importState,
                     cropSensitiveBars = cropSensitiveBars,
                     relationId = relationId,
                     goalId = goalId,
                     selectedReplyStyleIds = selectedReplyStyleIds,
                     repliesPerStyle = repliesPerStyle,
                     personaHint = personaHint,
-                    extraInstruction = importExtraInstruction,
-                    lastArchiveRecordId = importLastArchiveId,
                     onBack = {
-                        clearImportState()
+                        returnScreenAfterSubPage = null
+                        importViewModel.clearAndClose()
                         currentScreen = AppScreen.HOME
                     },
                     onPickImages = { launchScreenshotPicker() },
-                    onRemoveFrame = { removeIdx ->
-                        if (removeIdx in importFrames.indices) {
-                            importFrames = importFrames
-                                .filterIndexed { idx, _ -> idx != removeIdx }
-                                .mapIndexed { idx, frame -> frame.copy(index = idx + 1) }
-                            importSession = null
-                        }
-                    },
+                    onRemoveFrame = { uid -> importViewModel.removeFrame(uid) },
                     onToggleCropSensitiveBars = { enabled ->
                         cropSensitiveBars = enabled
                         store.saveCropSensitiveBars(enabled)
-                        if (importSourceUris.isNotEmpty()) {
-                            startImportFromUris(importSourceUris, cropEnabled = enabled)
-                        } else if (enabled && importFrames.isNotEmpty()) {
-                            importFrames = importFrames.map { frame ->
-                                cropBase64JpegFrame(frame, imageDetailMode.jpegQuality)
-                            }
-                            importSession = null
-                        }
+                        importViewModel.toggleCropSensitiveBars(
+                            context = context,
+                            enabled = enabled,
+                            maxFrames = maxFrames,
+                            imageDetailMode = imageDetailMode,
+                            onRollbackCrop = { rollbackValue, message ->
+                                cropSensitiveBars = rollbackValue
+                                store.saveCropSensitiveBars(rollbackValue)
+                                Toast.makeText(context, message, Toast.LENGTH_LONG).show()
+                            },
+                            onToast = { msg ->
+                                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                            },
+                        )
                     },
                     onRelationChange = { chosen ->
                         relationId = chosen
@@ -1501,36 +1341,61 @@ private fun ChatLensHomeScreen(
                     },
                     onOpenReplyStyleSheet = { showReplyStyleSheet = true },
                     onOpenPersonaSheet = { showPersonaSheet = true },
-                    onExtraInstructionChange = { importExtraInstruction = it },
+                    onExtraInstructionChange = { importViewModel.updateExtraInstruction(it) },
+                    onConsumeExpandSettings = { importViewModel.consumeExpandSettingsFlag() },
                     onStartAnalyze = {
-                        runImportAnalysis(
-                            extraInstruction = importExtraInstruction.trim(),
-                            forceFresh = true,
+                        val saved = persistSettings(preserveExistingKey = apiKeyDecryptFailed)
+                        importViewModel.startFromPreSend(
+                            context = context,
+                            settings = saved,
+                            settingsStore = store,
+                            archiveStore = archiveStore,
+                            onVisionVerified = { verifiedVisionModels = it },
+                            onArchiveSaved = { reloadArchives() },
                         )
                     },
-                    onCancelAnalyze = {
-                        importAnalyzeJob?.cancel()
-                        importAnalyzeJob = null
-                        importPhase = ImportAnalyzePhase.PreSend
+                    onRetryAnalyze = {
+                        val saved = persistSettings(preserveExistingKey = apiKeyDecryptFailed)
+                        importViewModel.retryLastAttempt(
+                            context = context,
+                            settings = saved,
+                            settingsStore = store,
+                            archiveStore = archiveStore,
+                            onVisionVerified = { verifiedVisionModels = it },
+                            onArchiveSaved = { reloadArchives() },
+                        )
                     },
+                    onReturnToResult = { importViewModel.returnToLatestResult() },
+                    onCancelAnalyze = { importViewModel.cancelAnalysis() },
                     onQuickRefine = { label, prompt ->
-                        runImportAnalysis(
+                        val saved = persistSettings(preserveExistingKey = apiKeyDecryptFailed)
+                        importViewModel.runQuickOrCustomRefine(
+                            context = context,
+                            settings = saved,
+                            settingsStore = store,
+                            archiveStore = archiveStore,
                             extraInstruction = prompt,
                             loadingLabel = label,
-                            fromSettingsEdit = false,
+                            onVisionVerified = { verifiedVisionModels = it },
+                            onArchiveSaved = { reloadArchives() },
                         )
                     },
                     onCustomRefine = { instruction ->
-                        runImportAnalysis(
+                        val saved = persistSettings(preserveExistingKey = apiKeyDecryptFailed)
+                        importViewModel.runQuickOrCustomRefine(
+                            context = context,
+                            settings = saved,
+                            settingsStore = store,
+                            archiveStore = archiveStore,
                             extraInstruction = instruction,
                             loadingLabel = "",
-                            fromSettingsEdit = false,
+                            onVisionVerified = { verifiedVisionModels = it },
+                            onArchiveSaved = { reloadArchives() },
                         )
                     },
-                    onEditSettingsFromResult = {
-                        importPhase = ImportAnalyzePhase.PreSend
-                    },
+                    onEditSettingsFromResult = { importViewModel.editSettingsFromResult() },
                     onOpenArchive = { targetId ->
+                        returnScreenAfterSubPage = AppScreen.IMPORT_ANALYZE
                         scope.launch {
                             val loaded = withContext(Dispatchers.IO) { archiveStore.loadRecord(targetId) }
                             reloadArchives()
@@ -1539,12 +1404,20 @@ private fun ChatLensHomeScreen(
                         }
                     },
                     onOpenSettings = {
+                        returnScreenAfterSubPage = AppScreen.IMPORT_ANALYZE
                         currentScreen = AppScreen.SETTINGS
                     },
                     onCopyText = { label, content, isSensitive ->
                         copyTextToClipboard(context, label, content, isSensitive = isSensitive)
                         Toast.makeText(context, "已复制$label", Toast.LENGTH_SHORT).show()
                     },
+                    onCopyAndReturn = { content ->
+                        copyTextToClipboard(context, "回复", content, isSensitive = false)
+                        Toast.makeText(context, "已复制，正在返回", Toast.LENGTH_SHORT).show()
+                        onReturnToSourceApp()
+                    },
+                    onReturnToSourceApp = onReturnToSourceApp,
+                    onRequestDeleteOriginalImages = { requestDeleteOriginalGalleryImages() },
                 )
             }
 
@@ -1620,7 +1493,7 @@ private fun ChatLensHomeScreen(
                     }
                     if (!hasOverlayPermission) {
                         PermissionAlertRow(
-                            text = "尚未开启悬浮窗权限，开启后可在聊天界面悬浮使用",
+                            text = "悬浮球需开启悬浮窗权限；仅用「截图/长截图导入」无需此权限",
                             actionLabel = "去开启",
                             onClick = {
                                 val intent = Intent(
@@ -1645,14 +1518,12 @@ private fun ChatLensHomeScreen(
                         )
                     } else if (captureMode == CaptureMode.AUTO_SCROLL) {
                         PermissionAlertRow(
-                            text = "当前为自动长截图模式，需开启无障碍（可能触发转账风控）",
-                            actionLabel = "去开启",
+                            text = "当前为自动长截图但无障碍已关，建议切回手动免无障碍防风控",
+                            actionLabel = "切回手动",
                             onClick = {
-                                runCatching {
-                                    context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-                                }.onFailure {
-                                    Toast.makeText(context, "无法打开无障碍设置", Toast.LENGTH_SHORT).show()
-                                }
+                                captureMode = CaptureMode.MANUAL
+                                store.saveCaptureMode(CaptureMode.MANUAL)
+                                Toast.makeText(context, "已切回手动滑动（免无障碍）", Toast.LENGTH_SHORT).show()
                             },
                         )
                     }
@@ -2180,6 +2051,8 @@ private fun ChatLensHomeScreen(
                 imageDetailMode = imageDetailMode,
                 maxFrames = maxFrames,
                 cropSensitiveBars = cropSensitiveBars,
+                autoStopBubbleOnScreenOff = autoStopBubbleOnScreenOff,
+                autoStopBubbleIdleMinutes = autoStopBubbleIdleMinutes,
                 onCaptureModeChange = {
                     captureMode = it
                     store.saveCaptureMode(it)
@@ -2197,6 +2070,14 @@ private fun ChatLensHomeScreen(
                 onCropSensitiveBarsChange = { enabled ->
                     cropSensitiveBars = enabled
                     store.saveCropSensitiveBars(enabled)
+                },
+                onAutoStopBubbleOnScreenOffChange = { enabled ->
+                    autoStopBubbleOnScreenOff = enabled
+                    store.saveAutoStopBubbleOnScreenOff(enabled)
+                },
+                onAutoStopBubbleIdleMinutesChange = { minutes ->
+                    autoStopBubbleIdleMinutes = minutes
+                    store.saveAutoStopBubbleIdleMinutes(minutes)
                 },
                 onDone = { showCapturePrefsSheet = false },
             )

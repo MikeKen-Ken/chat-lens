@@ -1,0 +1,1085 @@
+package com.chatlens.app
+
+import android.graphics.BitmapFactory
+import android.util.Base64
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.KeyboardArrowUp
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.Warning
+import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.SecureFlagPolicy
+import com.chatlens.core.ai.CapturedFrame
+import com.chatlens.core.ai.ChatAnalysisResult
+import com.chatlens.core.ai.ChatPresets
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+
+internal sealed interface ImportAnalyzePhase {
+    data object LoadingImages : ImportAnalyzePhase
+    data object PreSend : ImportAnalyzePhase
+    data class Analyzing(val statusText: String) : ImportAnalyzePhase
+    data class Result(val analysis: ChatAnalysisResult) : ImportAnalyzePhase
+    data class Error(val message: String) : ImportAnalyzePhase
+}
+
+private val IMPORT_URL_PATTERN = Regex("""https?://\S+""", RegexOption.IGNORE_CASE)
+private val IMPORT_VERIFY_CODE_PATTERN = Regex("""验证码|校验码|动态码""")
+private val IMPORT_MONEY_RISK_PATTERN = Regex("""转账|汇款|银行卡|安全账户|打款|刷单""")
+
+private fun detectImportLocalRiskHints(result: ChatAnalysisResult): List<String> {
+    val combined = buildString {
+        append(result.summary)
+        append('\n')
+        for (reply in result.replies) {
+            append(reply.text)
+            append('\n')
+        }
+    }
+    val hints = mutableListOf<String>()
+    if (IMPORT_URL_PATTERN.containsMatchIn(combined)) {
+        hints += "外部链接"
+    }
+    if (IMPORT_VERIFY_CODE_PATTERN.containsMatchIn(combined)) {
+        hints += "验证码"
+    }
+    if (IMPORT_MONEY_RISK_PATTERN.containsMatchIn(combined)) {
+        hints += "转账/汇款/银行卡"
+    }
+    return hints
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun ImportAnalyzeScreenContent(
+    phase: ImportAnalyzePhase,
+    frames: List<CapturedFrame>,
+    sourceImageCount: Int,
+    longScreenshotCount: Int,
+    droppedTopSlicesCount: Int,
+    skippedCount: Int,
+    cropSensitiveBars: Boolean,
+    relationId: String,
+    goalId: String,
+    selectedReplyStyleIds: List<String>,
+    repliesPerStyle: Int,
+    personaHint: String,
+    extraInstruction: String,
+    lastArchiveRecordId: String?,
+    onBack: () -> Unit,
+    onPickImages: () -> Unit,
+    onRemoveFrame: (Int) -> Unit,
+    onToggleCropSensitiveBars: (Boolean) -> Unit,
+    onRelationChange: (String) -> Unit,
+    onGoalChange: (String) -> Unit,
+    onOpenReplyStyleSheet: () -> Unit,
+    onOpenPersonaSheet: () -> Unit,
+    onExtraInstructionChange: (String) -> Unit,
+    onStartAnalyze: () -> Unit,
+    onCancelAnalyze: () -> Unit,
+    onQuickRefine: (label: String, prompt: String) -> Unit,
+    onCustomRefine: (instruction: String) -> Unit,
+    onEditSettingsFromResult: () -> Unit,
+    onOpenArchive: (String) -> Unit,
+    onOpenSettings: () -> Unit,
+    onCopyText: (label: String, text: String, isSensitive: Boolean) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = MaterialTheme.colorScheme
+    val dark = isSystemInDarkTheme()
+    val successColor = if (dark) Color(0xFF34D399) else Color(0xFF13865B)
+    val warnColor = if (dark) Color(0xFFFBBF24) else Color(0xFFB45309)
+    val errorColor = if (dark) Color(0xFFF87171) else Color(0xFFCC3B3B)
+
+    var previewIndex by remember { mutableIntStateOf(-1) }
+    var expandSettings by remember { mutableStateOf(false) }
+    var customRefineText by remember { mutableStateOf("") }
+    var lastCopiedText by remember { mutableStateOf<String?>(null) }
+
+    Column(
+        modifier = modifier
+            .fillMaxSize()
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        // Top bar
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.weight(1f),
+            ) {
+                IconButton(
+                    onClick = onBack,
+                    modifier = Modifier.size(36.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                        contentDescription = "返回主页",
+                        tint = colors.onBackground,
+                    )
+                }
+                Column {
+                    Text(
+                        text = when (phase) {
+                            is ImportAnalyzePhase.Result -> "分析结果 · ${frames.size} 屏"
+                            else -> "截图分析（免悬浮窗）"
+                        },
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold,
+                        color = colors.onBackground,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (phase is ImportAnalyzePhase.Result && !lastArchiveRecordId.isNullOrBlank()) {
+                    TextButton(
+                        onClick = { onOpenArchive(lastArchiveRecordId) },
+                        contentPadding = PaddingValues(horizontal = 8.dp),
+                    ) {
+                        Text("留档", style = MaterialTheme.typography.labelMedium)
+                    }
+                }
+                if (phase !is ImportAnalyzePhase.LoadingImages && phase !is ImportAnalyzePhase.Analyzing) {
+                    TextButton(
+                        onClick = onPickImages,
+                        contentPadding = PaddingValues(horizontal = 8.dp),
+                    ) {
+                        Text("重选图片", style = MaterialTheme.typography.labelMedium)
+                    }
+                }
+            }
+        }
+
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            when (phase) {
+                ImportAnalyzePhase.LoadingImages -> {
+                    FlatCard(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 28.dp)) {
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            CircularProgressIndicator(modifier = Modifier.size(30.dp))
+                            Text(
+                                text = "正在解析并智能切分截图…",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = colors.onSurface,
+                            )
+                            Text(
+                                text = "长截图会自动按屏高带重叠切分，避免文字过小",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+
+                is ImportAnalyzePhase.Analyzing -> {
+                    FlatCard(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 28.dp)) {
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            CircularProgressIndicator(modifier = Modifier.size(30.dp))
+                            Text(
+                                text = phase.statusText,
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = colors.onSurface,
+                            )
+                            OutlinedButton(
+                                onClick = onCancelAnalyze,
+                                shape = RoundedCornerShape(10.dp),
+                            ) {
+                                Text("取消分析")
+                            }
+                        }
+                    }
+                }
+
+                is ImportAnalyzePhase.Error -> {
+                    FlatCard(
+                        borderColor = errorColor.copy(alpha = 0.5f),
+                        contentPadding = PaddingValues(14.dp),
+                    ) {
+                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Warning,
+                                    contentDescription = null,
+                                    tint = errorColor,
+                                    modifier = Modifier.size(20.dp),
+                                )
+                                Text(
+                                    text = "分析失败",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = errorColor,
+                                )
+                            }
+                            Text(
+                                text = phase.message,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.onSurface,
+                            )
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                if (frames.isNotEmpty()) {
+                                    Button(
+                                        onClick = onStartAnalyze,
+                                        shape = RoundedCornerShape(10.dp),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Refresh,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text("重试分析")
+                                    }
+                                }
+                                OutlinedButton(
+                                    onClick = onOpenSettings,
+                                    shape = RoundedCornerShape(10.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Settings,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text("去设置")
+                                }
+                                OutlinedButton(
+                                    onClick = onPickImages,
+                                    shape = RoundedCornerShape(10.dp),
+                                ) {
+                                    Text("重新选图")
+                                }
+                            }
+                        }
+                    }
+                }
+
+                ImportAnalyzePhase.PreSend -> {
+                    if (frames.isEmpty()) {
+                        FlatCard(contentPadding = PaddingValues(18.dp)) {
+                            Column(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                Text(
+                                    text = "还没有可分析的截图",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = colors.onSurface,
+                                )
+                                Text(
+                                    text = "可选择相册中的聊天截图，或在微信长截图后直接点「分享 → 屏语」",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = colors.onSurfaceVariant,
+                                )
+                                Button(
+                                    onClick = onPickImages,
+                                    shape = RoundedCornerShape(10.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Add,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text("选择截图")
+                                }
+                            }
+                        }
+                    } else {
+                        // Slice summary banner
+                        val summaryLine = buildString {
+                            if (longScreenshotCount > 0) {
+                                append("已将 $sourceImageCount 张图（含 $longScreenshotCount 张长截图）切分为 ${frames.size} 屏")
+                            } else {
+                                append("已准备 ${frames.size} 张聊天截图，点击缩略图可放大检查")
+                            }
+                        }
+                        Surface(
+                            color = colors.primaryContainer.copy(alpha = 0.55f),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                                verticalArrangement = Arrangement.spacedBy(3.dp),
+                            ) {
+                                Text(
+                                    text = summaryLine,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontWeight = FontWeight.Medium,
+                                    color = colors.onPrimaryContainer,
+                                )
+                                if (droppedTopSlicesCount > 0) {
+                                    Text(
+                                        text = "长图超过单次屏数上限，已自动保留最新（底部）${frames.size} 屏（跳过顶部 $droppedTopSlicesCount 屏）",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = warnColor,
+                                    )
+                                }
+                                if (skippedCount > 0) {
+                                    Text(
+                                        text = "已忽略 $skippedCount 个不支持或无法读取的项目",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = colors.onSurfaceVariant,
+                                    )
+                                }
+                            }
+                        }
+
+                        // Thumbnail strip
+                        FlatCard(contentPadding = PaddingValues(12.dp)) {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text(
+                                    text = "待发送截图（${frames.size} 屏 · 点图预览 · × 删除）",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = colors.onSurface,
+                                )
+                                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    itemsIndexed(frames, key = { idx, f -> "${f.index}_${idx}_${f.width}x${f.height}" }) { idx, frame ->
+                                        ImportFrameThumbnailCard(
+                                            index = idx,
+                                            frame = frame,
+                                            onClick = { previewIndex = idx },
+                                            onRemove = { onRemoveFrame(idx) },
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        // Privacy crop switch
+                        FlatCard(contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .padding(end = 10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                                ) {
+                                    Text(
+                                        text = "隐私裁剪：遮蔽状态栏与底栏",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = colors.onSurface,
+                                    )
+                                    Text(
+                                        text = "长图按宽度比例仅裁顶底窄边，不误裁聊天内容",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = colors.onSurfaceVariant,
+                                    )
+                                }
+                                Switch(
+                                    checked = cropSensitiveBars,
+                                    onCheckedChange = onToggleCropSensitiveBars,
+                                )
+                            }
+                        }
+
+                        // Collapsible reply settings
+                        FlatCard(contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp)) {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .clickable { expandSettings = !expandSettings }
+                                        .padding(vertical = 2.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Column(
+                                        modifier = Modifier.weight(1f),
+                                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                                    ) {
+                                        Text(
+                                            text = "回复风格与设定",
+                                            style = MaterialTheme.typography.labelLarge,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = colors.onSurface,
+                                        )
+                                        Text(
+                                            text = ChatPresets.formatPreSendSettingsSummary(
+                                                relationId = relationId,
+                                                goalId = goalId,
+                                                selectedStyleIds = selectedReplyStyleIds,
+                                                repliesPerStyle = repliesPerStyle,
+                                                personaHint = personaHint,
+                                            ),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = colors.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                    Icon(
+                                        imageVector = if (expandSettings) {
+                                            Icons.Rounded.KeyboardArrowUp
+                                        } else {
+                                            Icons.Rounded.KeyboardArrowDown
+                                        },
+                                        contentDescription = null,
+                                        tint = colors.onSurfaceVariant,
+                                    )
+                                }
+                                AnimatedVisibility(visible = expandSettings) {
+                                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        HorizontalDivider(color = colors.outline.copy(alpha = 0.55f))
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        ) {
+                                            CompactDropdownField(
+                                                modifier = Modifier.weight(1f),
+                                                caption = "对方关系",
+                                                selectedId = relationId,
+                                                defaultId = ChatPresets.defaultRelationId,
+                                                options = ChatPresets.relationOptions.map { it.id to it.label },
+                                                onSelect = onRelationChange,
+                                            )
+                                            CompactDropdownField(
+                                                modifier = Modifier.weight(1f),
+                                                caption = "沟通目的",
+                                                selectedId = goalId,
+                                                defaultId = ChatPresets.defaultGoalId,
+                                                options = ChatPresets.goalOptions.map { it.id to it.label },
+                                                onSelect = onGoalChange,
+                                            )
+                                        }
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        ) {
+                                            OutlinedButton(
+                                                modifier = Modifier.weight(1f),
+                                                onClick = onOpenReplyStyleSheet,
+                                                shape = RoundedCornerShape(10.dp),
+                                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                            ) {
+                                                Text(
+                                                    text = "表达语气 (${if (selectedReplyStyleIds.isEmpty()) "自动" else "${selectedReplyStyleIds.size}种"})",
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                            }
+                                            OutlinedButton(
+                                                modifier = Modifier.weight(1f),
+                                                onClick = onOpenPersonaSheet,
+                                                shape = RoundedCornerShape(10.dp),
+                                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                            ) {
+                                                Text(
+                                                    text = if (personaHint.isBlank()) "身份偏好" else "身份偏好 · 已填",
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Extra instruction
+                        OutlinedTextField(
+                            modifier = Modifier.fillMaxWidth(),
+                            value = extraInstruction,
+                            onValueChange = onExtraInstructionChange,
+                            label = { Text("额外要求（可选）") },
+                            placeholder = { Text("例如：帮我委婉拒绝 / 约明天下午 3 点") },
+                            maxLines = 3,
+                            shape = RoundedCornerShape(12.dp),
+                        )
+                    }
+                }
+
+                is ImportAnalyzePhase.Result -> {
+                    val result = phase.analysis
+                    val warningLines = buildList {
+                        if (result.riskWarning.isNotBlank()) {
+                            add("⚠ 风险提示：${result.riskWarning.trim()}")
+                        }
+                        val localHints = detectImportLocalRiskHints(result)
+                        if (localHints.isNotEmpty()) {
+                            add("⚠ 安全提醒：检测到${localHints.joinToString("；")}，请核实对方身份后再操作（不限制正常复制）。")
+                        }
+                    }
+                    if (warningLines.isNotEmpty()) {
+                        Surface(
+                            color = warnColor.copy(alpha = 0.14f),
+                            border = BorderStroke(1.dp, warnColor.copy(alpha = 0.45f)),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(
+                                text = warningLines.joinToString("\n"),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = warnColor,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                            )
+                        }
+                    }
+
+                    // Collapsible summary / key points / open questions
+                    if (result.summary.isNotBlank()) {
+                        CollapsibleResultSection(
+                            title = "对话脉络",
+                            initiallyExpanded = result.replies.isEmpty(),
+                        ) {
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                SelectionContainer {
+                                    Text(
+                                        text = result.summary,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = colors.onSurface,
+                                    )
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.End,
+                                ) {
+                                    TextButton(
+                                        onClick = { onCopyText("对话脉络", result.summary, true) },
+                                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                    ) {
+                                        Text("复制脉络", style = MaterialTheme.typography.labelSmall)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (result.keyPoints.isNotEmpty()) {
+                        CollapsibleResultSection(
+                            title = "关键信息 · ${result.keyPoints.size} 条",
+                            initiallyExpanded = false,
+                        ) {
+                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                for (kp in result.keyPoints) {
+                                    Text(
+                                        text = "• $kp",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = colors.onSurfaceVariant,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    if (result.openQuestions.isNotEmpty()) {
+                        CollapsibleResultSection(
+                            title = "待确认点 · ${result.openQuestions.size} 条",
+                            titleColor = warnColor,
+                            initiallyExpanded = false,
+                        ) {
+                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                for (oq in result.openQuestions) {
+                                    Text(
+                                        text = "• $oq",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = warnColor,
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    if (result.replies.isNotEmpty()) {
+                        Text(
+                            text = "建议回复（点任意一条一键复制）",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold,
+                            color = colors.onSurfaceVariant,
+                            modifier = Modifier.padding(top = 4.dp),
+                        )
+                        val grouped = result.replies.groupBy { it.style.ifBlank { "回复" } }
+                        for ((styleName, list) in grouped) {
+                            Text(
+                                text = "$styleName · ${list.size} 条",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = colors.primary,
+                                modifier = Modifier.padding(top = 2.dp),
+                            )
+                            for (reply in list) {
+                                val copied = lastCopiedText == reply.text
+                                Surface(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .clickable {
+                                            lastCopiedText = reply.text
+                                            onCopyText("回复", reply.text, false)
+                                        },
+                                    color = if (copied) successColor.copy(alpha = 0.12f) else colors.surface,
+                                    border = BorderStroke(
+                                        width = 1.dp,
+                                        color = if (copied) successColor.copy(alpha = 0.6f) else colors.outline,
+                                    ),
+                                    shape = RoundedCornerShape(12.dp),
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            Text(
+                                                text = reply.intent.ifBlank { "候选回复" },
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = colors.onSurfaceVariant,
+                                                modifier = Modifier.weight(1f),
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                            Surface(
+                                                color = if (copied) successColor.copy(alpha = 0.18f) else colors.primaryContainer,
+                                                shape = RoundedCornerShape(8.dp),
+                                            ) {
+                                                Row(
+                                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                                ) {
+                                                    if (copied) {
+                                                        Icon(
+                                                            imageVector = Icons.Rounded.Check,
+                                                            contentDescription = null,
+                                                            tint = successColor,
+                                                            modifier = Modifier.size(12.dp),
+                                                        )
+                                                    }
+                                                    Text(
+                                                        text = if (copied) "已复制" else "复制",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        color = if (copied) successColor else colors.onPrimaryContainer,
+                                                    )
+                                                }
+                                            }
+                                        }
+                                        Text(
+                                            text = reply.text,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = colors.onSurface,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    } else if (result.rawText.isNotBlank()) {
+                        FlatCard(contentPadding = PaddingValues(12.dp)) {
+                            SelectionContainer {
+                                Text(
+                                    text = result.rawText,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = colors.onSurface,
+                                )
+                            }
+                        }
+                    }
+
+                    // Follow-up refine row
+                    FlatCard(contentPadding = PaddingValues(12.dp)) {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(
+                                text = "换个语气或继续追问",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.SemiBold,
+                                color = colors.onSurface,
+                            )
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                QuickTogglePill(
+                                    label = "换设定",
+                                    highlighted = true,
+                                    onClick = onEditSettingsFromResult,
+                                )
+                                for ((label, prompt) in ChatPresets.quickRefineOptions) {
+                                    QuickTogglePill(
+                                        label = label,
+                                        highlighted = false,
+                                        onClick = { onQuickRefine(label, prompt) },
+                                    )
+                                }
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                OutlinedTextField(
+                                    modifier = Modifier.weight(1f),
+                                    value = customRefineText,
+                                    onValueChange = { customRefineText = it },
+                                    placeholder = { Text("自定义要求，如：约明天下午 3 点") },
+                                    singleLine = true,
+                                    shape = RoundedCornerShape(10.dp),
+                                )
+                                Button(
+                                    onClick = {
+                                        val trimmed = customRefineText.trim()
+                                        if (trimmed.isNotEmpty()) {
+                                            onCustomRefine(trimmed)
+                                            customRefineText = ""
+                                        }
+                                    },
+                                    enabled = customRefineText.isNotBlank(),
+                                    shape = RoundedCornerShape(10.dp),
+                                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                                ) {
+                                    Text("重写")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Fixed bottom bar in PreSend state
+        if (phase is ImportAnalyzePhase.PreSend && frames.isNotEmpty()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 2.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                OutlinedButton(
+                    onClick = onPickImages,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.height(46.dp),
+                ) {
+                    Text("重选")
+                }
+                Button(
+                    onClick = onStartAnalyze,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(46.dp),
+                ) {
+                    Text(
+                        text = "开始分析（${frames.size} 屏）",
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+            }
+        }
+    }
+
+    if (previewIndex in frames.indices) {
+        ImportFramePreviewDialog(
+            frame = frames[previewIndex],
+            index = previewIndex,
+            total = frames.size,
+            onDismiss = { previewIndex = -1 },
+            onDelete = {
+                val delIdx = previewIndex
+                previewIndex = -1
+                onRemoveFrame(delIdx)
+            },
+        )
+    }
+}
+
+@Composable
+private fun CollapsibleResultSection(
+    title: String,
+    initiallyExpanded: Boolean,
+    titleColor: Color = MaterialTheme.colorScheme.primary,
+    content: @Composable () -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    var expanded by remember { mutableStateOf(initiallyExpanded) }
+    FlatCard(contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)) {
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable { expanded = !expanded }
+                    .padding(vertical = 2.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    color = titleColor,
+                )
+                Icon(
+                    imageVector = if (expanded) Icons.Rounded.KeyboardArrowUp else Icons.Rounded.KeyboardArrowDown,
+                    contentDescription = null,
+                    tint = colors.onSurfaceVariant,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+            AnimatedVisibility(visible = expanded) {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    HorizontalDivider(color = colors.outline.copy(alpha = 0.5f))
+                    content()
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ImportFrameThumbnailCard(
+    index: Int,
+    frame: CapturedFrame,
+    onClick: () -> Unit,
+    onRemove: () -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    val bitmap by produceState<ImageBitmap?>(initialValue = null, frame.jpegBase64) {
+        value = withContext(Dispatchers.Default) {
+            decodeBase64Thumbnail(frame.jpegBase64, sampleSize = 4)
+        }
+    }
+    Box(modifier = Modifier.width(86.dp)) {
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(10.dp))
+                .clickable(onClick = onClick),
+            color = colors.surfaceVariant.copy(alpha = 0.55f),
+            border = BorderStroke(1.dp, colors.outline),
+            shape = RoundedCornerShape(10.dp),
+        ) {
+            Column(
+                modifier = Modifier.padding(4.dp),
+                verticalArrangement = Arrangement.spacedBy(3.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                val img = bitmap
+                if (img != null) {
+                    Image(
+                        bitmap = img,
+                        contentDescription = "第 ${index + 1} 屏",
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(132.dp)
+                            .clip(RoundedCornerShape(6.dp)),
+                    )
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(132.dp)
+                            .background(colors.surfaceVariant, RoundedCornerShape(6.dp)),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                    }
+                }
+                Text(
+                    text = "第 ${index + 1} 屏",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.onSurfaceVariant,
+                )
+            }
+        }
+        Surface(
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .padding(2.dp)
+                .size(22.dp)
+                .clip(CircleShape)
+                .clickable(onClick = onRemove),
+            color = Color(0xCC111827),
+            shape = CircleShape,
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Icon(
+                    imageVector = Icons.Rounded.Close,
+                    contentDescription = "删除第 ${index + 1} 屏",
+                    tint = Color.White,
+                    modifier = Modifier.size(14.dp),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ImportFramePreviewDialog(
+    frame: CapturedFrame,
+    index: Int,
+    total: Int,
+    onDismiss: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    val bitmap by produceState<ImageBitmap?>(initialValue = null, frame.jpegBase64) {
+        value = withContext(Dispatchers.Default) {
+            decodeBase64Thumbnail(frame.jpegBase64, sampleSize = 1)
+        }
+    }
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            securePolicy = SecureFlagPolicy.SecureOn,
+        ),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color(0xF00B0E14))
+                .padding(16.dp),
+            verticalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "第 ${index + 1} / $total 屏 · ${frame.width}×${frame.height}",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = Color.White,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TextButton(onClick = onDelete) {
+                        Text("删除此屏", color = Color(0xFFF87171))
+                    }
+                    TextButton(onClick = onDismiss) {
+                        Text("关闭", color = Color.White)
+                    }
+                }
+            }
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                contentAlignment = Alignment.Center,
+            ) {
+                val img = bitmap
+                if (img != null) {
+                    Image(
+                        bitmap = img,
+                        contentDescription = "截图放大预览",
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                } else {
+                    CircularProgressIndicator(color = Color.White)
+                }
+            }
+        }
+    }
+}
+
+private fun decodeBase64Thumbnail(jpegBase64: String, sampleSize: Int): ImageBitmap? {
+    if (jpegBase64.isBlank()) return null
+    val bytes = runCatching { Base64.decode(jpegBase64, Base64.DEFAULT) }.getOrNull() ?: return null
+    val opts = BitmapFactory.Options().apply { inSampleSize = sampleSize.coerceAtLeast(1) }
+    return runCatching { BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)?.asImageBitmap() }.getOrNull()
+}

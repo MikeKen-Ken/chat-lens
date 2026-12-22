@@ -54,7 +54,7 @@ data class AppSettings(
     val maxFrames: Int = ScrollSamplerConfig().maxFramesPerSession,
     val imageDetailMode: ImageDetailMode = ImageDetailMode.STANDARD,
     val autoSaveArchive: Boolean = true,
-    val captureMode: CaptureMode = CaptureMode.AUTO_SCROLL,
+    val captureMode: CaptureMode = CaptureMode.MANUAL,
     val autoScrollDirection: ScrollDirection = ScrollDirection.DOWN,
     val timeoutSeconds: Long = 90L,
     val cropSensitiveBars: Boolean = true,

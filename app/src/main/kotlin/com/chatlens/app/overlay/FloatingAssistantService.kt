@@ -130,7 +130,7 @@ class FloatingAssistantService : Service() {
     private var idleDimJob: Job? = null
     private var collapsedMemoryTtlJob: Job? = null
 
-    private var sessionMode: CaptureMode = CaptureMode.AUTO_SCROLL
+    private var sessionMode: CaptureMode = CaptureMode.MANUAL
     private var lastFrames: List<CapturedFrame> = emptyList()
     private var lastCaptureIncludesTailFrame: Boolean = false
     private var lastCaptureWasCropped: Boolean = true
@@ -219,7 +219,7 @@ class FloatingAssistantService : Service() {
 
         when (intent?.action) {
             ACTION_STOP -> {
-                _isRunning.value = false
+                setRunningState(false)
                 cancelAnalysis()
                 stopCaptureSession()
                 clearMemoryFrames()
@@ -229,7 +229,7 @@ class FloatingAssistantService : Service() {
             }
 
             ACTION_PROJECTION_GRANTED -> {
-                _isRunning.value = true
+                setRunningState(true)
                 val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
                 @Suppress("DEPRECATION")
                 val data = intent.getParcelableExtra<Intent>(EXTRA_RESULT_DATA)
@@ -243,14 +243,14 @@ class FloatingAssistantService : Service() {
             }
 
             ACTION_PROJECTION_DENIED -> {
-                _isRunning.value = true
+                setRunningState(true)
                 promoteForeground(capturing = false)
                 Toast.makeText(this, "已取消屏幕采集授权", Toast.LENGTH_SHORT).show()
                 showIdleBubble()
             }
 
             else -> {
-                _isRunning.value = true
+                setRunningState(true)
                 promoteForeground(capturing = false)
                 if (currentView == null) {
                     showIdleBubble()
@@ -263,7 +263,7 @@ class FloatingAssistantService : Service() {
     }
 
     override fun onDestroy() {
-        _isRunning.value = false
+        setRunningState(false)
         cancelCollapsedMemoryTtl()
         if (screenOffReceiverRegistered) {
             runCatching { unregisterReceiver(screenOffReceiver) }
@@ -2770,9 +2770,18 @@ class FloatingAssistantService : Service() {
         val collapseBtn = makePillButton("收起", palette.neutralBtnBg, palette.neutralBtnFg) {
             collapseTo("屏语·结果") { showResultSheet(result, frameCount) }
         }
-        val closeBtn = makePillButton("清空", palette.dangerBtnBg, palette.dangerBtnFg) {
+        val clearBtn = makePillButton("清空", palette.neutralBtnBg, palette.neutralBtnFg) {
             clearMemoryFrames()
             showIdleBubble()
+        }
+        val exitBubbleBtn = makePillButton("关球", palette.dangerBtnBg, palette.dangerBtnFg) {
+            setRunningState(false)
+            cancelAnalysis()
+            stopCaptureSession()
+            clearMemoryFrames()
+            removeOverlay()
+            Toast.makeText(this, "已关闭悬浮球", Toast.LENGTH_SHORT).show()
+            stopSelf()
         }
         header.addView(title)
         if (!archiveId.isNullOrBlank()) {
@@ -2781,11 +2790,13 @@ class FloatingAssistantService : Service() {
                     openArchiveInApp(archiveId)
                 },
             )
-            header.addView(space(dp(6)))
+            header.addView(space(dp(4)))
         }
         header.addView(collapseBtn)
-        header.addView(space(dp(6)))
-        header.addView(closeBtn)
+        header.addView(space(dp(4)))
+        header.addView(clearBtn)
+        header.addView(space(dp(4)))
+        header.addView(exitBubbleBtn)
         root.addView(header)
 
         // Scrollable content area (respects safe screen height so it never hits status bar)
@@ -3057,6 +3068,11 @@ class FloatingAssistantService : Service() {
     }
 
     // endregion
+
+    private fun setRunningState(running: Boolean) {
+        _isRunning.value = running
+        ChatLensTileService.requestTileRefresh(this)
+    }
 
     private fun launchProjectionConsent() {
         if (!ensureOverlayPermission()) return

@@ -8,7 +8,7 @@ enum class CaptureMode(val id: String) {
     ;
 
     companion object {
-        fun byId(id: String?): CaptureMode = entries.firstOrNull { it.id == id } ?: AUTO_SCROLL
+        fun byId(id: String?): CaptureMode = entries.firstOrNull { it.id == id } ?: MANUAL
     }
 }
 

@@ -31,7 +31,11 @@ data class AnalysisArchiveRecord(
     val succeeded: Boolean = true,
     val errorMessage: String = "",
     val analysis: ChatAnalysisResult? = null,
-)
+) {
+    companion object {
+        const val CAPTURE_MODE_SHARED = "shared"
+    }
+}
 
 object AnalysisArchiveCodec {
     private const val MAX_ARCHIVE_JSON_CHARS = 512 * 1024

@@ -7,4 +7,6 @@
     <string name="notification_capturing_text">正在采集聊天画面，点悬浮窗「总结」结束采集。</string>
     <string name="accessibility_service_label">屏语 · 自动长截图</string>
     <string name="accessibility_service_description">仅在你点击「自动长截图」时模拟上下滑动聊天页面。不读取任何界面文字，不点击、不发送消息。</string>
+    <string name="tile_floating_label">屏语悬浮球</string>
+    <string name="share_analyze_label">用屏语分析聊天</string>
 </resources>

@@ -71,7 +71,6 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.SecureFlagPolicy
 import com.chatlens.core.ai.ImageDetailMode
 import com.chatlens.core.archive.AnalysisArchiveRecord
-import com.chatlens.core.capture.CaptureMode
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
@@ -606,10 +605,10 @@ private fun ArchiveDetailView(
                         fontWeight = FontWeight.SemiBold,
                         color = colors.onSurface,
                     )
-                    val captureLabel = if (CaptureMode.byId(record.captureModeId) == CaptureMode.AUTO_SCROLL) {
-                        "自动长截图"
-                    } else {
-                        "手动滑动"
+                    val captureLabel = when (record.captureModeId) {
+                        "auto" -> "自动长截图"
+                        AnalysisArchiveRecord.CAPTURE_MODE_SHARED -> "截图导入"
+                        else -> "手动滑动"
                     }
                     val detailLabel = ImageDetailMode.byId(record.imageDetailModeId).label
                     Text(

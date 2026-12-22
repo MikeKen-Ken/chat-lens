@@ -1,13 +1,16 @@
 package com.chatlens.app
 
 import android.Manifest
+import android.app.StatusBarManager
 import android.content.ClipData
 import android.content.ClipDescription
 import android.content.ClipboardManager
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color as AndroidColor
+import android.graphics.drawable.Icon
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -21,6 +24,7 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -49,11 +53,13 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -97,6 +103,9 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.chatlens.app.accessibility.ChatLensAccessibilityService
+import com.chatlens.app.capture.SharedImageImporter
+import com.chatlens.app.capture.cropBase64JpegFrame
+import com.chatlens.app.overlay.ChatLensTileService
 import com.chatlens.app.overlay.FloatingAssistantService
 import com.chatlens.app.storage.AnalysisArchiveStore
 import com.chatlens.app.storage.AppSettings
@@ -105,10 +114,15 @@ import com.chatlens.app.storage.SettingsStore
 import com.chatlens.app.update.ApkInstallLaunchResult
 import com.chatlens.app.update.ApkUpdateInstaller
 import com.chatlens.core.ai.AiProviderConfig
+import com.chatlens.core.ai.AnalysisRequest
+import com.chatlens.core.ai.AnalysisSession
+import com.chatlens.core.ai.CapturedFrame
 import com.chatlens.core.ai.ChatPresets
+import com.chatlens.core.ai.FollowUpRequest
 import com.chatlens.core.ai.ImageDetailMode
 import com.chatlens.core.ai.ModelCatalogHelper
 import com.chatlens.core.ai.OpenAiVisionClient
+import com.chatlens.core.ai.PromptBuilder
 import com.chatlens.core.ai.ProviderPreset
 import com.chatlens.core.ai.ProviderPresets
 import com.chatlens.core.archive.AnalysisArchiveRecord
@@ -118,6 +132,7 @@ import com.chatlens.core.update.AppReleaseInfo
 import com.chatlens.core.update.AppUpdateChecker
 import com.chatlens.core.update.DownloadProgress
 import com.chatlens.core.update.UpdateCheckOutcome
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -126,21 +141,34 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.concurrent.atomic.AtomicLong
 
 private enum class AppScreen {
     HOME,
     SETTINGS,
     ARCHIVE,
+    IMPORT_ANALYZE,
 }
+
+private data class SharedImportPayload(
+    val id: Long,
+    val uris: List<Uri>,
+)
 
 private const val AUTO_UPDATE_CHECK_INTERVAL_MS = 12L * 60L * 60L * 1000L
 
 class MainActivity : ComponentActivity() {
     private val requestedArchiveIdFlow = MutableStateFlow<String?>(null)
+    private val incomingSharedImportFlow = MutableStateFlow<SharedImportPayload?>(null)
+    private val shareSeq = AtomicLong(0L)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (handleStartFloatingAndFinishIntent(intent)) {
+            return
+        }
         requestedArchiveIdFlow.value = intent?.getStringExtra(EXTRA_OPEN_ARCHIVE_ID)
+        consumeShareIntent(intent)
         enableEdgeToEdge()
         val store = SettingsStore(this)
         setContent {
@@ -169,6 +197,8 @@ class MainActivity : ComponentActivity() {
                     store = store,
                     requestedArchiveIdFlow = requestedArchiveIdFlow,
                     onConsumeRequestedArchiveId = { requestedArchiveIdFlow.value = null },
+                    incomingSharedImportFlow = incomingSharedImportFlow,
+                    onConsumeIncomingSharedImport = { incomingSharedImportFlow.value = null },
                     onSetWindowSecure = { secure ->
                         if (secure) {
                             window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
@@ -184,14 +214,87 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        if (handleStartFloatingAndFinishIntent(intent)) {
+            return
+        }
         val openId = intent.getStringExtra(EXTRA_OPEN_ARCHIVE_ID)
         if (!openId.isNullOrBlank()) {
             requestedArchiveIdFlow.value = openId
         }
+        consumeShareIntent(intent)
+    }
+
+    private fun handleStartFloatingAndFinishIntent(intent: Intent?): Boolean {
+        if (intent?.getBooleanExtra(EXTRA_START_FLOATING_AND_FINISH, false) != true) {
+            return false
+        }
+        intent.removeExtra(EXTRA_START_FLOATING_AND_FINISH)
+        if (Settings.canDrawOverlays(this)) {
+            runCatching {
+                ContextCompat.startForegroundService(
+                    this,
+                    Intent(this, FloatingAssistantService::class.java).apply {
+                        action = FloatingAssistantService.ACTION_START
+                    },
+                )
+            }
+            Toast.makeText(this, "悬浮球已开启", Toast.LENGTH_SHORT).show()
+            finish()
+            return true
+        }
+        return false
+    }
+
+    private fun consumeShareIntent(intent: Intent?) {
+        val uris = extractSharedImageUris(intent)
+        if (uris.isNotEmpty()) {
+            incomingSharedImportFlow.value = SharedImportPayload(
+                id = shareSeq.incrementAndGet(),
+                uris = uris,
+            )
+            // Clear action so configuration changes do not re-trigger the same import.
+            intent?.action = null
+        }
+    }
+
+    private fun extractSharedImageUris(intent: Intent?): List<Uri> {
+        if (intent == null) return emptyList()
+        val action = intent.action ?: return emptyList()
+        if (action != Intent.ACTION_SEND && action != Intent.ACTION_SEND_MULTIPLE) {
+            return emptyList()
+        }
+        val collected = LinkedHashSet<Uri>()
+        if (action == Intent.ACTION_SEND) {
+            val single = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+            } else {
+                @Suppress("DEPRECATION")
+                intent.getParcelableExtra(Intent.EXTRA_STREAM)
+            }
+            if (single != null) collected.add(single)
+        } else {
+            val multiple = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
+            } else {
+                @Suppress("DEPRECATION")
+                intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM)
+            }
+            multiple?.forEach { if (it != null) collected.add(it) }
+        }
+        val clip = intent.clipData
+        if (clip != null) {
+            for (i in 0 until clip.itemCount) {
+                clip.getItemAt(i)?.uri?.let { collected.add(it) }
+            }
+        }
+        return collected
+            .filter { it.scheme.equals("content", ignoreCase = true) }
+            .take(SharedImageImporter.MAX_IMPORT_URIS)
     }
 
     companion object {
         const val EXTRA_OPEN_ARCHIVE_ID = "open_archive_id"
+        const val EXTRA_START_FLOATING_AND_FINISH = "start_floating_and_finish"
     }
 }
 
@@ -238,6 +341,8 @@ private fun ChatLensHomeScreen(
     store: SettingsStore,
     requestedArchiveIdFlow: StateFlow<String?>,
     onConsumeRequestedArchiveId: () -> Unit,
+    incomingSharedImportFlow: StateFlow<SharedImportPayload?>,
+    onConsumeIncomingSharedImport: () -> Unit,
     onSetWindowSecure: (Boolean) -> Unit,
 ) {
     val context = LocalContext.current
@@ -251,6 +356,20 @@ private fun ChatLensHomeScreen(
     val isFloatingRunning by FloatingAssistantService.isRunning.collectAsStateWithLifecycle()
     val archiveVersion by AnalysisArchiveStore.archiveVersion.collectAsStateWithLifecycle()
     val requestedArchiveId by requestedArchiveIdFlow.collectAsStateWithLifecycle()
+    val incomingSharedImport by incomingSharedImportFlow.collectAsStateWithLifecycle()
+
+    var importPhase by remember { mutableStateOf<ImportAnalyzePhase>(ImportAnalyzePhase.PreSend) }
+    var importSourceUris by remember { mutableStateOf<List<Uri>>(emptyList()) }
+    var importFrames by remember { mutableStateOf<List<CapturedFrame>>(emptyList()) }
+    var importSourceImageCount by remember { mutableIntStateOf(0) }
+    var importLongScreenshotCount by remember { mutableIntStateOf(0) }
+    var importDroppedTopCount by remember { mutableIntStateOf(0) }
+    var importSkippedCount by remember { mutableIntStateOf(0) }
+    var importExtraInstruction by remember { mutableStateOf("") }
+    var importLastArchiveId by remember { mutableStateOf<String?>(null) }
+    var importSession by remember { mutableStateOf<AnalysisSession?>(null) }
+    var importLoadJob by remember { mutableStateOf<Job?>(null) }
+    var importAnalyzeJob by remember { mutableStateOf<Job?>(null) }
 
     var currentScreen by remember { mutableStateOf(AppScreen.HOME) }
     var presetId by remember { mutableStateOf(initial.presetId) }
@@ -284,6 +403,7 @@ private fun ChatLensHomeScreen(
     var showApiKey by remember { mutableStateOf(false) }
 
     val shouldSecureWindow = currentScreen == AppScreen.ARCHIVE ||
+        currentScreen == AppScreen.IMPORT_ANALYZE ||
         (currentScreen == AppScreen.SETTINGS && showApiKey)
     DisposableEffect(shouldSecureWindow) {
         onSetWindowSecure(shouldSecureWindow)
@@ -329,11 +449,33 @@ private fun ChatLensHomeScreen(
     var downloadJob by remember { mutableStateOf<Job?>(null) }
     var activeDownloadToken by remember { mutableLongStateOf(0L) }
 
+    fun clearImportState() {
+        importLoadJob?.cancel()
+        importLoadJob = null
+        importAnalyzeJob?.cancel()
+        importAnalyzeJob = null
+        importSourceUris = emptyList()
+        importFrames = emptyList()
+        importSourceImageCount = 0
+        importLongScreenshotCount = 0
+        importDroppedTopCount = 0
+        importSkippedCount = 0
+        importExtraInstruction = ""
+        importLastArchiveId = null
+        importSession = null
+        importPhase = ImportAnalyzePhase.PreSend
+    }
+
     BackHandler(enabled = currentScreen != AppScreen.HOME) {
-        if (currentScreen == AppScreen.ARCHIVE && selectedArchiveRecord != null) {
-            selectedArchiveRecord = null
-        } else {
-            currentScreen = AppScreen.HOME
+        when {
+            currentScreen == AppScreen.ARCHIVE && selectedArchiveRecord != null -> {
+                selectedArchiveRecord = null
+            }
+            currentScreen == AppScreen.IMPORT_ANALYZE -> {
+                clearImportState()
+                currentScreen = AppScreen.HOME
+            }
+            else -> currentScreen = AppScreen.HOME
         }
     }
 
@@ -365,6 +507,195 @@ private fun ChatLensHomeScreen(
             selectedArchiveRecord = loaded
             currentScreen = AppScreen.ARCHIVE
             onConsumeRequestedArchiveId()
+        }
+    }
+
+    fun startImportFromUris(uris: List<Uri>, cropEnabled: Boolean = cropSensitiveBars) {
+        if (uris.isEmpty()) return
+        importLoadJob?.cancel()
+        importAnalyzeJob?.cancel()
+        importSourceUris = uris
+        importSession = null
+        importLastArchiveId = null
+        importPhase = ImportAnalyzePhase.LoadingImages
+        currentScreen = AppScreen.IMPORT_ANALYZE
+        val targetMaxFrames = maxFrames
+        val targetDetail = imageDetailMode
+        importLoadJob = scope.launch {
+            val imported = SharedImageImporter.importImageUris(
+                context = context,
+                uris = uris,
+                maxFrames = targetMaxFrames,
+                imageDetailMode = targetDetail,
+                cropSensitiveBars = cropEnabled,
+            )
+            importFrames = imported.frames
+            importSourceImageCount = imported.sourceImageCount
+            importLongScreenshotCount = imported.longScreenshotCount
+            importDroppedTopCount = imported.droppedTopSlicesCount
+            importSkippedCount = imported.skippedCount
+            importPhase = ImportAnalyzePhase.PreSend
+            if (imported.frames.isEmpty()) {
+                Toast.makeText(context, "未能读取所选图片，请重新选择聊天截图", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    LaunchedEffect(incomingSharedImport?.id) {
+        val payload = incomingSharedImport ?: return@LaunchedEffect
+        onConsumeIncomingSharedImport()
+        importExtraInstruction = ""
+        startImportFromUris(payload.uris, cropEnabled = cropSensitiveBars)
+    }
+
+    fun runImportAnalysis(
+        extraInstruction: String,
+        loadingLabel: String = "",
+        fromSettingsEdit: Boolean = false,
+        forceFresh: Boolean = false,
+    ) {
+        val framesToSend = importFrames
+        if (framesToSend.isEmpty()) {
+            Toast.makeText(context, "请先选择聊天截图", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val saved = persistSettings(preserveExistingKey = apiKeyDecryptFailed)
+        if (saved.baseUrl.isBlank() || saved.apiKey.isBlank() || saved.model.isBlank()) {
+            importPhase = ImportAnalyzePhase.Error("模型配置尚未完成（缺少地址、API Key 或模型名），点「去设置」填好后回来点「重试分析」即可。")
+            return
+        }
+        importAnalyzeJob?.cancel()
+        val providerName = ProviderPresets.byId(saved.presetId).shortName
+        val existingSession = if (forceFresh) null else importSession
+        val canContinue = existingSession != null && existingSession.canContinueWith(saved.imageDetailMode)
+
+        importAnalyzeJob = scope.launch {
+            try {
+                if (canContinue && existingSession != null) {
+                    val statusText = when {
+                        loadingLabel.isNotBlank() -> "正在延续对话按「$loadingLabel」重写…"
+                        fromSettingsEdit -> "正在按新设定续写回复…"
+                        else -> "正在延续对话重写回复…"
+                    }
+                    importPhase = ImportAnalyzePhase.Analyzing(statusText)
+                    val followUp = FollowUpRequest(
+                        instruction = extraInstruction,
+                        relationHint = ChatPresets.relationById(saved.relationId).promptDesc,
+                        goalHint = ChatPresets.goalById(saved.goalId).promptDesc,
+                        preferredStyles = ChatPresets.resolveStylePrompts(saved.selectedReplyStyleIds),
+                        repliesPerStyle = saved.repliesPerStyle,
+                        personaHint = saved.personaHint,
+                        fromSettingsEdit = fromSettingsEdit,
+                        loadingLabel = loadingLabel,
+                    )
+                    val startedAtMs = System.currentTimeMillis()
+                    val result = withContext(Dispatchers.IO) {
+                        aiClient.analyzeFollowUp(
+                            config = saved.toAiProviderConfig(),
+                            session = existingSession,
+                            followUp = followUp,
+                        )
+                    }
+                    val latencyMs = (System.currentTimeMillis() - startedAtMs).coerceAtLeast(1L)
+                    val outcome = result.getOrNull()
+                    if (saved.autoSaveArchive) {
+                        val savedRecord = withContext(Dispatchers.IO) {
+                            runCatching {
+                                archiveStore.saveRecord(
+                                    providerName = providerName,
+                                    model = saved.model.trim(),
+                                    captureModeId = AnalysisArchiveRecord.CAPTURE_MODE_SHARED,
+                                    imageDetailModeId = saved.imageDetailMode.id,
+                                    sentImagesCount = outcome?.sentImagesCount ?: existingSession.sentImagesCount(),
+                                    frames = framesToSend,
+                                    sentUserPrompt = "[多轮续聊 · 截图导入]\n${outcome?.sentPrompt ?: extraInstruction}",
+                                    extraInstruction = extraInstruction,
+                                    latencyMs = latencyMs,
+                                    succeeded = result.isSuccess,
+                                    errorMessage = result.exceptionOrNull()?.message.orEmpty(),
+                                    analysis = outcome?.result,
+                                )
+                            }.getOrNull()
+                        }
+                        if (savedRecord != null) {
+                            importLastArchiveId = savedRecord.id
+                            reloadArchives()
+                        }
+                    }
+                    result.fold(
+                        onSuccess = { followUpOutcome ->
+                            importSession = followUpOutcome.updatedSession
+                            verifiedVisionModels = store.markVisionModelVerified(saved.presetId, saved.model)
+                            importPhase = ImportAnalyzePhase.Result(followUpOutcome.result)
+                        },
+                        onFailure = { err ->
+                            importPhase = ImportAnalyzePhase.Error(err.message ?: "AI 续写失败，请检查网络或模型配置")
+                        },
+                    )
+                    return@launch
+                }
+
+                importSession = null
+                val request = AnalysisRequest(
+                    frames = framesToSend,
+                    userInstruction = extraInstruction,
+                    personaHint = saved.personaHint,
+                    relationHint = ChatPresets.relationById(saved.relationId).promptDesc,
+                    goalHint = ChatPresets.goalById(saved.goalId).promptDesc,
+                    preferredStyles = ChatPresets.resolveStylePrompts(saved.selectedReplyStyleIds),
+                    repliesPerStyle = saved.repliesPerStyle,
+                )
+                importPhase = ImportAnalyzePhase.Analyzing("正在发送 ${framesToSend.size} 屏截图给视觉模型…")
+                val sentPrompt = PromptBuilder.buildUserInstruction(request)
+                val startedAtMs = System.currentTimeMillis()
+                val result = withContext(Dispatchers.IO) {
+                    aiClient.analyze(
+                        config = saved.toAiProviderConfig(),
+                        request = request,
+                    )
+                }
+                val latencyMs = (System.currentTimeMillis() - startedAtMs).coerceAtLeast(1L)
+                if (saved.autoSaveArchive) {
+                    val savedRecord = withContext(Dispatchers.IO) {
+                        runCatching {
+                            archiveStore.saveRecord(
+                                providerName = providerName,
+                                model = saved.model.trim(),
+                                captureModeId = AnalysisArchiveRecord.CAPTURE_MODE_SHARED,
+                                imageDetailModeId = saved.imageDetailMode.id,
+                                sentImagesCount = framesToSend.size,
+                                frames = framesToSend,
+                                sentUserPrompt = sentPrompt,
+                                extraInstruction = extraInstruction,
+                                latencyMs = latencyMs,
+                                succeeded = result.isSuccess,
+                                errorMessage = result.exceptionOrNull()?.message.orEmpty(),
+                                analysis = result.getOrNull(),
+                            )
+                        }.getOrNull()
+                    }
+                    if (savedRecord != null) {
+                        importLastArchiveId = savedRecord.id
+                        reloadArchives()
+                    }
+                }
+                result.fold(
+                    onSuccess = { analysis ->
+                        importSession = AnalysisSession.createFromInitial(
+                            request = request,
+                            imageDetailMode = saved.imageDetailMode,
+                            result = analysis,
+                        )
+                        verifiedVisionModels = store.markVisionModelVerified(saved.presetId, saved.model)
+                        importPhase = ImportAnalyzePhase.Result(analysis)
+                    },
+                    onFailure = { err ->
+                        importPhase = ImportAnalyzePhase.Error(err.message ?: "AI 总结失败，请检查网络或模型配置")
+                    },
+                )
+            } catch (_: CancellationException) {
+                importPhase = ImportAnalyzePhase.PreSend
+            }
         }
     }
 
@@ -637,6 +968,74 @@ private fun ChatLensHomeScreen(
         ActivityResultContracts.RequestPermission(),
     ) { granted ->
         hasNotificationPermission = granted
+    }
+
+    val multiContentFallbackLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.GetMultipleContents(),
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            importExtraInstruction = ""
+            startImportFromUris(uris, cropEnabled = cropSensitiveBars)
+        }
+    }
+
+    val photoPickerLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.PickMultipleVisualMedia(SharedImageImporter.MAX_IMPORT_URIS),
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            importExtraInstruction = ""
+            startImportFromUris(uris, cropEnabled = cropSensitiveBars)
+        }
+    }
+
+    fun launchScreenshotPicker() {
+        val launched = runCatching {
+            photoPickerLauncher.launch(
+                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+            )
+        }.isSuccess
+        if (!launched) {
+            runCatching {
+                multiContentFallbackLauncher.launch("image/*")
+            }.onFailure {
+                Toast.makeText(context, "无法打开系统相册，请直接从相册或微信分享图片给屏语", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    fun requestAddQuickSettingsTile() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val statusBarManager = context.getSystemService(StatusBarManager::class.java)
+            if (statusBarManager != null) {
+                val component = ComponentName(context, ChatLensTileService::class.java)
+                val icon = Icon.createWithResource(context, R.drawable.ic_tile_chatlens)
+                val label = context.getString(R.string.tile_floating_label)
+                val requested = runCatching {
+                    statusBarManager.requestAddTileService(
+                        component,
+                        label,
+                        icon,
+                        context.mainExecutor,
+                    ) { resultCode ->
+                        val msg = when (resultCode) {
+                            StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ADDED ->
+                                "已添加到状态栏快捷开关，下拉即可秒开/秒关悬浮球"
+                            StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ALREADY_ADDED ->
+                                "已在状态栏快捷开关中，下拉即可秒开/秒关悬浮球"
+                            else ->
+                                "已取消，可随时在下拉状态栏 → 编辑开关中添加「屏语悬浮球」"
+                        }
+                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                    }
+                }.isSuccess
+                if (requested) return
+            }
+        }
+        Toast.makeText(
+            context,
+            "请下拉状态栏 → 点「编辑」快捷开关 → 拖入「屏语悬浮球」",
+            Toast.LENGTH_LONG,
+        ).show()
     }
 
     fun cancelConnectionTest() {
@@ -1050,6 +1449,105 @@ private fun ChatLensHomeScreen(
                 )
             }
 
+            AppScreen.IMPORT_ANALYZE -> {
+                ImportAnalyzeScreenContent(
+                    modifier = Modifier.padding(innerPadding),
+                    phase = importPhase,
+                    frames = importFrames,
+                    sourceImageCount = importSourceImageCount,
+                    longScreenshotCount = importLongScreenshotCount,
+                    droppedTopSlicesCount = importDroppedTopCount,
+                    skippedCount = importSkippedCount,
+                    cropSensitiveBars = cropSensitiveBars,
+                    relationId = relationId,
+                    goalId = goalId,
+                    selectedReplyStyleIds = selectedReplyStyleIds,
+                    repliesPerStyle = repliesPerStyle,
+                    personaHint = personaHint,
+                    extraInstruction = importExtraInstruction,
+                    lastArchiveRecordId = importLastArchiveId,
+                    onBack = {
+                        clearImportState()
+                        currentScreen = AppScreen.HOME
+                    },
+                    onPickImages = { launchScreenshotPicker() },
+                    onRemoveFrame = { removeIdx ->
+                        if (removeIdx in importFrames.indices) {
+                            importFrames = importFrames
+                                .filterIndexed { idx, _ -> idx != removeIdx }
+                                .mapIndexed { idx, frame -> frame.copy(index = idx + 1) }
+                            importSession = null
+                        }
+                    },
+                    onToggleCropSensitiveBars = { enabled ->
+                        cropSensitiveBars = enabled
+                        store.saveCropSensitiveBars(enabled)
+                        if (importSourceUris.isNotEmpty()) {
+                            startImportFromUris(importSourceUris, cropEnabled = enabled)
+                        } else if (enabled && importFrames.isNotEmpty()) {
+                            importFrames = importFrames.map { frame ->
+                                cropBase64JpegFrame(frame, imageDetailMode.jpegQuality)
+                            }
+                            importSession = null
+                        }
+                    },
+                    onRelationChange = { chosen ->
+                        relationId = chosen
+                        store.saveRelationId(chosen)
+                    },
+                    onGoalChange = { chosen ->
+                        goalId = chosen
+                        store.saveGoalId(chosen)
+                    },
+                    onOpenReplyStyleSheet = { showReplyStyleSheet = true },
+                    onOpenPersonaSheet = { showPersonaSheet = true },
+                    onExtraInstructionChange = { importExtraInstruction = it },
+                    onStartAnalyze = {
+                        runImportAnalysis(
+                            extraInstruction = importExtraInstruction.trim(),
+                            forceFresh = true,
+                        )
+                    },
+                    onCancelAnalyze = {
+                        importAnalyzeJob?.cancel()
+                        importAnalyzeJob = null
+                        importPhase = ImportAnalyzePhase.PreSend
+                    },
+                    onQuickRefine = { label, prompt ->
+                        runImportAnalysis(
+                            extraInstruction = prompt,
+                            loadingLabel = label,
+                            fromSettingsEdit = false,
+                        )
+                    },
+                    onCustomRefine = { instruction ->
+                        runImportAnalysis(
+                            extraInstruction = instruction,
+                            loadingLabel = "",
+                            fromSettingsEdit = false,
+                        )
+                    },
+                    onEditSettingsFromResult = {
+                        importPhase = ImportAnalyzePhase.PreSend
+                    },
+                    onOpenArchive = { targetId ->
+                        scope.launch {
+                            val loaded = withContext(Dispatchers.IO) { archiveStore.loadRecord(targetId) }
+                            reloadArchives()
+                            selectedArchiveRecord = loaded
+                            currentScreen = AppScreen.ARCHIVE
+                        }
+                    },
+                    onOpenSettings = {
+                        currentScreen = AppScreen.SETTINGS
+                    },
+                    onCopyText = { label, content, isSensitive ->
+                        copyTextToClipboard(context, label, content, isSensitive = isSensitive)
+                        Toast.makeText(context, "已复制$label", Toast.LENGTH_SHORT).show()
+                    },
+                )
+            }
+
             AppScreen.HOME -> {
                 val dark = isSystemInDarkTheme()
                 val activeGreen = if (dark) Color(0xFF34D399) else Color(0xFF18A974)
@@ -1133,9 +1631,21 @@ private fun ChatLensHomeScreen(
                             },
                         )
                     }
-                    if (captureMode == CaptureMode.AUTO_SCROLL && !hasAccessibilityEnabled) {
+                    if (hasAccessibilityEnabled) {
                         PermissionAlertRow(
-                            text = "自动长截图需开启无障碍（仅模拟滑动），点右侧去开启",
+                            text = "系统无障碍已开启（银行/支付转账可能风控），建议用手动滑屏或长截图分享并关闭",
+                            actionLabel = "去关闭",
+                            onClick = {
+                                runCatching {
+                                    context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                                }.onFailure {
+                                    Toast.makeText(context, "无法打开无障碍设置", Toast.LENGTH_SHORT).show()
+                                }
+                            },
+                        )
+                    } else if (captureMode == CaptureMode.AUTO_SCROLL) {
+                        PermissionAlertRow(
+                            text = "当前为自动长截图模式，需开启无障碍（可能触发转账风控）",
                             actionLabel = "去开启",
                             onClick = {
                                 runCatching {
@@ -1159,8 +1669,156 @@ private fun ChatLensHomeScreen(
                         borderColor = if (isFloatingRunning) activeGreen.copy(alpha = 0.55f) else colors.outline,
                         contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
                     ) {
+                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(3.dp),
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(7.dp),
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(8.dp)
+                                                .background(
+                                                    if (isFloatingRunning) activeGreen else colors.onSurfaceVariant.copy(alpha = 0.4f),
+                                                    CircleShape,
+                                                ),
+                                        )
+                                        Text(
+                                            text = if (isFloatingRunning) "悬浮球运行中" else "悬浮球已关闭",
+                                            style = MaterialTheme.typography.titleSmall,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = colors.onSurface,
+                                        )
+                                    }
+                                    Text(
+                                        text = if (isFloatingRunning) {
+                                            "切到聊天界面轻点「屏语」即可"
+                                        } else {
+                                            "平时关闭防风控，用时从状态栏下拉秒开"
+                                        },
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = colors.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+
+                                Spacer(modifier = Modifier.width(8.dp))
+
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    if (isFloatingRunning) {
+                                        Surface(
+                                            modifier = Modifier
+                                                .height(36.dp)
+                                                .clip(RoundedCornerShape(10.dp))
+                                                .clickable { startOrBringBubbleToFront("已重新置顶悬浮球") },
+                                            color = colors.surfaceVariant,
+                                            shape = RoundedCornerShape(10.dp),
+                                        ) {
+                                            Box(
+                                                modifier = Modifier.padding(horizontal = 11.dp),
+                                                contentAlignment = Alignment.Center,
+                                            ) {
+                                                Text(
+                                                    text = "置顶",
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    fontWeight = FontWeight.Medium,
+                                                    color = colors.onSurfaceVariant,
+                                                )
+                                            }
+                                        }
+                                        OutlinedButton(
+                                            onClick = {
+                                                context.stopService(Intent(context, FloatingAssistantService::class.java))
+                                                Toast.makeText(context, "已关闭悬浮球", Toast.LENGTH_SHORT).show()
+                                            },
+                                            shape = RoundedCornerShape(10.dp),
+                                            border = BorderStroke(1.dp, activeGreen.copy(alpha = 0.55f)),
+                                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
+                                            modifier = Modifier.height(36.dp),
+                                        ) {
+                                            Text(
+                                                text = "关闭",
+                                                style = MaterialTheme.typography.labelLarge,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = activeGreen,
+                                            )
+                                        }
+                                    } else {
+                                        Button(
+                                            onClick = {
+                                                startOrBringBubbleToFront("悬浮球已开启，切到聊天界面轻点「屏语」即可")
+                                            },
+                                            shape = RoundedCornerShape(10.dp),
+                                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
+                                            modifier = Modifier.height(36.dp),
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.PlayArrow,
+                                                contentDescription = null,
+                                                modifier = Modifier.size(16.dp),
+                                            )
+                                            Spacer(modifier = Modifier.width(3.dp))
+                                            Text(
+                                                text = "开启",
+                                                style = MaterialTheme.typography.labelLarge,
+                                                fontWeight = FontWeight.SemiBold,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                            HorizontalDivider(color = colors.outline.copy(alpha = 0.5f))
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable { requestAddQuickSettingsTile() }
+                                    .padding(vertical = 2.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = "下拉状态栏快捷开关（免进 App 秒开/秒关）",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = colors.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                        "一键添加 →"
+                                    } else {
+                                        "添加指引 →"
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = colors.primary,
+                                )
+                            }
+                        }
+                    }
+
+                    // 3b. Zero-Overlay Screenshot / Long Screenshot Import Entry
+                    FlatCard(contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp)) {
                         Row(
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable { launchScreenshotPicker() },
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
@@ -1170,102 +1828,47 @@ private fun ChatLensHomeScreen(
                             ) {
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(7.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(8.dp)
-                                            .background(
-                                                if (isFloatingRunning) activeGreen else colors.onSurfaceVariant.copy(alpha = 0.4f),
-                                                CircleShape,
-                                            ),
+                                    Icon(
+                                        imageVector = Icons.Rounded.Share,
+                                        contentDescription = null,
+                                        tint = colors.primary,
+                                        modifier = Modifier.size(16.dp),
                                     )
                                     Text(
-                                        text = if (isFloatingRunning) "悬浮球运行中" else "悬浮球已关闭",
+                                        text = "导入截图 / 长截图分析",
                                         style = MaterialTheme.typography.titleSmall,
                                         fontWeight = FontWeight.SemiBold,
                                         color = colors.onSurface,
                                     )
                                 }
                                 Text(
-                                    text = if (isFloatingRunning) {
-                                        "切到聊天界面轻点「屏语」即可"
-                                    } else {
-                                        "开启后可随时悬浮读屏与回复"
-                                    },
+                                    text = "免悬浮窗·免无障碍，微信截长图后可直接「分享 → 屏语」",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = colors.onSurfaceVariant,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
                             }
-
                             Spacer(modifier = Modifier.width(8.dp))
-
-                            Row(
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                verticalAlignment = Alignment.CenterVertically,
+                            OutlinedButton(
+                                onClick = { launchScreenshotPicker() },
+                                shape = RoundedCornerShape(10.dp),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                                modifier = Modifier.height(34.dp),
                             ) {
-                                if (isFloatingRunning) {
-                                    Surface(
-                                        modifier = Modifier
-                                            .height(36.dp)
-                                            .clip(RoundedCornerShape(10.dp))
-                                            .clickable { startOrBringBubbleToFront("已重新置顶悬浮球") },
-                                        color = colors.surfaceVariant,
-                                        shape = RoundedCornerShape(10.dp),
-                                    ) {
-                                        Box(
-                                            modifier = Modifier.padding(horizontal = 11.dp),
-                                            contentAlignment = Alignment.Center,
-                                        ) {
-                                            Text(
-                                                text = "置顶",
-                                                style = MaterialTheme.typography.labelMedium,
-                                                fontWeight = FontWeight.Medium,
-                                                color = colors.onSurfaceVariant,
-                                            )
-                                        }
-                                    }
-                                    OutlinedButton(
-                                        onClick = {
-                                            context.stopService(Intent(context, FloatingAssistantService::class.java))
-                                            Toast.makeText(context, "已关闭悬浮球", Toast.LENGTH_SHORT).show()
-                                        },
-                                        shape = RoundedCornerShape(10.dp),
-                                        border = BorderStroke(1.dp, activeGreen.copy(alpha = 0.55f)),
-                                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
-                                        modifier = Modifier.height(36.dp),
-                                    ) {
-                                        Text(
-                                            text = "关闭",
-                                            style = MaterialTheme.typography.labelLarge,
-                                            fontWeight = FontWeight.SemiBold,
-                                            color = activeGreen,
-                                        )
-                                    }
-                                } else {
-                                    Button(
-                                        onClick = {
-                                            startOrBringBubbleToFront("悬浮球已开启，切到聊天界面轻点「屏语」即可")
-                                        },
-                                        shape = RoundedCornerShape(10.dp),
-                                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
-                                        modifier = Modifier.height(36.dp),
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Rounded.PlayArrow,
-                                            contentDescription = null,
-                                            modifier = Modifier.size(16.dp),
-                                        )
-                                        Spacer(modifier = Modifier.width(3.dp))
-                                        Text(
-                                            text = "开启",
-                                            style = MaterialTheme.typography.labelLarge,
-                                            fontWeight = FontWeight.SemiBold,
-                                        )
-                                    }
-                                }
+                                Icon(
+                                    imageVector = Icons.Rounded.Add,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(15.dp),
+                                )
+                                Spacer(modifier = Modifier.width(2.dp))
+                                Text(
+                                    text = "选图",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
                             }
                         }
                     }
@@ -1802,7 +2405,7 @@ private fun CompactBannerRow(
 }
 
 @Composable
-private fun CompactDropdownField(
+internal fun CompactDropdownField(
     caption: String,
     selectedId: String,
     defaultId: String,
@@ -1967,7 +2570,7 @@ private fun PreferenceSummaryRow(
 }
 
 @Composable
-private fun QuickTogglePill(
+internal fun QuickTogglePill(
     label: String,
     highlighted: Boolean,
     onClick: () -> Unit,

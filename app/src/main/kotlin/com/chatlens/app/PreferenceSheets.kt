@@ -333,22 +333,22 @@ internal fun CapturePrefsSheetContent(
             ) {
                 OptionPill(
                     modifier = Modifier.weight(1f),
+                    label = "手动滑动（推荐）",
+                    selected = captureMode == CaptureMode.MANUAL,
+                    onClick = { onCaptureModeChange(CaptureMode.MANUAL) },
+                )
+                OptionPill(
+                    modifier = Modifier.weight(1f),
                     label = "自动长截图",
                     selected = captureMode == CaptureMode.AUTO_SCROLL,
                     onClick = { onCaptureModeChange(CaptureMode.AUTO_SCROLL) },
                 )
-                OptionPill(
-                    modifier = Modifier.weight(1f),
-                    label = "手动滑动",
-                    selected = captureMode == CaptureMode.MANUAL,
-                    onClick = { onCaptureModeChange(CaptureMode.MANUAL) },
-                )
             }
             Text(
                 text = if (captureMode == CaptureMode.AUTO_SCROLL) {
-                    "开启无障碍后自动模拟滑屏截图，翻到底/顶或满屏自动停止"
+                    "需开启无障碍自动模拟滑屏（部分银行/支付 App 转账可能触发风控）"
                 } else {
-                    "自己上下滑动聊天，停顿约 0.4 秒自动去重抓帧"
+                    "免无障碍、防银行/支付风控，自己上下滑屏停顿约 0.4 秒自动去重抓帧"
                 },
                 style = MaterialTheme.typography.bodySmall,
                 color = colors.onSurfaceVariant,

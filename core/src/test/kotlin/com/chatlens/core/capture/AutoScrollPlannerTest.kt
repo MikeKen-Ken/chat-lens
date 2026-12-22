@@ -137,11 +137,11 @@ class AutoScrollPlannerTest {
     }
 
     @Test
-    fun captureModeByIdFallsBackToAutoScroll() {
+    fun captureModeByIdFallsBackToManual() {
         assertEquals(CaptureMode.AUTO_SCROLL, CaptureMode.byId("auto"))
         assertEquals(CaptureMode.MANUAL, CaptureMode.byId("manual"))
-        assertEquals(CaptureMode.AUTO_SCROLL, CaptureMode.byId("unknown"))
-        assertEquals(CaptureMode.AUTO_SCROLL, CaptureMode.byId(null))
+        assertEquals(CaptureMode.MANUAL, CaptureMode.byId("unknown"))
+        assertEquals(CaptureMode.MANUAL, CaptureMode.byId(null))
     }
 
     @Test

@@ -548,6 +548,75 @@ private fun ChatLensHomeScreen(
         startImportFromUris(payload.uris, cropEnabled = cropSensitiveBars)
     }
 
+    fun buildTargetSignature(pId: String, url: String, key: String): String =
+        "$pId|${url.trim().trimEnd('/')}|${key.trim().hashCode()}"
+
+    // Track already-synced target signature so opening app with cached models won't spam requests,
+    // while pasting/typing a new API Key or Base URL immediately auto-fetches the model list.
+    var lastSyncedSignature by remember {
+        mutableStateOf(
+            if (initialProfile.cachedModels.isNotEmpty() && initial.apiKey.isNotBlank()) {
+                buildTargetSignature(initial.presetId, initial.baseUrl, initial.apiKey)
+            } else {
+                ""
+            },
+        )
+    }
+
+    var hasOverlayPermission by remember { mutableStateOf(Settings.canDrawOverlays(context)) }
+    var hasAccessibilityEnabled by remember {
+        mutableStateOf(ChatLensAccessibilityService.isEnabledInSettings(context))
+    }
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    fun currentSettings(): AppSettings = AppSettings(
+        presetId = presetId,
+        baseUrl = baseUrl,
+        apiKey = apiKey,
+        apiKeyDecryptFailed = apiKeyDecryptFailed,
+        model = model,
+        relationId = relationId,
+        goalId = goalId,
+        personaHint = personaHint,
+        selectedReplyStyleIds = selectedReplyStyleIds,
+        repliesPerStyle = repliesPerStyle,
+        maxFrames = maxFrames,
+        imageDetailMode = imageDetailMode,
+        autoSaveArchive = autoSaveArchive,
+        captureMode = captureMode,
+        autoScrollDirection = autoScrollDirection,
+        timeoutSeconds = timeoutSeconds,
+        cropSensitiveBars = cropSensitiveBars,
+    )
+
+    fun persistSettings(
+        clearApiKeyExplicitly: Boolean = false,
+        preserveExistingKey: Boolean = apiKeyDecryptFailed,
+        showErrorToast: Boolean = false,
+    ): AppSettings {
+        val current = currentSettings()
+        when (val saveResult = store.save(
+            settings = current,
+            clearApiKeyExplicitly = clearApiKeyExplicitly,
+            preserveExistingKey = preserveExistingKey,
+        )) {
+            SettingsSaveResult.Saved -> {
+                if (clearApiKeyExplicitly || current.apiKey.trim().isNotEmpty()) {
+                    apiKeyDecryptFailed = false
+                }
+                keySaveError = null
+            }
+            is SettingsSaveResult.EncryptFailed -> {
+                keySaveError = saveResult.message
+                if (showErrorToast) {
+                    Toast.makeText(context, saveResult.message, Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+        configuredProviders = store.configuredProviderIds()
+        return current
+    }
+
     fun runImportAnalysis(
         extraInstruction: String,
         loadingLabel: String = "",
@@ -697,75 +766,6 @@ private fun ChatLensHomeScreen(
                 importPhase = ImportAnalyzePhase.PreSend
             }
         }
-    }
-
-    fun buildTargetSignature(pId: String, url: String, key: String): String =
-        "$pId|${url.trim().trimEnd('/')}|${key.trim().hashCode()}"
-
-    // Track already-synced target signature so opening app with cached models won't spam requests,
-    // while pasting/typing a new API Key or Base URL immediately auto-fetches the model list.
-    var lastSyncedSignature by remember {
-        mutableStateOf(
-            if (initialProfile.cachedModels.isNotEmpty() && initial.apiKey.isNotBlank()) {
-                buildTargetSignature(initial.presetId, initial.baseUrl, initial.apiKey)
-            } else {
-                ""
-            },
-        )
-    }
-
-    var hasOverlayPermission by remember { mutableStateOf(Settings.canDrawOverlays(context)) }
-    var hasAccessibilityEnabled by remember {
-        mutableStateOf(ChatLensAccessibilityService.isEnabledInSettings(context))
-    }
-    val lifecycleOwner = LocalLifecycleOwner.current
-
-    fun currentSettings(): AppSettings = AppSettings(
-        presetId = presetId,
-        baseUrl = baseUrl,
-        apiKey = apiKey,
-        apiKeyDecryptFailed = apiKeyDecryptFailed,
-        model = model,
-        relationId = relationId,
-        goalId = goalId,
-        personaHint = personaHint,
-        selectedReplyStyleIds = selectedReplyStyleIds,
-        repliesPerStyle = repliesPerStyle,
-        maxFrames = maxFrames,
-        imageDetailMode = imageDetailMode,
-        autoSaveArchive = autoSaveArchive,
-        captureMode = captureMode,
-        autoScrollDirection = autoScrollDirection,
-        timeoutSeconds = timeoutSeconds,
-        cropSensitiveBars = cropSensitiveBars,
-    )
-
-    fun persistSettings(
-        clearApiKeyExplicitly: Boolean = false,
-        preserveExistingKey: Boolean = apiKeyDecryptFailed,
-        showErrorToast: Boolean = false,
-    ): AppSettings {
-        val current = currentSettings()
-        when (val saveResult = store.save(
-            settings = current,
-            clearApiKeyExplicitly = clearApiKeyExplicitly,
-            preserveExistingKey = preserveExistingKey,
-        )) {
-            SettingsSaveResult.Saved -> {
-                if (clearApiKeyExplicitly || current.apiKey.trim().isNotEmpty()) {
-                    apiKeyDecryptFailed = false
-                }
-                keySaveError = null
-            }
-            is SettingsSaveResult.EncryptFailed -> {
-                keySaveError = saveResult.message
-                if (showErrorToast) {
-                    Toast.makeText(context, saveResult.message, Toast.LENGTH_LONG).show()
-                }
-            }
-        }
-        configuredProviders = store.configuredProviderIds()
-        return current
     }
 
     fun triggerAppUpdateCheck(manual: Boolean) {

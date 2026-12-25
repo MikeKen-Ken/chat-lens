@@ -84,7 +84,10 @@ import kotlinx.coroutines.withContext
 internal sealed interface ImportAnalyzePhase {
     data object LoadingImages : ImportAnalyzePhase
     data object PreSend : ImportAnalyzePhase
-    data class Analyzing(val statusText: String) : ImportAnalyzePhase
+    data class Analyzing(
+        val statusText: String,
+        val partial: ChatAnalysisResult? = null,
+    ) : ImportAnalyzePhase
     data class Result(val analysis: ChatAnalysisResult) : ImportAnalyzePhase
     data class Error(val message: String) : ImportAnalyzePhase
 }
@@ -295,6 +298,43 @@ internal fun ImportAnalyzeScreenContent(
                             }
                         }
                     }
+                    val partial = phase.partial
+                    if (partial != null && (partial.summary.isNotBlank() || partial.replies.isNotEmpty())) {
+                        if (partial.summary.isNotBlank()) {
+                            FlatCard(contentPadding = PaddingValues(12.dp)) {
+                                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Text(
+                                        text = "对话脉络（生成中…）",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = colors.primary,
+                                    )
+                                    Text(
+                                        text = partial.summary,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = colors.onSurface,
+                                    )
+                                }
+                            }
+                        }
+                        for (reply in partial.replies) {
+                            FlatCard(contentPadding = PaddingValues(12.dp)) {
+                                Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                    Text(
+                                        text = reply.style.ifBlank { "候选回复" },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = colors.primary,
+                                    )
+                                    Text(
+                                        text = reply.text,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = colors.onSurface,
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
 
                 is ImportAnalyzePhase.Error -> {
@@ -453,6 +493,25 @@ internal fun ImportAnalyzeScreenContent(
                             }
                         }
 
+                        val blankFrameNumbers = frames.mapIndexedNotNull { idx, item ->
+                            if (item.uid in state.lowEntropyFrameUids) idx + 1 else null
+                        }
+                        if (blankFrameNumbers.isNotEmpty()) {
+                            Surface(
+                                color = warnColor.copy(alpha = 0.14f),
+                                border = BorderStroke(1.dp, warnColor.copy(alpha = 0.45f)),
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text(
+                                    text = "⚠ 检测到第 ${blankFrameNumbers.joinToString("、")} 屏疑似黑屏/纯色空白（可能受隐私防截屏保护），建议删除后再分析以节省费用。",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = warnColor,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                )
+                            }
+                        }
+
                         // Thumbnail strip with stable uid keys
                         FlatCard(contentPadding = PaddingValues(12.dp)) {
                             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -467,6 +526,7 @@ internal fun ImportAnalyzeScreenContent(
                                         ImportFrameThumbnailCard(
                                             displayIndex = idx,
                                             item = item,
+                                            isLikelyBlank = item.uid in state.lowEntropyFrameUids,
                                             cache = thumbCache,
                                             onClick = { previewUid = item.uid },
                                             onRemove = { onRemoveFrame(item.uid) },
@@ -1051,6 +1111,7 @@ private fun CollapsibleResultSection(
 private fun ImportFrameThumbnailCard(
     displayIndex: Int,
     item: ImportFrameItem,
+    isLikelyBlank: Boolean,
     cache: LruCache<Long, ImageBitmap>,
     onClick: () -> Unit,
     onRemove: () -> Unit,
@@ -1108,9 +1169,12 @@ private fun ImportFrameThumbnailCard(
                     }
                 }
                 Text(
-                    text = "第 ${displayIndex + 1} 屏",
+                    text = if (isLikelyBlank) "第 ${displayIndex + 1} 屏 · 疑空" else "第 ${displayIndex + 1} 屏",
                     style = MaterialTheme.typography.labelSmall,
-                    color = colors.onSurfaceVariant,
+                    color = if (isLikelyBlank) Color(0xFFD97706) else colors.onSurfaceVariant,
+                    fontWeight = if (isLikelyBlank) FontWeight.SemiBold else FontWeight.Normal,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
         }

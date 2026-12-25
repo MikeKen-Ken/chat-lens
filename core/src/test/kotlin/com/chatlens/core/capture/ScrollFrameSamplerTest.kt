@@ -1,6 +1,7 @@
 package com.chatlens.core.capture
 
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import kotlin.random.Random
@@ -248,5 +249,17 @@ class ScrollFrameSamplerTest {
             SampleDecision.Capture(CaptureReason.SETTLED_AFTER_SCROLL, 2),
             sampler.onProbe(mediumScroll, 1500L),
         )
+    }
+
+    @Test
+    fun lumaStatsDetectsBlackAndFlatBlankFramesWithoutFalsePositivesOnChatPattern() {
+        val black = FrameFingerprint(24, 40, ByteArray(24 * 40) { 0 })
+        assertTrue(black.computeLumaStats().isLikelyBlankOrSecure)
+
+        val flatWhite = FrameFingerprint(24, 40, ByteArray(24 * 40) { 250.toByte() })
+        assertTrue(flatWhite.computeLumaStats().isLikelyBlankOrSecure)
+
+        val chat = patternedFrame(42)
+        assertFalse(chat.computeLumaStats().isLikelyBlankOrSecure)
     }
 }

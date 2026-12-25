@@ -200,3 +200,26 @@ fun cropBase64JpegFrame(
         }
     }
 }
+
+/**
+ * Lightweight local pre-check for black (`FLAG_SECURE`), pure-white, or blank frames.
+ * Decodes a downsampled thumbnail and checks grayscale variance via [FrameFingerprint.computeLumaStats].
+ */
+fun isCapturedFrameLikelyBlank(frame: CapturedFrame): Boolean {
+    if (frame.jpegBase64.isBlank()) return true
+    val bytes = runCatching { Base64.decode(frame.jpegBase64, Base64.DEFAULT) }.getOrNull() ?: return false
+    val opts = BitmapFactory.Options().apply {
+        inSampleSize = 8
+        inPreferredConfig = Bitmap.Config.RGB_565
+    }
+    val bmp = runCatching { BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts) }.getOrNull() ?: return false
+    return try {
+        bmp.toChatFingerprint(topRatio = 0.05f, bottomRatio = 0.95f, leftRatio = 0.02f, rightRatio = 0.98f)
+            .computeLumaStats()
+            .isLikelyBlankOrSecure
+    } finally {
+        if (!bmp.isRecycled) {
+            bmp.recycle()
+        }
+    }
+}

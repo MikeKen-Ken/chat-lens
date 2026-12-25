@@ -686,3 +686,9 @@ data class FollowUpOutcome(
     val sentPrompt: String,
     val sentImagesCount: Int,
 )
+
+sealed interface StreamAnalysisEvent {
+    data class Status(val text: String) : StreamAnalysisEvent
+    data class Partial(val partialResult: ChatAnalysisResult) : StreamAnalysisEvent
+    data class Completed(val result: ChatAnalysisResult) : StreamAnalysisEvent
+}

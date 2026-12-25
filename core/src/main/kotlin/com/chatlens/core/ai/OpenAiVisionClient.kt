@@ -2,6 +2,11 @@ package com.chatlens.core.ai
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
@@ -77,6 +82,175 @@ class OpenAiVisionClient internal constructor(
         } catch (t: Throwable) {
             Result.failure(t)
         }
+    }
+
+    /**
+     * Streaming vision analysis using OpenAI-compatible Server-Sent Events (`stream: true`).
+     * Emits [StreamAnalysisEvent.Status] while thinking, [StreamAnalysisEvent.Partial] as
+     * summary/replies close, and a final [StreamAnalysisEvent.Completed]. Falls back cleanly
+     * when a provider returns a non-SSE JSON body or rejects `stream`.
+     */
+    fun analyzeStream(
+        config: AiProviderConfig,
+        request: AnalysisRequest,
+    ): Flow<StreamAnalysisEvent> = flow {
+        validateConfig(config)?.let { throw it }
+        if (request.frames.isEmpty()) {
+            throw IllegalArgumentException("尚未采集到任何聊天画面。")
+        }
+        validateImagePayloadSize(request.frames)?.let { throw it }
+
+        val initialIncludeTemp = supportsCustomTemperature(config.model)
+        val streamResult = try {
+            executeStreamOnce(config, request, includeTemperature = initialIncludeTemp) { ev -> emit(ev) }
+        } catch (apiErr: HttpApiException) {
+            if (initialIncludeTemp && apiErr.unsupportedTemperature) {
+                executeStreamOnce(config, request, includeTemperature = false) { ev -> emit(ev) }
+            } else if (apiErr.code == 400 || apiErr.code == 422 || apiErr.code == 501) {
+                val msg = apiErr.message.orEmpty().lowercase()
+                if (msg.contains("stream")) {
+                    emit(StreamAnalysisEvent.Status("服务不支持流式，已切换普通模式…"))
+                    val fallback = analyze(config, request).getOrThrow()
+                    emit(StreamAnalysisEvent.Completed(fallback))
+                    return@flow
+                }
+                throw apiErr
+            } else {
+                throw apiErr
+            }
+        }
+        emit(StreamAnalysisEvent.Completed(streamResult))
+    }.flowOn(Dispatchers.IO)
+
+    private suspend fun executeStreamOnce(
+        config: AiProviderConfig,
+        request: AnalysisRequest,
+        includeTemperature: Boolean,
+        emitEvent: suspend (StreamAnalysisEvent) -> Unit,
+    ): ChatAnalysisResult {
+        val rwTimeout = config.timeoutSeconds.coerceIn(15L, 300L)
+        val callTimeout = (rwTimeout + 30L).coerceIn(30L, 300L)
+        val httpClient = buildClient(timeoutSeconds = rwTimeout, callTimeoutSeconds = callTimeout)
+        val secret = config.apiKey.trim()
+        val body = buildStreamingRequestBody(
+            model = config.model,
+            request = request,
+            imageDetailMode = config.imageDetailMode,
+            includeTemperature = includeTemperature,
+            stream = true,
+        )
+        val httpReq = buildHttpRequest(config, body).newBuilder()
+            .header("Accept", "text/event-stream, application/json")
+            .build()
+        val call = httpClient.newCall(httpReq)
+        val response = awaitResponseCancellable(call, secret)
+        return response.use { res ->
+            if (!res.isSuccessful) {
+                val boundedErrorBody = res.body?.let { resBody ->
+                    runCatching { readBoundedUtf8(resBody, MAX_ERROR_BODY_BYTES, failOnExceed = false) }
+                        .getOrDefault("")
+                }.orEmpty()
+                val extracted = extractErrorMessage(boundedErrorBody)
+                    ?: boundedErrorBody.ifBlank { res.message }
+                val safeSnippet = sanitizeErrorText(extracted, secret = secret, maxLen = MAX_ERROR_MESSAGE_LENGTH)
+                val unsupportedTemp = isUnsupportedTemperatureError(res.code, boundedErrorBody, extracted)
+                val err = formatHttpError(res.code, boundedErrorBody, res.message, forModelsEndpoint = false, secretToRedact = secret)
+                throw HttpApiException(res.code, safeSnippet, err, unsupportedTemp)
+            }
+            val resBody = res.body ?: throw IOException("AI 响应为空。")
+            val contentType = res.header("Content-Type").orEmpty().lowercase()
+            if (!contentType.contains("text/event-stream")) {
+                val bodyText = readBoundedUtf8(resBody, MAX_CHAT_RESPONSE_BYTES, failOnExceed = true)
+                return@use ResponseParser.parse(extractAssistantContent(bodyText))
+            }
+
+            val accumulated = StringBuilder()
+            var emittedThinking = false
+            var lastPartialHash = 0
+            var lastEmitNs = 0L
+            val source = resBody.source()
+            while (true) {
+                currentCoroutineContext().ensureActive()
+                val line = source.readUtf8Line() ?: break
+                val trimmed = line.trim()
+                if (trimmed.isEmpty() || trimmed.startsWith(":")) continue
+                if (!trimmed.startsWith("data:")) continue
+                val data = trimmed.removePrefix("data:").trim()
+                if (data == "[DONE]") break
+
+                val root = runCatching { json.parseToJsonElement(data) as? JsonObject }.getOrNull() ?: continue
+                val choices = root["choices"] as? JsonArray ?: continue
+                val first = choices.firstOrNull() as? JsonObject ?: continue
+                val delta = (first["delta"] as? JsonObject) ?: (first["message"] as? JsonObject) ?: continue
+
+                val reasoningPiece = (delta["reasoning_content"] as? JsonPrimitive)?.contentOrNull
+                if (!reasoningPiece.isNullOrEmpty() && !emittedThinking && accumulated.isEmpty()) {
+                    emittedThinking = true
+                    emitEvent(StreamAnalysisEvent.Status("AI 正在思考对话脉络…"))
+                }
+                val contentElem = delta["content"]
+                val textPiece = when (contentElem) {
+                    is JsonPrimitive -> contentElem.contentOrNull.orEmpty()
+                    is JsonArray -> contentElem.mapNotNull { item ->
+                        ((item as? JsonObject)?.get("text") as? JsonPrimitive)?.contentOrNull
+                    }.joinToString("")
+                    else -> ""
+                }
+                if (textPiece.isEmpty()) continue
+                if (accumulated.length + textPiece.length > MAX_CHAT_RESPONSE_BYTES) {
+                    throw IOException("流式响应体积超过安全上限，已中止读取。")
+                }
+                accumulated.append(textPiece)
+
+                if (!emittedThinking && accumulated.contains("<think", ignoreCase = true) && !accumulated.contains("</think>", ignoreCase = true)) {
+                    emittedThinking = true
+                    emitEvent(StreamAnalysisEvent.Status("AI 正在思考对话脉络…"))
+                    continue
+                }
+
+                val nowNs = System.nanoTime()
+                if (nowNs - lastEmitNs >= 180_000_000L || textPiece.contains('}')) {
+                    val partial = ResponseParser.parsePartialStream(accumulated.toString())
+                    if (partial.summary.isNotEmpty() || partial.replies.isNotEmpty()) {
+                        val sig = partial.summary.hashCode() * 31 + partial.replies.size
+                        if (sig != lastPartialHash) {
+                            lastPartialHash = sig
+                            lastEmitNs = nowNs
+                            emitEvent(StreamAnalysisEvent.Partial(partial))
+                        }
+                    }
+                }
+            }
+            val fullText = accumulated.toString()
+            if (fullText.isBlank()) {
+                throw IOException("AI 流式响应未包含有效文本。")
+            }
+            ResponseParser.parse(fullText)
+        }
+    }
+
+    private suspend fun awaitResponseCancellable(
+        call: Call,
+        apiKey: String,
+    ): Response = suspendCancellableCoroutine { cont ->
+        cont.invokeOnCancellation { call.cancel() }
+        call.enqueue(
+            object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (cont.isActive) {
+                        cont.resumeWithException(IOException(formatNetworkError(e, apiKey)))
+                    }
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    if (cont.isActive) {
+                        cont.resume(response)
+                    } else {
+                        response.close()
+                    }
+                }
+            },
+        )
     }
 
     suspend fun analyzeFollowUp(
@@ -358,6 +532,7 @@ class OpenAiVisionClient internal constructor(
         request: AnalysisRequest,
         imageDetailMode: ImageDetailMode = ImageDetailMode.STANDARD,
         includeTemperature: Boolean = supportsCustomTemperature(model),
+        stream: Boolean = false,
     ): RequestBody = buildStreamingChatBody(
         model = model,
         includeTemperature = includeTemperature,
@@ -368,6 +543,7 @@ class OpenAiVisionClient internal constructor(
         initialAssistantRawText = null,
         cachedMultiTurns = emptyList(),
         followUpUserPrompt = null,
+        stream = stream,
     )
 
     internal fun buildStreamingFollowUpRequestBody(
@@ -386,6 +562,7 @@ class OpenAiVisionClient internal constructor(
         initialAssistantRawText = session.initialResult.rawText,
         cachedMultiTurns = session.cachedMultiTurns,
         followUpUserPrompt = followUpUserPrompt,
+        stream = false,
     )
 
     private fun buildStreamingChatBody(
@@ -398,6 +575,7 @@ class OpenAiVisionClient internal constructor(
         initialAssistantRawText: String?,
         cachedMultiTurns: List<ConversationTurn>,
         followUpUserPrompt: String?,
+        stream: Boolean = false,
     ): RequestBody {
         val trimmedModel = model.trim()
         val staticContext = PromptBuilder.buildStaticContextText(initialRequest)
@@ -409,6 +587,9 @@ class OpenAiVisionClient internal constructor(
             override fun writeTo(sink: BufferedSink) {
                 sink.writeUtf8("{\"model\":")
                 sink.writeJsonString(trimmedModel)
+                if (stream) {
+                    sink.writeUtf8(",\"stream\":true")
+                }
                 if (includeTemperature) {
                     sink.writeUtf8(",\"temperature\":")
                     sink.writeUtf8(JsonPrimitive(temperature).toString())

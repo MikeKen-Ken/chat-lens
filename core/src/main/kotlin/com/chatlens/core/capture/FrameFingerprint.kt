@@ -2,6 +2,13 @@ package com.chatlens.core.capture
 
 import kotlin.math.abs
 import kotlin.math.ceil
+import kotlin.math.sqrt
+
+data class LumaStats(
+    val mean: Float,
+    val stdDev: Float,
+    val isLikelyBlankOrSecure: Boolean,
+)
 
 data class ShiftMatch(
     val shiftRows: Int,
@@ -29,6 +36,35 @@ data class FrameFingerprint(
         require(luma.size == width * height) {
             "Expected ${width * height} luma samples, got ${luma.size}."
         }
+    }
+
+    /**
+     * Fast (<0.1ms) statistical check for black (`FLAG_SECURE`), pure-white, or blank frames
+     * using only the grayscale luma grid — zero OCR or extra dependencies.
+     */
+    fun computeLumaStats(
+        darkMeanThreshold: Float = 12f,
+        flatStdDevThreshold: Float = 3.5f,
+    ): LumaStats {
+        val n = luma.size
+        if (n == 0) return LumaStats(0f, 0f, isLikelyBlankOrSecure = true)
+        var sum = 0.0
+        for (i in 0 until n) {
+            sum += (luma[i].toInt() and 0xFF)
+        }
+        val mean = sum / n
+        var varSum = 0.0
+        for (i in 0 until n) {
+            val d = (luma[i].toInt() and 0xFF) - mean
+            varSum += d * d
+        }
+        val stdDev = sqrt(varSum / n).toFloat()
+        val meanF = mean.toFloat()
+        return LumaStats(
+            mean = meanF,
+            stdDev = stdDev,
+            isLikelyBlankOrSecure = meanF < darkMeanThreshold || stdDev < flatStdDevThreshold,
+        )
     }
 
     /**

@@ -1424,4 +1424,65 @@ class AiClientAndParserTest {
             server.shutdown()
         }
     }
+
+    @Test
+    fun parsesPartialStreamAndExecutesAnalyzeStreamWithReasoningAndFallback() = runTest {
+        val partial1 = ResponseParser.parsePartialStream("""{"summary":"对方问周末安排","replies":[{"style":"自然","intent":"确认","text":"周六有空"}""")
+        assertEquals("对方问周末安排", partial1.summary)
+        assertEquals(1, partial1.replies.size)
+        assertEquals("周六有空", partial1.replies.first().text)
+
+        val partialThinking = ResponseParser.parsePartialStream("""<think>先想一想{"summary":"草稿"}""")
+        assertEquals("", partialThinking.summary)
+        assertTrue(partialThinking.replies.isEmpty())
+
+        val server = MockWebServer()
+        val sseBody = buildString {
+            append("data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"思考中\"}}]}\n\n")
+            append("data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"summary\\\":\\\"问晚饭\\\",\\\"replies\\\":[\"}}]}\n\n")
+            append("data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"style\\\":\\\"轻松\\\",\\\"intent\\\":\\\"提议\\\",\\\"text\\\":\\\"去吃面吧\\\"}\"}}]}\n\n")
+            append("data: {\"choices\":[{\"delta\":{\"content\":\"]}\"}}]}\n\n")
+            append("data: [DONE]\n\n")
+        }
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "text/event-stream; charset=utf-8")
+                .setBody(sseBody),
+        )
+        // Non-SSE JSON fallback
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "application/json")
+                .setBody("""{"choices":[{"message":{"content":"{\"summary\":\"非流式\",\"replies\":[{\"style\":\"自然\",\"intent\":\"ok\",\"text\":\"好的\"}]}"}}]}"""),
+        )
+        server.start()
+        try {
+            val client = OpenAiVisionClient()
+            val config = AiProviderConfig(
+                baseUrl = server.url("/v1").toString(),
+                apiKey = "sk-test-key",
+                model = "mock-model",
+                allowCleartextHttp = true,
+            )
+            val req = AnalysisRequest(frames = listOf(CapturedFrame(1, 0L, "AAA=", 100, 100)))
+            val events = mutableListOf<StreamAnalysisEvent>()
+            client.analyzeStream(config, req).collect { events.add(it) }
+
+            assertTrue(events.any { it is StreamAnalysisEvent.Status && it.text.contains("思考") })
+            assertTrue(events.any { it is StreamAnalysisEvent.Partial && it.partialResult.summary == "问晚饭" })
+            val completed = events.last() as StreamAnalysisEvent.Completed
+            assertEquals("问晚饭", completed.result.summary)
+            assertEquals("去吃面吧", completed.result.replies.first().text)
+
+            val fallbackEvents = mutableListOf<StreamAnalysisEvent>()
+            client.analyzeStream(config, req).collect { fallbackEvents.add(it) }
+            val fallbackDone = fallbackEvents.last() as StreamAnalysisEvent.Completed
+            assertEquals("非流式", fallbackDone.result.summary)
+            assertEquals("好的", fallbackDone.result.replies.first().text)
+        } finally {
+            server.shutdown()
+        }
+    }
 }

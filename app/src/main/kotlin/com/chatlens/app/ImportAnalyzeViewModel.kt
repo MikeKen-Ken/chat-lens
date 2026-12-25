@@ -8,17 +8,20 @@ import android.provider.MediaStore
 import androidx.lifecycle.ViewModel
 import com.chatlens.app.capture.SharedImageImporter
 import com.chatlens.app.capture.cropBase64JpegFrame
+import com.chatlens.app.capture.isCapturedFrameLikelyBlank
 import com.chatlens.app.storage.AnalysisArchiveStore
 import com.chatlens.app.storage.AppSettings
 import com.chatlens.app.storage.SettingsStore
 import com.chatlens.core.ai.AnalysisRequest
 import com.chatlens.core.ai.AnalysisSession
 import com.chatlens.core.ai.CapturedFrame
+import com.chatlens.core.ai.ChatAnalysisResult
 import com.chatlens.core.ai.ChatPresets
 import com.chatlens.core.ai.FollowUpRequest
 import com.chatlens.core.ai.OpenAiVisionClient
 import com.chatlens.core.ai.PromptBuilder
 import com.chatlens.core.ai.ProviderPresets
+import com.chatlens.core.ai.StreamAnalysisEvent
 import com.chatlens.core.archive.AnalysisArchiveRecord
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -54,6 +57,7 @@ internal data class ImportUiState(
     val phase: ImportAnalyzePhase = ImportAnalyzePhase.PreSend,
     val sourceUris: List<Uri> = emptyList(),
     val frames: List<ImportFrameItem> = emptyList(),
+    val lowEntropyFrameUids: Set<Long> = emptySet(),
     val hasManualDeletions: Boolean = false,
     val framesChangedSinceSession: Boolean = false,
     val sourceImageCount: Int = 0,
@@ -133,10 +137,15 @@ internal class ImportAnalyzeViewModel : ViewModel() {
             )
             if (activeLoadToken != loadToken) return@launch
             val items = imported.frames.map { ImportFrameItem(uid = frameUidSeq.incrementAndGet(), frame = it) }
+            val lowEntropyUids = withContext(Dispatchers.Default) {
+                items.filter { isCapturedFrameLikelyBlank(it.frame) }.map { it.uid }.toSet()
+            }
+            if (activeLoadToken != loadToken) return@launch
             _uiState.update { state ->
                 state.copy(
                     phase = ImportAnalyzePhase.PreSend,
                     frames = items,
+                    lowEntropyFrameUids = lowEntropyUids,
                     sourceImageCount = imported.sourceImageCount,
                     longScreenshotCount = imported.longScreenshotCount,
                     droppedTopSlicesCount = imported.droppedTopSlicesCount,
@@ -203,10 +212,15 @@ internal class ImportAnalyzeViewModel : ViewModel() {
                     return@launch
                 }
                 val newItems = imported.frames.map { ImportFrameItem(uid = frameUidSeq.incrementAndGet(), frame = it) }
+                val newLowEntropy = withContext(Dispatchers.Default) {
+                    newItems.filter { isCapturedFrameLikelyBlank(it.frame) }.map { it.uid }.toSet()
+                }
+                if (activeLoadToken != loadToken) return@launch
                 _uiState.update {
                     it.copy(
                         phase = ImportAnalyzePhase.PreSend,
                         frames = newItems,
+                        lowEntropyFrameUids = newLowEntropy,
                         sourceImageCount = imported.sourceImageCount,
                         longScreenshotCount = imported.longScreenshotCount,
                         droppedTopSlicesCount = imported.droppedTopSlicesCount,
@@ -230,9 +244,13 @@ internal class ImportAnalyzeViewModel : ViewModel() {
                         item.copy(frame = cropBase64JpegFrame(item.frame, imageDetailMode.jpegQuality))
                     }
                 }
+                val croppedLowEntropy = withContext(Dispatchers.Default) {
+                    cropped.filter { isCapturedFrameLikelyBlank(it.frame) }.map { it.uid }.toSet()
+                }
                 _uiState.update {
                     it.copy(
                         frames = cropped,
+                        lowEntropyFrameUids = croppedLowEntropy,
                         session = null,
                         canReturnToResult = false,
                         framesChangedSinceSession = true,
@@ -256,6 +274,7 @@ internal class ImportAnalyzeViewModel : ViewModel() {
                 }
                 state.copy(
                     frames = reindexed,
+                    lowEntropyFrameUids = state.lowEntropyFrameUids - uid,
                     hasManualDeletions = true,
                     framesChangedSinceSession = true,
                     session = null,
@@ -532,11 +551,41 @@ internal class ImportAnalyzeViewModel : ViewModel() {
                 _uiState.update { it.copy(phase = ImportAnalyzePhase.Analyzing("正在发送 ${framesToSend.size} 屏截图给视觉模型…")) }
                 val sentPrompt = PromptBuilder.buildUserInstruction(request)
                 val startedAtMs = SystemClock.elapsedRealtime()
-                val result = withContext(Dispatchers.IO) {
-                    aiClient.analyze(
+                val result = try {
+                    var completedResult: ChatAnalysisResult? = null
+                    aiClient.analyzeStream(
                         config = settings.toAiProviderConfig(),
                         request = request,
-                    )
+                    ).collect { event ->
+                        if (activeAnalyzeToken != token) return@collect
+                        when (event) {
+                            is StreamAnalysisEvent.Status -> {
+                                _uiState.update { state ->
+                                    val curPartial = (state.phase as? ImportAnalyzePhase.Analyzing)?.partial
+                                    state.copy(phase = ImportAnalyzePhase.Analyzing(event.text, curPartial))
+                                }
+                            }
+                            is StreamAnalysisEvent.Partial -> {
+                                val p = event.partialResult
+                                val label = if (p.replies.isNotEmpty()) {
+                                    "正在生成建议回复（已出 ${p.replies.size} 条）…"
+                                } else {
+                                    "已解析对话脉络，正在生成建议回复…"
+                                }
+                                _uiState.update { it.copy(phase = ImportAnalyzePhase.Analyzing(label, p)) }
+                            }
+                            is StreamAnalysisEvent.Completed -> {
+                                completedResult = event.result
+                            }
+                        }
+                    }
+                    val finalResult = completedResult
+                        ?: throw IllegalStateException("AI 未返回完整分析结果。")
+                    Result.success(finalResult)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    Result.failure(t)
                 }
                 if (activeAnalyzeToken != token) return@launch
                 val latencyMs = (SystemClock.elapsedRealtime() - startedAtMs).coerceAtLeast(1L)

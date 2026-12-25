@@ -123,6 +123,104 @@ object ResponseParser {
         return stripped.ifEmpty { raw }
     }
 
+    /**
+     * Best-effort incremental extraction for SSE streaming responses.
+     * Returns any completed `summary` string and fully closed `ReplySuggestion` objects
+     * discovered so far without throwing on incomplete JSON tails.
+     */
+    fun parsePartialStream(accumulated: String): ChatAnalysisResult {
+        if (accumulated.isBlank() || accumulated.length > MAX_RAW_RESPONSE_CHARS) {
+            return ChatAnalysisResult()
+        }
+        val source = stripStreamingThinking(accumulated)
+        if (source.isBlank()) return ChatAnalysisResult()
+
+        val summary = extractPartialJsonStringField(source, "summary")
+            ?.let { sanitizeTextControlAndBidi(it, MAX_SUMMARY_LENGTH, preserveNewlines = true) }
+            .orEmpty()
+        val replies = extractCompletedRepliesFromPartial(source)
+        return ChatAnalysisResult(
+            summary = summary,
+            replies = replies,
+            rawText = sanitizeTextControlAndBidi(accumulated, MAX_RAW_TEXT_LENGTH, preserveNewlines = true),
+            parseFallback = false,
+        )
+    }
+
+    private fun stripStreamingThinking(raw: String): String {
+        if (!raw.contains("<think", ignoreCase = true)) return raw
+        val closedStripped = THINK_BLOCK_REGEX.replace(raw, "")
+        val openIdx = closedStripped.indexOf("<think", ignoreCase = true)
+        return if (openIdx >= 0) {
+            closedStripped.substring(0, openIdx).trim()
+        } else {
+            closedStripped.trim()
+        }
+    }
+
+    private fun extractPartialJsonStringField(source: String, key: String): String? {
+        val marker = "\"$key\""
+        var from = 0
+        while (true) {
+            val keyIdx = source.indexOf(marker, from)
+            if (keyIdx < 0) return null
+            var i = keyIdx + marker.length
+            while (i < source.length && source[i].isWhitespace()) i++
+            if (i >= source.length || source[i] != ':') {
+                from = keyIdx + marker.length
+                continue
+            }
+            i++
+            while (i < source.length && source[i].isWhitespace()) i++
+            if (i >= source.length || source[i] != '"') {
+                from = keyIdx + marker.length
+                continue
+            }
+            val start = i + 1
+            var j = start
+            var escaped = false
+            while (j < source.length) {
+                val ch = source[j]
+                if (escaped) {
+                    escaped = false
+                } else if (ch == '\\') {
+                    escaped = true
+                } else if (ch == '"') {
+                    val literal = source.substring(i, j + 1)
+                    return runCatching { json.decodeFromString<String>(literal) }.getOrNull()
+                }
+                j++
+            }
+            return null
+        }
+    }
+
+    private fun extractCompletedRepliesFromPartial(source: String): List<ReplySuggestion> {
+        val markerIdx = source.indexOf("\"replies\"")
+        if (markerIdx < 0) return emptyList()
+        val arrayStart = source.indexOf('[', startIndex = markerIdx + "\"replies\"".length)
+        if (arrayStart < 0) return emptyList()
+        val sub = source.substring(arrayStart + 1)
+        val out = mutableListOf<ReplySuggestion>()
+        for (objStr in scanBalancedJsonObjects(sub)) {
+            val elem = runCatching { json.parseToJsonElement(objStr) as? JsonObject }.getOrNull() ?: continue
+            if ("text" !in elem) continue
+            val parsed = runCatching { json.decodeFromJsonElement<ReplySuggestion>(elem) }.getOrNull() ?: continue
+            val cleanedText = sanitizeTextControlAndBidi(parsed.text, MAX_REPLY_TEXT_LENGTH, preserveNewlines = true)
+            if (cleanedText.isNotEmpty()) {
+                out.add(
+                    ReplySuggestion(
+                        style = sanitizeTextControlAndBidi(parsed.style, MAX_REPLY_STYLE_LENGTH),
+                        intent = sanitizeTextControlAndBidi(parsed.intent, MAX_REPLY_INTENT_LENGTH),
+                        text = cleanedText,
+                    ),
+                )
+                if (out.size >= MAX_REPLIES) break
+            }
+        }
+        return out
+    }
+
     internal fun extractJsonObject(raw: String): String? =
         extractJsonObjectCandidates(raw).firstOrNull()
 

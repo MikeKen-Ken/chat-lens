@@ -70,6 +70,8 @@ class AutoScrollPlanner(
         seenFingerprints.add(frame)
     }
 
+    fun shouldStopBeforeSwipe(capturedCount: Int): Boolean = capturedCount >= config.maxFrames
+
     fun afterSwipe(
         settled: FrameFingerprint,
         lastCaptured: FrameFingerprint,
@@ -82,20 +84,23 @@ class AutoScrollPlanner(
         val shiftMatch = settled.bestVerticalShift(lastCaptured)
         val expectedSign = if (config.direction == ScrollDirection.DOWN) 1 else -1
         val directedShift = shiftMatch?.let { it.shiftRows * expectedSign } ?: 0
+        val rawMad = settled.meanAbsDiff(lastCaptured)
         val hasDirectionalScroll = shiftMatch != null &&
+            rawMad > config.shiftMatchMaxMad &&
             shiftMatch.mad <= config.shiftMatchMaxMad &&
             directedShift >= config.minScrollRows
 
         val alignedMad = settled.minAlignedDiff(lastCaptured, 1)
-        val changedRatio = settled.minAlignedChangedCellRatio(
+        val metrics = settled.computeAlignmentMetrics(
             other = lastCaptured,
             maxRowShift = 1,
             cellDiffThreshold = 14,
         )
+        val changedRatio = metrics.globalChangedRatio
         val edgeBandRatio = if (config.direction == ScrollDirection.DOWN) {
-            settled.bottomBandMinAlignedChangedCellRatio(lastCaptured, maxRowShift = 1)
+            metrics.bottomBandChangedRatio
         } else {
-            settled.topBandMinAlignedChangedCellRatio(lastCaptured, maxRowShift = 1)
+            metrics.topBandChangedRatio
         }
 
         val isStationary = !hasDirectionalScroll && (

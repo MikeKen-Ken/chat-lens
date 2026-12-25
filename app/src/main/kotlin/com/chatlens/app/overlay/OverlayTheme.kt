@@ -52,7 +52,7 @@ internal object OverlayTheme {
         textPrimary = Color.parseColor("#141826"),
         textSecondary = Color.parseColor("#475069"),
         textMuted = Color.parseColor("#60687E"),
-        textHint = Color.parseColor("#8B92A6"),
+        textHint = Color.parseColor("#606880"),
         accent = Color.parseColor("#4B57D1"),
         accentSoftBg = Color.parseColor("#ECEEFF"),
         accentSoftFg = Color.parseColor("#25309B"),

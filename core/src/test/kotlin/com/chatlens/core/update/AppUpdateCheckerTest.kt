@@ -379,6 +379,25 @@ class AppUpdateCheckerTest {
         assertFalse(AppUpdateChecker.verifyFileSha256(File(tempDir, "missing.apk"), fileSha))
     }
 
+    @Test
+    fun failsFastOnNetworkIoErrorWithoutSecondFallbackRequest() = runTest {
+        var calls = 0
+        val failingChecker = AppUpdateChecker(
+            baseClient = OkHttpClient.Builder()
+                .addInterceptor {
+                    calls++
+                    throw java.net.SocketTimeoutException("simulated timeout")
+                }
+                .build(),
+            manifestUrl = "https://github.com/MikeKen-Ken/chat-lens/releases/latest/download/update.json",
+            latestWebReleaseUrl = "https://github.com/MikeKen-Ken/chat-lens/releases/latest",
+            releaseBaseUrl = "https://github.com/MikeKen-Ken/chat-lens/releases",
+        )
+        val res = failingChecker.checkForUpdate("0.18.1")
+        assertTrue(res.isFailure)
+        assertEquals(1, calls)
+    }
+
     private fun redirectInterceptor(location: String): Interceptor = Interceptor { chain ->
         Response.Builder()
             .request(chain.request())

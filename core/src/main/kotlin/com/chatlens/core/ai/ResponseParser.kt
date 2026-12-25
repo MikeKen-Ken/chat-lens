@@ -2,6 +2,7 @@ package com.chatlens.core.ai
 
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.decodeFromJsonElement
 
 object ResponseParser {
     private const val MAX_RAW_RESPONSE_CHARS = 2 * 1024 * 1024
@@ -24,20 +25,24 @@ object ResponseParser {
         coerceInputValues = true
     }
 
+    private val THINK_BLOCK_REGEX = Regex("""(?is)<think>.*?</think>""")
+
     fun parse(rawContent: String): ChatAnalysisResult {
         if (rawContent.length > MAX_RAW_RESPONSE_CHARS) {
             return ChatAnalysisResult(
                 summary = "模型返回内容过长，已出于安全考虑截断。",
                 rawText = sanitizeTextControlAndBidi(rawContent, MAX_RAW_TEXT_LENGTH, preserveNewlines = true),
+                parseFallback = true,
             )
         }
         val cappedRawText = sanitizeTextControlAndBidi(rawContent, MAX_RAW_TEXT_LENGTH, preserveNewlines = true)
-        val candidates = extractJsonObjectCandidates(rawContent)
+        val scanSource = stripThinkingBlocks(rawContent)
+        val candidates = extractJsonObjectCandidates(scanSource)
         for (candidate in candidates) {
             val obj = runCatching { json.parseToJsonElement(candidate) as? JsonObject }.getOrNull()
                 ?: continue
             if (KNOWN_RESULT_KEYS.none { it in obj }) continue
-            val parsed = runCatching { json.decodeFromString<ChatAnalysisResult>(candidate) }.getOrNull()
+            val parsed = runCatching { json.decodeFromJsonElement<ChatAnalysisResult>(obj) }.getOrNull()
                 ?: continue
             return ChatAnalysisResult(
                 summary = sanitizeTextControlAndBidi(parsed.summary, MAX_SUMMARY_LENGTH, preserveNewlines = true),
@@ -67,12 +72,14 @@ object ResponseParser {
                     .toList(),
                 rawText = cappedRawText,
                 riskWarning = sanitizeTextControlAndBidi(parsed.riskWarning, MAX_RISK_WARNING_LENGTH),
+                parseFallback = false,
             )
         }
-        val fallbackSummary = sanitizeTextControlAndBidi(rawContent, MAX_SUMMARY_LENGTH, preserveNewlines = true)
+        val fallbackSummary = sanitizeTextControlAndBidi(scanSource, MAX_SUMMARY_LENGTH, preserveNewlines = true)
         return ChatAnalysisResult(
             summary = fallbackSummary.ifEmpty { "模型未返回有效文本。" },
             rawText = cappedRawText,
+            parseFallback = true,
         )
     }
 
@@ -89,13 +96,13 @@ object ResponseParser {
                     replies = parsed.replies,
                     rawText = parsed.rawText,
                     riskWarning = mergedRiskWarning,
+                    parseFallback = false,
                 )
             } else {
                 previousResult.copy(
-                    summary = parsed.summary.ifBlank { previousResult.summary },
-                    replies = emptyList(),
                     rawText = parsed.rawText,
                     riskWarning = mergedRiskWarning,
+                    parseFallback = true,
                 )
             }
         } else if (parsed.summary.isBlank() && parsed.replies.isNotEmpty()) {
@@ -103,10 +110,17 @@ object ResponseParser {
                 replies = parsed.replies,
                 rawText = parsed.rawText,
                 riskWarning = mergedRiskWarning,
+                parseFallback = false,
             )
         } else {
             parsed.copy(riskWarning = mergedRiskWarning)
         }
+    }
+
+    private fun stripThinkingBlocks(raw: String): String {
+        if (!raw.contains("<think", ignoreCase = true)) return raw
+        val stripped = THINK_BLOCK_REGEX.replace(raw, "").trim()
+        return stripped.ifEmpty { raw }
     }
 
     internal fun extractJsonObject(raw: String): String? =

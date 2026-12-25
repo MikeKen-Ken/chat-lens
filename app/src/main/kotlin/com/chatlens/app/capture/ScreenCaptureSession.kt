@@ -68,6 +68,8 @@ class ScreenCaptureSession(
     private val capturedFrames = CopyOnWriteArrayList<CapturedFrame>()
     private val running = AtomicBoolean(false)
     private val probeLock = Any()
+    private val encodeLock = Any()
+    private var sessionGeneration: Long = 0L
 
     @Volatile
     var autoActive: Boolean = false
@@ -327,7 +329,7 @@ class ScreenCaptureSession(
     fun finalizeAndSnapshotFrames(): List<CapturedFrame> =
         finalizeAndSnapshotWithMeta().frames
 
-    fun finalizeAndSnapshotWithMeta(): FinalizeCaptureResult {
+    fun finalizeAndSnapshotWithMeta(): FinalizeCaptureResult = synchronized(encodeLock) {
         synchronized(probeLock) {
             var tailAdded = false
             if (running.get()) {
@@ -355,7 +357,7 @@ class ScreenCaptureSession(
                     }
                 }
             }
-            return FinalizeCaptureResult(
+            FinalizeCaptureResult(
                 frames = capturedFrames.toList(),
                 tailAutoCaptured = tailAdded,
             )
@@ -389,6 +391,7 @@ class ScreenCaptureSession(
             cleanupResources(display, reader, mp, cb, thread)
 
             clearCachedFrameLocked()
+            sessionGeneration += 1L
             lastCapturedFp = null
             capturedFrames.clear()
             sampler.reset()
@@ -437,6 +440,76 @@ class ScreenCaptureSession(
         lastBitmap?.let { if (!it.isRecycled) it.recycle() }
         lastBitmap = null
         lastFingerprint = null
+    }
+
+    private data class PendingFrameEncode(
+        val sessionGen: Long,
+        val bitmapCopy: Bitmap,
+        val fingerprint: FrameFingerprint,
+        val capturedCount: Int,
+        val timestampMs: Long,
+        val safeTopPx: Int,
+        val safeBottomPx: Int,
+    )
+
+    private fun prepareFrameEncodeLocked(
+        activeBitmap: Bitmap,
+        activeFingerprint: FrameFingerprint,
+        capturedCount: Int,
+        timestampMs: Long,
+    ): PendingFrameEncode? {
+        if (activeBitmap.isRecycled) return null
+        val copy = runCatching {
+            activeBitmap.copy(activeBitmap.config ?: Bitmap.Config.ARGB_8888, false)
+        }.getOrNull() ?: return null
+        val (safeTopPx, safeBottomPx) = if (cropSensitiveBars) {
+            val raw = runCatching { safeInsetsProvider() }.getOrDefault(0 to 0)
+            raw.first.coerceAtLeast(0) to raw.second.coerceAtLeast(0)
+        } else {
+            0 to 0
+        }
+        lastCapturedFp = activeFingerprint
+        lastFrameCapturedAtMs = timestampMs
+        return PendingFrameEncode(
+            sessionGen = sessionGeneration,
+            bitmapCopy = copy,
+            fingerprint = activeFingerprint,
+            capturedCount = capturedCount,
+            timestampMs = timestampMs,
+            safeTopPx = safeTopPx,
+            safeBottomPx = safeBottomPx,
+        )
+    }
+
+    private fun executeAndCommitFrameEncode(pending: PendingFrameEncode): Boolean {
+        val (b64, size) = try {
+            pending.bitmapCopy.encodeForVisionModel(
+                maxLongEdge = imageDetailMode.maxLongEdge,
+                jpegQuality = imageDetailMode.jpegQuality,
+                cropSensitiveBars = cropSensitiveBars,
+                safeTopPx = pending.safeTopPx,
+                safeBottomPx = pending.safeBottomPx,
+            )
+        } finally {
+            if (!pending.bitmapCopy.isRecycled) {
+                pending.bitmapCopy.recycle()
+            }
+        }
+        synchronized(probeLock) {
+            if (!running.get() || sessionGeneration != pending.sessionGen) {
+                return false
+            }
+            capturedFrames.add(
+                CapturedFrame(
+                    index = pending.capturedCount,
+                    timestampMs = pending.timestampMs,
+                    jpegBase64 = b64,
+                    width = size.first,
+                    height = size.second,
+                ),
+            )
+            return true
+        }
     }
 
     private fun commitCapturedFrameLocked(
@@ -528,6 +601,11 @@ class ScreenCaptureSession(
     }
 
     private fun probeOnce(manualForce: Boolean) {
+        var pendingEncode: PendingFrameEncode? = null
+        var captureLabel: String? = null
+        var skipHint: String? = null
+        var skipCount = 0
+
         synchronized(probeLock) {
             if (!running.get()) return
             refreshLatestFrameLocked()
@@ -546,13 +624,13 @@ class ScreenCaptureSession(
 
             when (decision) {
                 is SampleDecision.Capture -> {
-                    commitCapturedFrameLocked(
+                    pendingEncode = prepareFrameEncodeLocked(
                         activeBitmap = activeBitmap,
                         activeFingerprint = activeFingerprint,
                         capturedCount = decision.capturedCount,
                         timestampMs = now,
                     )
-                    val label = when (decision.reason) {
+                    captureLabel = when (decision.reason) {
                         CaptureReason.FIRST_FRAME -> "已采首屏，请上下滑动聊天记录"
                         CaptureReason.SETTLED_AFTER_SCROLL -> "停顿已抓第 ${decision.capturedCount} 屏"
                         CaptureReason.CONTINUOUS_SCROLL_FALLBACK -> "连滑兜底第 ${decision.capturedCount} 屏"
@@ -560,22 +638,31 @@ class ScreenCaptureSession(
                         CaptureReason.TAIL_FINALIZE -> "补抓尾屏第 ${decision.capturedCount} 屏"
                         CaptureReason.AUTO_SCROLL -> "自动截第 ${decision.capturedCount} 屏"
                     }
-                    onProgress(CaptureProgress(decision.capturedCount, config.maxFramesPerSession, label, true))
                 }
 
                 is SampleDecision.Skip -> {
-                    val hint = when (decision.reason) {
+                    skipCount = capturedFrames.size
+                    skipHint = when (decision.reason) {
                         SkipReason.IN_MOTION -> "滑动中，停顿即自动抓帧…"
                         SkipReason.WAIT_SETTLE -> "等待画面稳定…"
                         SkipReason.DUPLICATE_CONTENT -> "已读过该屏，继续滑动即可"
                         SkipReason.SESSION_FULL -> "已达 ${config.maxFramesPerSession} 屏上限，点「总结」"
                         SkipReason.COOLDOWN -> null
                     }
-                    if (hint != null) {
-                        onProgress(CaptureProgress(capturedFrames.size, config.maxFramesPerSession, hint, false))
-                    }
                 }
             }
+        }
+
+        val pending = pendingEncode
+        if (pending != null && captureLabel != null) {
+            val committed = synchronized(encodeLock) {
+                executeAndCommitFrameEncode(pending)
+            }
+            if (committed) {
+                onProgress(CaptureProgress(pending.capturedCount, config.maxFramesPerSession, captureLabel, true))
+            }
+        } else if (skipHint != null) {
+            onProgress(CaptureProgress(skipCount, config.maxFramesPerSession, skipHint, false))
         }
     }
 

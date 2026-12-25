@@ -843,13 +843,17 @@ internal fun ImportAnalyzeScreenContent(
                                                         .clip(RoundedCornerShape(8.dp))
                                                         .clickable {
                                                             lastCopiedText = reply.text
-                                                            onCopyAndReturn(reply.text)
+                                                            if (state.launchedFromShare) {
+                                                                onCopyAndReturn(reply.text)
+                                                            } else {
+                                                                onCopyText("回复", reply.text, false)
+                                                            }
                                                         },
                                                     color = colors.primaryContainer,
                                                     shape = RoundedCornerShape(8.dp),
                                                 ) {
                                                     Text(
-                                                        text = "复制并返回",
+                                                        text = if (state.launchedFromShare) "复制并返回" else "复制",
                                                         style = MaterialTheme.typography.labelSmall,
                                                         fontWeight = FontWeight.SemiBold,
                                                         color = colors.onPrimaryContainer,
@@ -977,15 +981,24 @@ internal fun ImportAnalyzeScreenContent(
 
     val previewIndex = previewUid?.let { uid -> frames.indexOfFirst { it.uid == uid } } ?: -1
     if (previewIndex in frames.indices) {
-        val targetItem = frames[previewIndex]
         ImportFramePreviewDialog(
-            frame = targetItem.frame,
+            frames = frames,
             index = previewIndex,
-            total = frames.size,
+            onChangeIndex = { nextIdx ->
+                if (nextIdx in frames.indices) {
+                    previewUid = frames[nextIdx].uid
+                }
+            },
             onDismiss = { previewUid = null },
             onDelete = {
-                previewUid = null
-                onRemoveFrame(targetItem.uid)
+                val targetUid = frames[previewIndex].uid
+                val nextUid = when {
+                    previewIndex + 1 < frames.size -> frames[previewIndex + 1].uid
+                    previewIndex - 1 >= 0 -> frames[previewIndex - 1].uid
+                    else -> null
+                }
+                previewUid = nextUid
+                onRemoveFrame(targetUid)
             },
         )
     }
@@ -1101,23 +1114,28 @@ private fun ImportFrameThumbnailCard(
                 )
             }
         }
-        Surface(
+        Box(
             modifier = Modifier
                 .align(Alignment.TopEnd)
-                .padding(2.dp)
-                .size(22.dp)
-                .clip(CircleShape)
+                .size(36.dp)
                 .clickable(onClick = onRemove),
-            color = Color(0xCC111827),
-            shape = CircleShape,
+            contentAlignment = Alignment.TopEnd,
         ) {
-            Box(contentAlignment = Alignment.Center) {
-                Icon(
-                    imageVector = Icons.Rounded.Close,
-                    contentDescription = "删除第 ${displayIndex + 1} 屏",
-                    tint = Color.White,
-                    modifier = Modifier.size(14.dp),
-                )
+            Surface(
+                modifier = Modifier
+                    .padding(2.dp)
+                    .size(22.dp),
+                color = Color(0xCC111827),
+                shape = CircleShape,
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = "删除第 ${displayIndex + 1} 屏",
+                        tint = Color.White,
+                        modifier = Modifier.size(14.dp),
+                    )
+                }
             }
         }
     }
@@ -1125,12 +1143,14 @@ private fun ImportFrameThumbnailCard(
 
 @Composable
 private fun ImportFramePreviewDialog(
-    frame: CapturedFrame,
+    frames: List<ImportFrameItem>,
     index: Int,
-    total: Int,
+    onChangeIndex: (Int) -> Unit,
     onDismiss: () -> Unit,
     onDelete: () -> Unit,
 ) {
+    val frame = frames[index].frame
+    val total = frames.size
     val bitmap by produceState<ImageBitmap?>(initialValue = null, frame.jpegBase64) {
         value = withContext(Dispatchers.Default) {
             decodeBase64Thumbnail(frame.jpegBase64, sampleSize = 1, useRgb565 = true)
@@ -1187,6 +1207,33 @@ private fun ImportFramePreviewDialog(
                     )
                 } else {
                     CircularProgressIndicator(color = Color.White)
+                }
+            }
+            if (total > 1) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 8.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    TextButton(
+                        onClick = { if (index > 0) onChangeIndex(index - 1) },
+                        enabled = index > 0,
+                    ) {
+                        Text(
+                            "上一屏",
+                            color = if (index > 0) Color.White else Color.White.copy(alpha = 0.35f),
+                        )
+                    }
+                    TextButton(
+                        onClick = { if (index < frames.lastIndex) onChangeIndex(index + 1) },
+                        enabled = index < frames.lastIndex,
+                    ) {
+                        Text(
+                            "下一屏",
+                            color = if (index < frames.lastIndex) Color.White else Color.White.copy(alpha = 0.35f),
+                        )
+                    }
                 }
             }
         }

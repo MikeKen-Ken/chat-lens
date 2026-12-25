@@ -60,6 +60,7 @@ data class AppSettings(
     val cropSensitiveBars: Boolean = true,
     val autoStopBubbleOnScreenOff: Boolean = true,
     val autoStopBubbleIdleMinutes: Int = 5,
+    val autoCollapseAfterCopy: Boolean = false,
 ) {
     fun toAiProviderConfig(): AiProviderConfig = AiProviderConfig(
         baseUrl = baseUrl,
@@ -113,6 +114,7 @@ class SettingsStore(context: Context) {
             autoStopBubbleIdleMinutes = normalizeIdleStopMinutes(
                 prefs.getInt(KEY_AUTO_STOP_BUBBLE_IDLE_MINUTES, DEFAULT_IDLE_STOP_MINUTES),
             ),
+            autoCollapseAfterCopy = prefs.getBoolean(KEY_AUTO_COLLAPSE_AFTER_COPY, false),
         )
     }
 
@@ -165,10 +167,26 @@ class SettingsStore(context: Context) {
         )
     }
 
+    fun loadCachedConfiguredProviderIdsOrNull(): Set<String>? = synchronized(providerCacheLock) {
+        cachedConfiguredProviderIds
+    }
+
+    fun invalidateProviderStatusCache() {
+        synchronized(providerCacheLock) {
+            cachedConfiguredProviderIds = null
+            cachedFailedProviderIds = null
+        }
+    }
+
     fun configuredProviderIds(): Set<String> {
+        synchronized(providerCacheLock) {
+            cachedConfiguredProviderIds?.let { return it }
+        }
         val savedActiveId = prefs.getString(KEY_PRESET_ID, null)
         val legacyEnc = prefs.getString(KEY_API_KEY_ENC, null)?.takeIf { it.isNotBlank() }
-        return ProviderPresets.all.mapNotNull { preset ->
+        val configured = LinkedHashSet<String>()
+        val failed = LinkedHashSet<String>()
+        for (preset in ProviderPresets.all) {
             val providerKeyName = providerApiKeyKey(preset.id)
             val perProviderEnc = prefs.getString(providerKeyName, null)?.takeIf { it.isNotBlank() }
             val result = when {
@@ -176,23 +194,24 @@ class SettingsStore(context: Context) {
                 legacyEnc != null && savedActiveId == preset.id -> decrypt(legacyEnc, KEY_API_KEY_ENC)
                 else -> null
             }
-            if (result is DecryptResult.Success && result.plainText.isNotBlank()) preset.id else null
-        }.toSet()
+            when {
+                result is DecryptResult.Success && result.plainText.isNotBlank() -> configured.add(preset.id)
+                result is DecryptResult.Failed -> failed.add(preset.id)
+            }
+        }
+        synchronized(providerCacheLock) {
+            cachedConfiguredProviderIds = configured
+            cachedFailedProviderIds = failed
+        }
+        return configured
     }
 
     fun failedProviderIds(): Set<String> {
-        val savedActiveId = prefs.getString(KEY_PRESET_ID, null)
-        val legacyEnc = prefs.getString(KEY_API_KEY_ENC, null)?.takeIf { it.isNotBlank() }
-        return ProviderPresets.all.mapNotNull { preset ->
-            val providerKeyName = providerApiKeyKey(preset.id)
-            val perProviderEnc = prefs.getString(providerKeyName, null)?.takeIf { it.isNotBlank() }
-            val result = when {
-                perProviderEnc != null -> decrypt(perProviderEnc, providerKeyName)
-                legacyEnc != null && savedActiveId == preset.id -> decrypt(legacyEnc, KEY_API_KEY_ENC)
-                else -> null
-            }
-            if (result is DecryptResult.Failed) preset.id else null
-        }.toSet()
+        synchronized(providerCacheLock) {
+            cachedFailedProviderIds?.let { return it }
+        }
+        configuredProviderIds()
+        return synchronized(providerCacheLock) { cachedFailedProviderIds.orEmpty() }
     }
 
     /**
@@ -264,6 +283,7 @@ class SettingsStore(context: Context) {
         }
 
         editor.apply()
+        invalidateProviderStatusCache()
         return SettingsSaveResult.Saved
     }
 
@@ -452,6 +472,12 @@ class SettingsStore(context: Context) {
             .apply()
     }
 
+    fun saveAutoCollapseAfterCopy(enabled: Boolean) {
+        prefs.edit()
+            .putBoolean(KEY_AUTO_COLLAPSE_AFTER_COPY, enabled)
+            .apply()
+    }
+
     fun saveAutoScrollDirection(direction: ScrollDirection) {
         prefs.edit()
             .putString(KEY_AUTO_SCROLL_DIRECTION, direction.id)
@@ -569,6 +595,7 @@ class SettingsStore(context: Context) {
         private const val KEY_AUTO_SCROLL_DIRECTION = "auto_scroll_direction"
         private const val KEY_AUTO_STOP_BUBBLE_SCREEN_OFF = "auto_stop_bubble_screen_off"
         private const val KEY_AUTO_STOP_BUBBLE_IDLE_MINUTES = "auto_stop_bubble_idle_minutes"
+        private const val KEY_AUTO_COLLAPSE_AFTER_COPY = "auto_collapse_after_copy"
         private const val DEFAULT_IDLE_STOP_MINUTES = 5
         val ALLOWED_IDLE_STOP_MINUTES = listOf(3, 5, 10, 0)
         private const val KEY_TIMEOUT_SECONDS = "timeout_seconds"
@@ -594,5 +621,8 @@ class SettingsStore(context: Context) {
         private const val GCM_TAG_BYTES = 16
 
         private val keystoreLock = Any()
+        private val providerCacheLock = Any()
+        private var cachedConfiguredProviderIds: Set<String>? = null
+        private var cachedFailedProviderIds: Set<String>? = null
     }
 }

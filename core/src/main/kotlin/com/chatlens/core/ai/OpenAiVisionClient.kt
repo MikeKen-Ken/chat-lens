@@ -19,15 +19,22 @@ import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.MediaType
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okhttp3.ResponseBody
+import okio.BufferedSink
 import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.net.ConnectException
+import java.net.SocketException
+import java.net.UnknownHostException
 import java.util.concurrent.TimeUnit
+import javax.net.ssl.SSLException
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
@@ -56,7 +63,7 @@ class OpenAiVisionClient internal constructor(
 
         try {
             val bodyText = executeChatWithTempFallback(config) { includeTemperature ->
-                buildRequestPayload(
+                buildStreamingRequestBody(
                     model = config.model,
                     request = request,
                     imageDetailMode = config.imageDetailMode,
@@ -91,7 +98,7 @@ class OpenAiVisionClient internal constructor(
                 alreadyHasHumorousPlaybook = alreadyHasHumorousPlaybook,
             )
             val bodyText = executeChatWithTempFallback(config) { includeTemperature ->
-                buildFollowUpPayload(
+                buildStreamingFollowUpRequestBody(
                     model = config.model,
                     session = session,
                     followUp = followUp,
@@ -105,11 +112,15 @@ class OpenAiVisionClient internal constructor(
                 previousResult = session.latestResult,
                 repliesOnly = followUp.repliesOnly,
             )
-            val updatedSession = session.recordFollowUp(
-                userPrompt = followUpUserPrompt,
-                rawAssistantText = rawContent,
-                mergedResult = merged,
-            )
+            val updatedSession = if (followUp.repliesOnly && merged.parseFallback) {
+                session
+            } else {
+                session.recordFollowUp(
+                    userPrompt = followUpUserPrompt,
+                    rawAssistantText = rawContent,
+                    mergedResult = merged,
+                )
+            }
             Result.success(
                 FollowUpOutcome(
                     result = merged,
@@ -127,7 +138,7 @@ class OpenAiVisionClient internal constructor(
 
     private suspend fun executeChatWithTempFallback(
         config: AiProviderConfig,
-        buildPayload: (includeTemperature: Boolean) -> JsonObject,
+        buildBody: (includeTemperature: Boolean) -> RequestBody,
     ): String {
         val initialIncludeTemp = supportsCustomTemperature(config.model)
         val rwTimeout = config.timeoutSeconds.coerceIn(15L, 300L)
@@ -136,14 +147,14 @@ class OpenAiVisionClient internal constructor(
         val secret = config.apiKey.trim()
         return try {
             executeCancellable(
-                call = httpClient.newCall(buildHttpRequest(config, buildPayload(initialIncludeTemp))),
+                call = httpClient.newCall(buildHttpRequest(config, buildBody(initialIncludeTemp))),
                 maxSuccessBytes = MAX_CHAT_RESPONSE_BYTES,
                 apiKey = secret,
             )
         } catch (apiErr: HttpApiException) {
             if (initialIncludeTemp && apiErr.unsupportedTemperature) {
                 executeCancellable(
-                    call = httpClient.newCall(buildHttpRequest(config, buildPayload(false))),
+                    call = httpClient.newCall(buildHttpRequest(config, buildBody(false))),
                     maxSuccessBytes = MAX_CHAT_RESPONSE_BYTES,
                     apiKey = secret,
                 )
@@ -326,7 +337,10 @@ class OpenAiVisionClient internal constructor(
             .build()
     }
 
-    internal fun buildHttpRequest(config: AiProviderConfig, payload: JsonObject): Request {
+    internal fun buildHttpRequest(config: AiProviderConfig, payload: JsonObject): Request =
+        buildHttpRequest(config, payload.toString().toRequestBody(jsonMediaType))
+
+    internal fun buildHttpRequest(config: AiProviderConfig, body: RequestBody): Request {
         val endpoint = config.normalizedEndpoint()
         val parsedUrl = endpoint.toHttpUrlOrNull()
             ?: throw IllegalArgumentException("AI 接口地址不合法。")
@@ -335,8 +349,138 @@ class OpenAiVisionClient internal constructor(
             .header("Authorization", "Bearer ${config.apiKey.trim()}")
             .header("Content-Type", "application/json")
             .applyProviderHeaders(parsedUrl)
-            .post(payload.toString().toRequestBody(jsonMediaType))
+            .post(body)
             .build()
+    }
+
+    internal fun buildStreamingRequestBody(
+        model: String,
+        request: AnalysisRequest,
+        imageDetailMode: ImageDetailMode = ImageDetailMode.STANDARD,
+        includeTemperature: Boolean = supportsCustomTemperature(model),
+    ): RequestBody = buildStreamingChatBody(
+        model = model,
+        includeTemperature = includeTemperature,
+        temperature = resolveTemperature(request.usesHumorousStyle()),
+        systemPrompt = PromptBuilder.buildSystemPromptForRequest(request),
+        initialRequest = request,
+        imageDetailMode = imageDetailMode,
+        initialAssistantRawText = null,
+        cachedMultiTurns = emptyList(),
+        followUpUserPrompt = null,
+    )
+
+    internal fun buildStreamingFollowUpRequestBody(
+        model: String,
+        session: AnalysisSession,
+        followUp: FollowUpRequest,
+        followUpUserPrompt: String,
+        includeTemperature: Boolean = supportsCustomTemperature(model),
+    ): RequestBody = buildStreamingChatBody(
+        model = model,
+        includeTemperature = includeTemperature,
+        temperature = resolveTemperature(followUp.usesHumorousStyle()),
+        systemPrompt = session.initialSystemPrompt,
+        initialRequest = session.initialRequest,
+        imageDetailMode = session.imageDetailMode,
+        initialAssistantRawText = session.initialResult.rawText,
+        cachedMultiTurns = session.cachedMultiTurns,
+        followUpUserPrompt = followUpUserPrompt,
+    )
+
+    private fun buildStreamingChatBody(
+        model: String,
+        includeTemperature: Boolean,
+        temperature: Double,
+        systemPrompt: String,
+        initialRequest: AnalysisRequest,
+        imageDetailMode: ImageDetailMode,
+        initialAssistantRawText: String?,
+        cachedMultiTurns: List<ConversationTurn>,
+        followUpUserPrompt: String?,
+    ): RequestBody {
+        val trimmedModel = model.trim()
+        val staticContext = PromptBuilder.buildStaticContextText(initialRequest)
+        val taskInstruction = PromptBuilder.buildTaskInstructionText(initialRequest)
+        val mediaType = jsonMediaType
+        return object : RequestBody() {
+            override fun contentType(): MediaType = mediaType
+
+            override fun writeTo(sink: BufferedSink) {
+                sink.writeUtf8("{\"model\":")
+                sink.writeJsonString(trimmedModel)
+                if (includeTemperature) {
+                    sink.writeUtf8(",\"temperature\":")
+                    sink.writeUtf8(JsonPrimitive(temperature).toString())
+                }
+                sink.writeUtf8(",\"messages\":[{\"role\":\"system\",\"content\":")
+                sink.writeJsonString(systemPrompt)
+                sink.writeUtf8("},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":")
+                sink.writeJsonString(staticContext)
+                sink.writeUtf8("}")
+                for (frame in initialRequest.frames) {
+                    sink.writeUtf8(",{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/jpeg;base64,")
+                    sink.writeJsonEscapedContent(frame.jpegBase64)
+                    sink.writeUtf8("\",\"detail\":")
+                    sink.writeJsonString(imageDetailMode.apiValue)
+                    sink.writeUtf8("}}")
+                }
+                sink.writeUtf8(",{\"type\":\"text\",\"text\":")
+                sink.writeJsonString(taskInstruction)
+                sink.writeUtf8("}]}")
+                if (initialAssistantRawText != null) {
+                    sink.writeUtf8(",{\"role\":\"assistant\",\"content\":")
+                    sink.writeJsonString(initialAssistantRawText)
+                    sink.writeUtf8("}")
+                }
+                for (turn in cachedMultiTurns) {
+                    sink.writeUtf8(",{\"role\":\"user\",\"content\":")
+                    sink.writeJsonString(turn.userText)
+                    sink.writeUtf8("},{\"role\":\"assistant\",\"content\":")
+                    sink.writeJsonString(turn.assistantRawText)
+                    sink.writeUtf8("}")
+                }
+                if (followUpUserPrompt != null) {
+                    sink.writeUtf8(",{\"role\":\"user\",\"content\":")
+                    sink.writeJsonString(followUpUserPrompt)
+                    sink.writeUtf8("}")
+                }
+                sink.writeUtf8("]}")
+            }
+        }
+    }
+
+    private fun BufferedSink.writeJsonString(value: String) {
+        writeUtf8(JsonPrimitive(value).toString())
+    }
+
+    private fun BufferedSink.writeJsonEscapedContent(value: String) {
+        var chunkStart = 0
+        val len = value.length
+        for (i in 0 until len) {
+            val ch = value[i]
+            val escaped = when {
+                ch == '"' -> "\\\""
+                ch == '\\' -> "\\\\"
+                ch == '\b' -> "\\b"
+                ch == '\u000C' -> "\\f"
+                ch == '\n' -> "\\n"
+                ch == '\r' -> "\\r"
+                ch == '\t' -> "\\t"
+                ch.code < 0x20 -> "\\u%04x".format(ch.code)
+                else -> null
+            }
+            if (escaped != null) {
+                if (i > chunkStart) {
+                    writeUtf8(value, chunkStart, i)
+                }
+                writeUtf8(escaped)
+                chunkStart = i + 1
+            }
+        }
+        if (chunkStart < len) {
+            writeUtf8(value, chunkStart, len)
+        }
     }
 
     internal fun buildGetRequest(url: String, config: AiProviderConfig): Request {
@@ -470,7 +614,7 @@ class OpenAiVisionClient internal constructor(
                 out.write(buffer, 0, read)
             }
         }
-        return String(out.toByteArray(), charset)
+        return out.toString(charset.name())
     }
 
     internal fun buildRequestPayload(
@@ -642,18 +786,34 @@ class OpenAiVisionClient internal constructor(
         val looksLikeNoVision = !forModelsEndpoint &&
             (code == 400 || code == 422) &&
             (
-                lowerMsg.contains("image") ||
-                    lowerMsg.contains("vision") ||
-                    lowerMsg.contains("multimodal")
-                ) &&
-            (
-                lowerMsg.contains("not support") ||
-                    lowerMsg.contains("unsupported") ||
-                    lowerMsg.contains("does not support") ||
-                    lowerMsg.contains("cannot process") ||
-                    lowerMsg.contains("invalid_type") ||
-                    lowerMsg.contains("invalid value") ||
-                    lowerMsg.contains("only supports text")
+                (
+                    (
+                        lowerMsg.contains("image") ||
+                            lowerMsg.contains("vision") ||
+                            lowerMsg.contains("multimodal")
+                        ) &&
+                        (
+                            lowerMsg.contains("not support") ||
+                                lowerMsg.contains("unsupported") ||
+                                lowerMsg.contains("does not support") ||
+                                lowerMsg.contains("cannot process") ||
+                                lowerMsg.contains("invalid_type") ||
+                                lowerMsg.contains("invalid value") ||
+                                lowerMsg.contains("only supports text")
+                            )
+                    ) ||
+                    (
+                        (
+                            apiMessage.contains("图片") ||
+                                apiMessage.contains("视觉") ||
+                                apiMessage.contains("多模态")
+                            ) &&
+                            (
+                                apiMessage.contains("不支持") ||
+                                    apiMessage.contains("仅支持文本") ||
+                                    apiMessage.contains("非多模态")
+                                )
+                        )
                 )
 
         val hint = when {
@@ -674,10 +834,16 @@ class OpenAiVisionClient internal constructor(
     private fun formatNetworkError(e: IOException, apiKey: String): String {
         val rawMsg = e.message.orEmpty()
         return when {
+            e is SSLException ->
+                "安全连接（TLS/SSL）失败，请检查系统时间、网络代理或服务证书"
+            e is ConnectException ->
+                "无法连接到服务端口，请检查服务地址是否已启动或网络代理配置"
+            e is UnknownHostException || rawMsg.contains("Unable to resolve host", ignoreCase = true) ->
+                "无法解析服务地址，请检查网络或代理设置"
             rawMsg.contains("timeout", ignoreCase = true) ->
                 "请求超时，可调大高级设置中的超时时间、切换「标准省流」画质或减少采屏数量后重试"
-            rawMsg.contains("Unable to resolve host", ignoreCase = true) ->
-                "无法解析服务地址，请检查网络或代理设置"
+            e is SocketException ->
+                "网络连接中途断开，请检查网络或代理稳定性后重试"
             else -> {
                 val safeMsg = sanitizeErrorText(rawMsg, secret = apiKey, maxLen = MAX_ERROR_MESSAGE_LENGTH)
                 "网络请求失败：${safeMsg.ifBlank { e.javaClass.simpleName }}"

@@ -33,6 +33,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import kotlin.math.roundToInt
 import com.chatlens.core.ai.ChatPresets
 import com.chatlens.core.ai.ImageDetailMode
 import com.chatlens.core.capture.CaptureMode
@@ -451,7 +452,7 @@ internal fun CapturePrefsSheetContent(
             }
             Slider(
                 value = maxFrames.toFloat(),
-                onValueChange = { onMaxFramesChange(it.toInt()) },
+                onValueChange = { onMaxFramesChange(it.roundToInt()) },
                 onValueChangeFinished = onMaxFramesFinished,
                 valueRange = 4f..20f,
                 steps = 15,

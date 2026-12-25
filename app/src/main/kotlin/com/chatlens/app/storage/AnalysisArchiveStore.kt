@@ -19,8 +19,11 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.locks.ReentrantReadWriteLock
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
+import kotlin.concurrent.read
+import kotlin.concurrent.write
 
 /**
  * Local private-storage archive of sent screenshots, prompts,
@@ -53,7 +56,7 @@ class AnalysisArchiveStore(context: Context) {
         errorMessage: String,
         analysis: ChatAnalysisResult?,
     ): AnalysisArchiveRecord {
-        synchronized(storeLock) {
+        storeLock.write {
             if (!rootDir.exists()) {
                 rootDir.mkdirs()
             }
@@ -140,13 +143,13 @@ class AnalysisArchiveStore(context: Context) {
         }
     }
 
-    fun listRecords(): List<AnalysisArchiveRecord> = synchronized(storeLock) {
+    fun listRecords(): List<AnalysisArchiveRecord> = storeLock.read {
         listRecordEntriesInternal()
             .map { it.second }
             .sortedByDescending { it.createdAtMs }
     }
 
-    fun loadRecord(recordId: String): AnalysisArchiveRecord? = synchronized(storeLock) {
+    fun loadRecord(recordId: String): AnalysisArchiveRecord? = storeLock.read {
         val dir = safeRecordDir(recordId) ?: return null
         (readRecordInternal(dir, dir.name) as? ReadRecordResult.Success)?.record
     }
@@ -155,7 +158,7 @@ class AnalysisArchiveStore(context: Context) {
      * Reads and decrypts an archived frame (or returns legacy plaintext JPEG bytes directly).
      * Returns `null` if path validation, size limits, Keystore access, or GCM authentication fails.
      */
-    fun readFrameBytes(recordId: String, fileName: String): ByteArray? = synchronized(storeLock) {
+    fun readFrameBytes(recordId: String, fileName: String): ByteArray? = storeLock.read {
         val file = resolveFrameFileInternal(recordId, fileName) ?: return null
         val length = file.length()
         if (length !in 1L..MAX_FRAME_FILE_BYTES) return null
@@ -177,7 +180,7 @@ class AnalysisArchiveStore(context: Context) {
      * Returns the raw on-disk frame file after path-traversal checks.
      * Newly saved frames are AES-256-GCM encrypted (`CLE1`); prefer [readFrameBytes] for display.
      */
-    fun resolveFrameFile(recordId: String, fileName: String): File? = synchronized(storeLock) {
+    fun resolveFrameFile(recordId: String, fileName: String): File? = storeLock.read {
         resolveFrameFileInternal(recordId, fileName)
     }
 
@@ -192,14 +195,14 @@ class AnalysisArchiveStore(context: Context) {
         return file
     }
 
-    fun deleteRecord(recordId: String): Boolean = synchronized(storeLock) {
+    fun deleteRecord(recordId: String): Boolean = storeLock.write {
         val dir = safeRecordDir(recordId) ?: return false
         val deleted = dir.deleteRecursively()
         if (deleted) bumpVersion()
         deleted
     }
 
-    fun deleteRecords(recordIds: Collection<String>): Int = synchronized(storeLock) {
+    fun deleteRecords(recordIds: Collection<String>): Int = storeLock.write {
         var count = 0
         for (id in recordIds) {
             val dir = safeRecordDir(id) ?: continue
@@ -209,14 +212,14 @@ class AnalysisArchiveStore(context: Context) {
         count
     }
 
-    fun clearAll(): Boolean = synchronized(storeLock) {
+    fun clearAll(): Boolean = storeLock.write {
         if (!rootDir.exists()) return true
         val ok = rootDir.deleteRecursively()
         if (ok) bumpVersion()
         ok
     }
 
-    fun totalStorageBytes(): Long = synchronized(storeLock) {
+    fun totalStorageBytes(): Long = storeLock.read {
         if (!rootDir.exists()) return 0L
         rootDir.walkTopDown()
             .filter { it.isFile }
@@ -397,7 +400,7 @@ class AnalysisArchiveStore(context: Context) {
         private const val MAX_FRAME_FILE_BYTES = 12L * 1024L * 1024L
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"
         private const val ARCHIVE_KEY_ALIAS = "chatlens_archive_aes"
-        private val storeLock = Any()
+        private val storeLock = ReentrantReadWriteLock()
         private val archiveKeystoreLock = Any()
 
         private val _archiveVersion = MutableStateFlow(0L)

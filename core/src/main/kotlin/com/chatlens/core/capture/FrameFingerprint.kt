@@ -8,6 +8,13 @@ data class ShiftMatch(
     val mad: Float,
 )
 
+data class AlignmentMetrics(
+    val bestShift: Int,
+    val globalChangedRatio: Float,
+    val bottomBandChangedRatio: Float,
+    val topBandChangedRatio: Float,
+)
+
 /**
  * Compact grayscale fingerprint of the central chat area of a screen frame.
  * Used for sub-2ms motion detection and scroll deduplication without encoding PNG/JPEG.
@@ -178,6 +185,54 @@ data class FrameFingerprint(
             regionEndRow = bandRows,
             shift = bestShift,
             cellDiffThreshold = cellDiffThreshold,
+        )
+    }
+
+    /**
+     * Computes full-frame, bottom-band, and top-band changed-cell ratios in a single alignment pass,
+     * avoiding redundant vertical shift searches when callers inspect multiple bands.
+     */
+    fun computeAlignmentMetrics(
+        other: FrameFingerprint,
+        maxRowShift: Int = 2,
+        cellDiffThreshold: Int = 14,
+        bottomFraction: Float = 0.28f,
+        topFraction: Float = 0.28f,
+    ): AlignmentMetrics {
+        require(width == other.width && height == other.height)
+        val bestShift = findBestVerticalShift(other, maxRowShift)
+        val bottomBandRows = (height * bottomFraction).toInt().coerceIn(2, height)
+        val bottomStartRow = (height - bottomBandRows).coerceAtLeast(0)
+        val topBandRows = (height * topFraction).toInt().coerceIn(2, height)
+
+        var globalChanged = 0
+        var bottomChanged = 0
+        var topChanged = 0
+        for (y in 0 until height) {
+            val otherY = (y + bestShift).coerceIn(0, height - 1)
+            val srcOff = y * width
+            val dstOff = otherY * width
+            var rowChanged = 0
+            for (x in 0 until width) {
+                val a = luma[srcOff + x].toInt() and 0xFF
+                val b = other.luma[dstOff + x].toInt() and 0xFF
+                if (abs(a - b) >= cellDiffThreshold) {
+                    rowChanged += 1
+                }
+            }
+            globalChanged += rowChanged
+            if (y >= bottomStartRow) bottomChanged += rowChanged
+            if (y < topBandRows) topChanged += rowChanged
+        }
+
+        val totalGlobal = (height * width).toFloat()
+        val totalBottom = (bottomBandRows * width).toFloat()
+        val totalTop = (topBandRows * width).toFloat()
+        return AlignmentMetrics(
+            bestShift = bestShift,
+            globalChangedRatio = globalChanged.toFloat() / totalGlobal,
+            bottomBandChangedRatio = bottomChanged.toFloat() / totalBottom,
+            topBandChangedRatio = topChanged.toFloat() / totalTop,
         )
     }
 

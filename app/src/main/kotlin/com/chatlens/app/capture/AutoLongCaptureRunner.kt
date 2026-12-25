@@ -76,6 +76,9 @@ class AutoLongCaptureRunner(
             var swipeAttempts = 0
 
             while (swipeAttempts < maxSwipeAttempts) {
+                if (planner.shouldStopBeforeSwipe(session.currentCapturedCount)) {
+                    return AutoStep.FINISH_FULL
+                }
                 if (!isDeviceInteractiveAndUnlocked()) {
                     onStatus("已锁屏或熄屏，自动长截图已中止")
                     session.markAutoInterrupted()
@@ -107,7 +110,12 @@ class AutoLongCaptureRunner(
                     toY = toY,
                 )
                 if (!swiped) {
-                    onStatus("无障碍手势失败，请检查无障碍开关")
+                    val hint = if (ChatLensAccessibilityService.isConnected()) {
+                        "自动采屏已由你或系统手势打断，已保留 ${session.currentCapturedCount} 屏"
+                    } else {
+                        "无障碍手势失败，请检查无障碍开关"
+                    }
+                    onStatus(hint)
                     session.markAutoInterrupted()
                     return AutoStep.FINISH_INTERRUPTED
                 }

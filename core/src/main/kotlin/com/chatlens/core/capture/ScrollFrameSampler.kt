@@ -8,7 +8,7 @@ import kotlin.math.abs
  * Default behavior:
  * 1. Lightweight probe every 250ms (4 Hz) on a small central grayscale grid.
  * 2. Skip frames while the user is actively flinging/scrolling (diff > 4%) to avoid motion blur.
- * 3. Capture once the screen settles for 2 consecutive probes (~300-500ms) AND shows >= 40%
+ * 3. Capture once the screen settles for 2 consecutive probes (~300-500ms) AND shows >= 30%
  *    new vertical scroll content (or >= 12% global/bottom novelty when no clean scroll shift matches).
  * 4. Optional fallback (disabled by default to avoid motion ghosting): when [allowCaptureWhileMoving]
  *    is true and the user slow-scrolls continuously for >= 750ms without pausing, capture a frame anyway.
@@ -31,7 +31,7 @@ data class ScrollSamplerConfig(
     val duplicateRowShiftTolerance: Int = 2,
     val allowCaptureWhileMoving: Boolean = false,
     val shiftMatchMaxMad: Float = 0.035f,
-    val minNewContentFraction: Float = 0.40f,
+    val minNewContentFraction: Float = 0.30f,
 ) {
     init {
         require(probeIntervalMs > 0)
@@ -201,20 +201,15 @@ class ScrollFrameSampler(
 
     private fun isNovelForTailFinalize(candidate: FrameFingerprint): Boolean {
         for (existing in capturedFingerprints) {
-            if (differsMeaningfully(candidate, existing)) continue
-            val globalRatio = candidate.minAlignedChangedCellRatio(
+            val metrics = candidate.computeAlignmentMetrics(
                 other = existing,
                 maxRowShift = config.duplicateRowShiftTolerance,
                 cellDiffThreshold = config.noveltyCellDiffThreshold,
-            )
-            val bottomRatio = candidate.bottomBandMinAlignedChangedCellRatio(
-                other = existing,
                 bottomFraction = config.bottomBandFraction,
-                maxRowShift = config.duplicateRowShiftTolerance,
-                cellDiffThreshold = config.noveltyCellDiffThreshold,
             )
-            if (globalRatio < config.tailCaptureChangedCellRatio &&
-                bottomRatio < config.tailCaptureChangedCellRatio
+            if (differsMeaningfully(candidate, existing, metrics)) continue
+            if (metrics.globalChangedRatio < config.tailCaptureChangedCellRatio &&
+                metrics.bottomBandChangedRatio < config.tailCaptureChangedCellRatio
             ) {
                 return false
             }
@@ -222,7 +217,11 @@ class ScrollFrameSampler(
         return true
     }
 
-    private fun differsMeaningfully(candidate: FrameFingerprint, existing: FrameFingerprint): Boolean {
+    private fun differsMeaningfully(
+        candidate: FrameFingerprint,
+        existing: FrameFingerprint,
+        precomputedMetrics: AlignmentMetrics? = null,
+    ): Boolean {
         val shiftMatch = candidate.bestVerticalShift(existing)
         if (shiftMatch != null &&
             shiftMatch.mad <= config.shiftMatchMaxMad &&
@@ -235,20 +234,14 @@ class ScrollFrameSampler(
         val diff = candidate.minAlignedDiff(existing, config.duplicateRowShiftTolerance)
         if (diff >= config.noveltyThreshold) return true
 
-        val globalChangedRatio = candidate.minAlignedChangedCellRatio(
+        val metrics = precomputedMetrics ?: candidate.computeAlignmentMetrics(
             other = existing,
             maxRowShift = config.duplicateRowShiftTolerance,
             cellDiffThreshold = config.noveltyCellDiffThreshold,
-        )
-        if (globalChangedRatio >= config.noveltyChangedCellRatio) return true
-
-        val bottomChangedRatio = candidate.bottomBandMinAlignedChangedCellRatio(
-            other = existing,
             bottomFraction = config.bottomBandFraction,
-            maxRowShift = config.duplicateRowShiftTolerance,
-            cellDiffThreshold = config.noveltyCellDiffThreshold,
         )
-        return bottomChangedRatio >= config.bottomBandChangedCellRatio
+        if (metrics.globalChangedRatio >= config.noveltyChangedCellRatio) return true
+        return metrics.bottomBandChangedRatio >= config.bottomBandChangedCellRatio
     }
 
     private fun commitCapture(

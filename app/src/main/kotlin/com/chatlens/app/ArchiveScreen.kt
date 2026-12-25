@@ -1,6 +1,9 @@
 package com.chatlens.app
 
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.util.LruCache
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
@@ -49,6 +52,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -93,10 +97,15 @@ internal fun ArchiveScreenContent(
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val thumbnailCache = remember { LruCache<String, ImageBitmap>(64) }
+    DisposableEffect(Unit) {
+        onDispose { thumbnailCache.evictAll() }
+    }
     if (selectedRecord != null) {
         ArchiveDetailView(
             record = selectedRecord,
             loadFrameBytes = loadFrameBytes,
+            thumbnailCache = thumbnailCache,
             onBack = { onSelectRecord(null) },
             onDelete = {
                 onDeleteRecord(selectedRecord.id)
@@ -110,6 +119,7 @@ internal fun ArchiveScreenContent(
             totalBytes = totalBytes,
             autoSaveArchive = autoSaveArchive,
             loadFrameBytes = loadFrameBytes,
+            thumbnailCache = thumbnailCache,
             onToggleAutoSave = onToggleAutoSave,
             onSelectRecord = { onSelectRecord(it) },
             onDeleteRecord = onDeleteRecord,
@@ -127,6 +137,7 @@ private fun ArchiveListView(
     totalBytes: Long,
     autoSaveArchive: Boolean,
     loadFrameBytes: (recordId: String, fileName: String) -> ByteArray?,
+    thumbnailCache: LruCache<String, ImageBitmap>,
     onToggleAutoSave: (Boolean) -> Unit,
     onSelectRecord: (AnalysisArchiveRecord) -> Unit,
     onDeleteRecord: (String) -> Unit,
@@ -144,6 +155,11 @@ private fun ArchiveListView(
     var selectedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     var showClearConfirm by remember { mutableStateOf(false) }
     var pendingDeleteSingleId by remember { mutableStateOf<String?>(null) }
+
+    BackHandler(enabled = selectionMode) {
+        selectionMode = false
+        selectedIds = emptySet()
+    }
 
     Column(
         modifier = modifier
@@ -424,6 +440,7 @@ private fun ArchiveListView(
                                             fileName = meta.fileName,
                                             loadFrameBytes = loadFrameBytes,
                                             sampleSize = 4,
+                                            thumbnailCache = thumbnailCache,
                                             modifier = Modifier
                                                 .width(46.dp)
                                                 .height(82.dp)
@@ -511,6 +528,7 @@ private fun ArchiveListView(
 private fun ArchiveDetailView(
     record: AnalysisArchiveRecord,
     loadFrameBytes: (recordId: String, fileName: String) -> ByteArray?,
+    thumbnailCache: LruCache<String, ImageBitmap>,
     onBack: () -> Unit,
     onDelete: () -> Unit,
     onCopyText: (label: String, text: String, isSensitive: Boolean) -> Unit,
@@ -666,6 +684,7 @@ private fun ArchiveDetailView(
                                             fileName = meta.fileName,
                                             loadFrameBytes = loadFrameBytes,
                                             sampleSize = 3,
+                                            thumbnailCache = thumbnailCache,
                                             modifier = Modifier
                                                 .fillMaxWidth()
                                                 .height(176.dp)
@@ -1084,6 +1103,7 @@ private fun ArchiveDetailView(
                             fileName = currentMeta.fileName,
                             loadFrameBytes = loadFrameBytes,
                             sampleSize = 1,
+                            thumbnailCache = thumbnailCache,
                             contentScale = ContentScale.Fit,
                             modifier = Modifier.fillMaxSize(),
                         )
@@ -1173,23 +1193,35 @@ private fun ArchiveThumbnail(
     fileName: String,
     loadFrameBytes: (String, String) -> ByteArray?,
     sampleSize: Int,
+    thumbnailCache: LruCache<String, ImageBitmap>,
     modifier: Modifier = Modifier,
     contentScale: ContentScale = ContentScale.Crop,
 ) {
+    val cacheKey = "$recordId|$fileName|$sampleSize"
+    val cached = if (sampleSize > 1) thumbnailCache.get(cacheKey) else null
     val imageBitmap by produceState<ImageBitmap?>(
-        initialValue = null,
-        key1 = recordId,
-        key2 = fileName,
-        key3 = sampleSize,
+        initialValue = cached,
+        key1 = cacheKey,
     ) {
+        if (cached != null) {
+            value = cached
+            return@produceState
+        }
         value = withContext(Dispatchers.IO) {
             runCatching {
                 val bytes = loadFrameBytes(recordId, fileName)
                 if (bytes != null && bytes.isNotEmpty()) {
                     val opts = BitmapFactory.Options().apply {
                         inSampleSize = sampleSize.coerceAtLeast(1)
+                        if (sampleSize > 1) {
+                            inPreferredConfig = Bitmap.Config.RGB_565
+                        }
                     }
-                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)?.asImageBitmap()
+                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)?.asImageBitmap()?.also { bmp ->
+                        if (sampleSize > 1) {
+                            thumbnailCache.put(cacheKey, bmp)
+                        }
+                    }
                 } else {
                     null
                 }

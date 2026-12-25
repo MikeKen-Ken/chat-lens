@@ -240,13 +240,13 @@ class ScrollFrameSamplerTest {
         assertEquals(SampleDecision.Skip(SkipReason.WAIT_SETTLE), sampler.onProbe(smallScroll, 500L))
         assertEquals(SampleDecision.Skip(SkipReason.DUPLICATE_CONTENT), sampler.onProbe(smallScroll, 750L))
 
-        // 20 / 40 = 50% new content (>= 40%) -> settled frame should be captured
-        val largeScroll = realScrollFrame(page1, upwardShiftRows = 20, newSeed = 33)
-        assertEquals(SampleDecision.Skip(SkipReason.IN_MOTION), sampler.onProbe(largeScroll, 1000L))
-        assertEquals(SampleDecision.Skip(SkipReason.WAIT_SETTLE), sampler.onProbe(largeScroll, 1250L))
+        // 13 / 40 = 32.5% new content (>= 30%) -> settled frame should now be captured (slow manual scroll)
+        val mediumScroll = realScrollFrame(page1, upwardShiftRows = 13, newSeed = 33)
+        assertEquals(SampleDecision.Skip(SkipReason.IN_MOTION), sampler.onProbe(mediumScroll, 1000L))
+        assertEquals(SampleDecision.Skip(SkipReason.WAIT_SETTLE), sampler.onProbe(mediumScroll, 1250L))
         assertEquals(
             SampleDecision.Capture(CaptureReason.SETTLED_AFTER_SCROLL, 2),
-            sampler.onProbe(largeScroll, 1500L),
+            sampler.onProbe(mediumScroll, 1500L),
         )
     }
 }

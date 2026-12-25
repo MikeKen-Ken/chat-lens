@@ -606,6 +606,7 @@ data class ChatAnalysisResult(
     val replies: List<ReplySuggestion> = emptyList(),
     val rawText: String = "",
     val riskWarning: String = "",
+    val parseFallback: Boolean = false,
 )
 
 data class ConversationTurn(

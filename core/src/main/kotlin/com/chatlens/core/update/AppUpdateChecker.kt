@@ -256,7 +256,7 @@ class AppUpdateChecker internal constructor(
             .followRedirects(false)
             .followSslRedirects(false)
             .build()
-        val response = runCatching {
+        val response = try {
             executeWithSafeRedirects(
                 client = client,
                 initialUrl = validInitialUrl.toString(),
@@ -267,7 +267,13 @@ class AppUpdateChecker internal constructor(
                     "User-Agent" to "ChatLens-Android/${normalizeVersion(currentVersionName)}",
                 ),
             )
-        }.getOrNull() ?: return null
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: IOException) {
+            throw e
+        } catch (_: Throwable) {
+            return null
+        }
         return response.use { res ->
             if (!res.isSuccessful) {
                 return@use null

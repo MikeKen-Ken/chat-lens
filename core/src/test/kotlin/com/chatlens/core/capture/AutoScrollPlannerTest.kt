@@ -134,6 +134,30 @@ class AutoScrollPlannerTest {
         val f2 = frame(2)
 
         assertEquals(AutoStep.FINISH_FULL, planner.afterSwipe(settled = f2, lastCaptured = f1, capturedCount = 3))
+        assertEquals(true, planner.shouldStopBeforeSwipe(3))
+        assertEquals(false, planner.shouldStopBeforeSwipe(2))
+    }
+
+    @Test
+    fun sparseBlankBackgroundWithMinorNoiseStopsInsteadOfFalseDirectionalScroll() {
+        val planner = AutoScrollPlanner(AutoScrollConfig(maxFrames = 5, direction = ScrollDirection.DOWN))
+        val w = 24
+        val h = 40
+        val baseLuma = ByteArray(w * h) { 245.toByte() }
+        // Tiny sparse marker near middle-bottom
+        baseLuma[20 * w + 5] = 200.toByte()
+        baseLuma[20 * w + 6] = 200.toByte()
+        val movedNoiseLuma = ByteArray(w * h) { 245.toByte() }
+        movedNoiseLuma[17 * w + 5] = 200.toByte()
+        movedNoiseLuma[17 * w + 6] = 200.toByte()
+        val base = FrameFingerprint(w, h, baseLuma)
+        val noisy = FrameFingerprint(w, h, movedNoiseLuma)
+        planner.seedInitial(base)
+
+        assertEquals(
+            AutoStep.FINISH_REACHED_END,
+            planner.afterSwipe(settled = noisy, lastCaptured = base, capturedCount = 1),
+        )
     }
 
     @Test

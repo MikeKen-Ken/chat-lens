@@ -46,53 +46,58 @@ fun Bitmap.toChatFingerprint(
     val stepX = regionWidth.toFloat() / gridWidth
     val stepY = regionHeight.toFloat() / gridHeight
     val rowBuffer = IntArray(regionWidth)
+    val cellLumaSums = IntArray(gridWidth)
+    val cellSampleX = Array(gridWidth) { gx ->
+        val cellLeftRel = (gx * stepX).toInt().coerceIn(0, regionWidth - 1)
+        val cellRightRel = ((gx + 1) * stepX).toInt().coerceIn(cellLeftRel + 1, regionWidth)
+        intArrayOf(
+            (cellLeftRel + (cellRightRel - cellLeftRel) / 4).coerceIn(0, regionWidth - 1),
+            ((cellLeftRel + cellRightRel) ushr 1).coerceIn(0, regionWidth - 1),
+            (cellLeftRel + (cellRightRel - cellLeftRel) * 3 / 4).coerceIn(0, regionWidth - 1),
+        )
+    }
+    val cellCenterX = IntArray(gridWidth) { gx ->
+        val cellLeftRel = (gx * stepX).toInt().coerceIn(0, regionWidth - 1)
+        val cellRightRel = ((gx + 1) * stepX).toInt().coerceIn(cellLeftRel + 1, regionWidth)
+        startX + ((cellLeftRel + cellRightRel) ushr 1)
+    }
+    val sampleRows = IntArray(3)
 
     for (gy in 0 until gridHeight) {
         val cellTop = startY + (gy * stepY).toInt()
         val cellBottom = (startY + ((gy + 1) * stepY).toInt()).coerceIn(cellTop + 1, height)
         val cellMidY = ((cellTop + cellBottom) ushr 1).coerceIn(0, height - 1)
-        val sampleRows = intArrayOf(
-            (cellTop + (cellBottom - cellTop) / 4).coerceIn(0, height - 1),
-            cellMidY,
-            (cellTop + (cellBottom - cellTop) * 3 / 4).coerceIn(0, height - 1),
-        )
+        sampleRows[0] = (cellTop + (cellBottom - cellTop) / 4).coerceIn(0, height - 1)
+        sampleRows[1] = cellMidY
+        sampleRows[2] = (cellTop + (cellBottom - cellTop) * 3 / 4).coerceIn(0, height - 1)
         val rowOffset = gy * gridWidth
+        cellLumaSums.fill(0)
 
-        val rowLumas = Array(sampleRows.size) { rowIdx ->
-            getPixels(rowBuffer, 0, regionWidth, startX, sampleRows[rowIdx], regionWidth, 1)
-            rowBuffer.copyOf()
-        }
-
-        for (gx in 0 until gridWidth) {
-            val cellLeftRel = (gx * stepX).toInt().coerceIn(0, regionWidth - 1)
-            val cellRightRel = ((gx + 1) * stepX).toInt().coerceIn(cellLeftRel + 1, regionWidth)
-            val cellCenterX = startX + ((cellLeftRel + cellRightRel) ushr 1)
-
-            if (expandedExclude != null && expandedExclude.contains(cellCenterX, cellMidY)) {
-                luma[rowOffset + gx] = 0
-                continue
-            }
-
-            val sampleXs = intArrayOf(
-                (cellLeftRel + (cellRightRel - cellLeftRel) / 4).coerceIn(0, regionWidth - 1),
-                ((cellLeftRel + cellRightRel) ushr 1).coerceIn(0, regionWidth - 1),
-                (cellLeftRel + (cellRightRel - cellLeftRel) * 3 / 4).coerceIn(0, regionWidth - 1),
-            )
-
-            var lumaSum = 0
-            var count = 0
-            for (rPixels in rowLumas) {
-                for (rx in sampleXs) {
-                    val argb = rPixels[rx]
+        for (rIdx in sampleRows.indices) {
+            getPixels(rowBuffer, 0, regionWidth, startX, sampleRows[rIdx], regionWidth, 1)
+            for (gx in 0 until gridWidth) {
+                if (expandedExclude != null && expandedExclude.contains(cellCenterX[gx], cellMidY)) {
+                    continue
+                }
+                val xs = cellSampleX[gx]
+                var s = 0
+                for (xi in xs.indices) {
+                    val argb = rowBuffer[xs[xi]]
                     val r = (argb ushr 16) and 0xFF
                     val g = (argb ushr 8) and 0xFF
                     val b = argb and 0xFF
-                    lumaSum += (77 * r + 150 * g + 29 * b) ushr 8
-                    count += 1
+                    s += (77 * r + 150 * g + 29 * b) ushr 8
                 }
+                cellLumaSums[gx] += s
             }
-            val avg = (lumaSum / count).coerceIn(0, 255)
-            luma[rowOffset + gx] = avg.toByte()
+        }
+
+        for (gx in 0 until gridWidth) {
+            if (expandedExclude != null && expandedExclude.contains(cellCenterX[gx], cellMidY)) {
+                luma[rowOffset + gx] = 0
+            } else {
+                luma[rowOffset + gx] = (cellLumaSums[gx] / 9).coerceIn(0, 255).toByte()
+            }
         }
     }
     return FrameFingerprint(gridWidth, gridHeight, luma)

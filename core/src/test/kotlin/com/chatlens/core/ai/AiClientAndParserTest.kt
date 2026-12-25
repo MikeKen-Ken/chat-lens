@@ -851,8 +851,10 @@ class AiClientAndParserTest {
         assertEquals("正在给周报做最后一次灵魂抛光", merged.replies.first().text)
 
         val plainFallback = ResponseParser.parseFollowUp("可直接回复：收到，马上发。", prev, repliesOnly = true)
-        assertTrue(plainFallback.summary.contains("马上发"))
-        assertTrue(plainFallback.replies.isEmpty())
+        assertEquals(prev.summary, plainFallback.summary)
+        assertEquals(prev.replies, plainFallback.replies)
+        assertTrue(plainFallback.parseFallback)
+        assertTrue(plainFallback.rawText.contains("马上发"))
     }
 
     @Test
@@ -1291,5 +1293,135 @@ class AiClientAndParserTest {
         assertEquals(VisionSupport.UNKNOWN, doubaoLongText.visionSupport)
 
         assertTrue(ModelCatalogHelper.decodeCache("a".repeat(2 * 1024 * 1024 + 1)).isEmpty())
+    }
+
+    @Test
+    fun stripsThinkBlocksBeforeScanningJsonAndMarksParseFallback() {
+        val raw = """
+            <think>
+            先草拟一个示例：{"summary":"草稿误导","replies":[{"style":"草稿","intent":"无","text":"别用这个"}]}
+            </think>
+            ```json
+            {
+              "summary": "最终摘要",
+              "replies": [{"style": "自然随和", "intent": "确认", "text": "好的，马上安排"}]
+            }
+            ```
+        """.trimIndent()
+        val parsed = ResponseParser.parse(raw)
+        assertEquals("最终摘要", parsed.summary)
+        assertEquals("好的，马上安排", parsed.replies.first().text)
+        assertFalse(parsed.parseFallback)
+
+        val fallback = ResponseParser.parse("模型未按 JSON 格式输出，直接返回纯文本。")
+        assertTrue(fallback.parseFallback)
+        assertTrue(fallback.summary.contains("直接返回纯文本"))
+    }
+
+    @Test
+    fun streamingChatRequestBodyMatchesJsonPayloadByteForByte() {
+        val client = OpenAiVisionClient()
+        val req = AnalysisRequest(
+            frames = listOf(
+                CapturedFrame(1, 100L, "QUJDREVGRw==", 1080, 1920),
+                CapturedFrame(2, 200L, "SElKS0xNTg==", 1080, 1920),
+            ),
+            userInstruction = "语气\"礼貌\"\n带换行",
+            personaHint = "项目负责人\\不轻易承诺",
+            relationHint = "客户",
+            goalHint = "确认档期",
+            preferredStyles = listOf("稳妥礼貌", "机智幽默"),
+            repliesPerStyle = 2,
+        )
+
+        val expectedInitJson = client.buildRequestPayload(
+            model = "gpt-4.1-mini",
+            request = req,
+            imageDetailMode = ImageDetailMode.HIGH,
+            includeTemperature = true,
+        ).toString()
+        val initBuf = okio.Buffer()
+        client.buildStreamingRequestBody(
+            model = "gpt-4.1-mini",
+            request = req,
+            imageDetailMode = ImageDetailMode.HIGH,
+            includeTemperature = true,
+        ).writeTo(initBuf)
+        assertEquals(expectedInitJson, initBuf.readUtf8())
+
+        val initResult = ChatAnalysisResult(
+            summary = "对方问档期",
+            replies = listOf(ReplySuggestion("稳妥礼貌", "确认", "我明天核对后回复你")),
+            rawText = """{"summary":"对方问档期","replies":[{"style":"稳妥礼貌","intent":"确认","text":"我明天核对后回复你"}]}""",
+        )
+        val session = AnalysisSession.createFromInitial(req, ImageDetailMode.HIGH, initResult)
+            .recordFollowUp("更简短", """{"replies":[{"style":"自然","intent":"简短","text":"明天回你"}]}""", initResult)
+        val followUp = FollowUpRequest(instruction = "更正式一些", preferredStyles = listOf("稳妥礼貌"))
+        val followUpPrompt = PromptBuilder.buildFollowUpUserPrompt(followUp, alreadyHasHumorousPlaybook = true)
+        val expectedFollowUpJson = client.buildFollowUpPayload(
+            model = "gpt-4.1-mini",
+            session = session,
+            followUp = followUp,
+            followUpUserPrompt = followUpPrompt,
+            includeTemperature = false,
+        ).toString()
+        val followUpBuf = okio.Buffer()
+        client.buildStreamingFollowUpRequestBody(
+            model = "gpt-4.1-mini",
+            session = session,
+            followUp = followUp,
+            followUpUserPrompt = followUpPrompt,
+            includeTemperature = false,
+        ).writeTo(followUpBuf)
+        assertEquals(expectedFollowUpJson, followUpBuf.readUtf8())
+    }
+
+    @Test
+    fun followUpParseFallbackDoesNotPolluteSessionAndFormatsChineseNoVisionError() = runTest {
+        val server = MockWebServer()
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "application/json")
+                .setBody("""{"choices":[{"message":{"content":"这不是JSON，无法按格式输出"}}]}"""),
+        )
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(400)
+                .setHeader("Content-Type", "application/json")
+                .setBody("""{"error":{"message":"该模型不支持图片输入"}}"""),
+        )
+        server.start()
+        try {
+            val client = OpenAiVisionClient()
+            val config = AiProviderConfig(
+                baseUrl = server.url("/v1").toString(),
+                apiKey = "sk-test-key",
+                model = "mock-model",
+                allowCleartextHttp = true,
+            )
+            val initReq = AnalysisRequest(frames = listOf(CapturedFrame(1, 0L, "AAA=", 100, 100)))
+            val initRes = ChatAnalysisResult(
+                summary = "原摘要",
+                replies = listOf(ReplySuggestion("自然", "确认", "原回复")),
+                rawText = """{"summary":"原摘要"}""",
+            )
+            val session = AnalysisSession.createFromInitial(initReq, ImageDetailMode.STANDARD, initRes)
+            val outcome = client.analyzeFollowUp(
+                config = config,
+                session = session,
+                followUp = FollowUpRequest(instruction = "更简短"),
+            ).getOrThrow()
+            assertTrue(outcome.result.parseFallback)
+            assertEquals("原摘要", outcome.result.summary)
+            assertEquals("原回复", outcome.result.replies.first().text)
+            assertTrue(outcome.updatedSession.cachedMultiTurns.isEmpty())
+
+            val noVisionRes = client.analyze(config, initReq)
+            assertTrue(noVisionRes.isFailure)
+            assertTrue(noVisionRes.exceptionOrNull()?.message.orEmpty().contains("不支持图片识图"))
+        } finally {
+            server.shutdown()
+        }
     }
 }

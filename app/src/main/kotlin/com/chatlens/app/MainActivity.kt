@@ -406,7 +406,8 @@ private fun ChatLensHomeScreen(
     var showPersonaSheet by remember { mutableStateOf(false) }
     var showCapturePrefsSheet by remember { mutableStateOf(false) }
 
-    var configuredProviders by remember { mutableStateOf(store.configuredProviderIds()) }
+    var configuredProviders by remember { mutableStateOf(store.loadCachedConfiguredProviderIdsOrNull() ?: emptySet()) }
+    var archivesDirty by remember { mutableStateOf(true) }
     var checkState by remember { mutableStateOf<ConnectionCheckState>(ConnectionCheckState.Idle) }
     var modelFetchState by remember { mutableStateOf<ModelFetchState>(ModelFetchState.Idle) }
     var updateState by remember { mutableStateOf<AppUpdateState>(AppUpdateState.Idle) }
@@ -454,6 +455,18 @@ private fun ChatLensHomeScreen(
         }
     }
 
+    fun refreshConfiguredProvidersAsync() {
+        val cached = store.loadCachedConfiguredProviderIdsOrNull()
+        if (cached != null) {
+            configuredProviders = cached
+            return
+        }
+        scope.launch {
+            val loaded = withContext(Dispatchers.IO) { store.configuredProviderIds() }
+            configuredProviders = loaded
+        }
+    }
+
     fun reloadArchives() {
         scope.launch {
             val loaded = withContext(Dispatchers.IO) {
@@ -461,6 +474,7 @@ private fun ChatLensHomeScreen(
             }
             archiveRecords = loaded.first
             archiveTotalBytes = loaded.second
+            archivesDirty = false
             val currentSelectedId = selectedArchiveRecord?.id
             if (currentSelectedId != null) {
                 selectedArchiveRecord = loaded.first.firstOrNull { it.id == currentSelectedId }
@@ -468,8 +482,21 @@ private fun ChatLensHomeScreen(
         }
     }
 
+    LaunchedEffect(Unit) {
+        refreshConfiguredProvidersAsync()
+    }
+
     LaunchedEffect(archiveVersion) {
-        reloadArchives()
+        archivesDirty = true
+        if (currentScreen == AppScreen.ARCHIVE) {
+            reloadArchives()
+        }
+    }
+
+    LaunchedEffect(currentScreen, archivesDirty) {
+        if (archivesDirty && (currentScreen == AppScreen.ARCHIVE || archiveRecords.isEmpty())) {
+            reloadArchives()
+        }
     }
 
     LaunchedEffect(requestedArchiveId) {
@@ -580,7 +607,7 @@ private fun ChatLensHomeScreen(
                 }
             }
         }
-        configuredProviders = store.configuredProviderIds()
+        refreshConfiguredProvidersAsync()
         return current
     }
 
@@ -716,14 +743,18 @@ private fun ChatLensHomeScreen(
                     hasOverlayPermission = Settings.canDrawOverlays(context)
                     hasAccessibilityEnabled = ChatLensAccessibilityService.isEnabledInSettings(context)
                     verifiedVisionModels = store.loadVerifiedVisionModels(presetId)
-                    reloadArchives()
+                    archivesDirty = true
+                    if (currentScreen == AppScreen.ARCHIVE) {
+                        reloadArchives()
+                    }
                     if (apiKeyDecryptFailed && apiKey.isBlank()) {
                         val retryProfile = store.loadProviderProfile(presetId, allowLegacyFallback = true)
                         if (!retryProfile.apiKeyDecryptFailed && retryProfile.apiKey.isNotBlank()) {
                             apiKey = retryProfile.apiKey
                             apiKeyDecryptFailed = false
                             keySaveError = null
-                            configuredProviders = store.configuredProviderIds()
+                            store.invalidateProviderStatusCache()
+                            refreshConfiguredProvidersAsync()
                         }
                     }
                     val curDownload = downloadState
@@ -1500,7 +1531,14 @@ private fun ChatLensHomeScreen(
                                     Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
                                     Uri.parse("package:${context.packageName}"),
                                 )
-                                context.startActivity(intent)
+                                runCatching { context.startActivity(intent) }
+                                    .onFailure {
+                                        Toast.makeText(
+                                            context,
+                                            "无法打开悬浮窗权限设置，请在系统设置中手动开启",
+                                            Toast.LENGTH_SHORT,
+                                        ).show()
+                                    }
                             },
                         )
                     }
@@ -1518,12 +1556,20 @@ private fun ChatLensHomeScreen(
                         )
                     } else if (captureMode == CaptureMode.AUTO_SCROLL) {
                         PermissionAlertRow(
-                            text = "当前为自动长截图但无障碍已关，建议切回手动免无障碍防风控",
+                            text = "当前为自动长截图但无障碍已关，可去开启或切回手动防风控",
                             actionLabel = "切回手动",
                             onClick = {
                                 captureMode = CaptureMode.MANUAL
                                 store.saveCaptureMode(CaptureMode.MANUAL)
                                 Toast.makeText(context, "已切回手动滑动（免无障碍）", Toast.LENGTH_SHORT).show()
+                            },
+                            secondaryActionLabel = "去开启",
+                            onSecondaryClick = {
+                                runCatching {
+                                    context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                                }.onFailure {
+                                    Toast.makeText(context, "无法打开无障碍设置", Toast.LENGTH_SHORT).show()
+                                }
                             },
                         )
                     }
@@ -2270,7 +2316,7 @@ private fun CompactBannerRow(
                 style = MaterialTheme.typography.bodySmall,
                 fontWeight = FontWeight.Medium,
                 color = MaterialTheme.colorScheme.onSurface,
-                maxLines = 1,
+                maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
@@ -2488,6 +2534,8 @@ private fun PermissionAlertRow(
     text: String,
     actionLabel: String,
     onClick: () -> Unit,
+    secondaryActionLabel: String? = null,
+    onSecondaryClick: (() -> Unit)? = null,
 ) {
     Surface(
         color = Color(0xFFD97706).copy(alpha = 0.12f),
@@ -2518,13 +2566,24 @@ private fun PermissionAlertRow(
                     color = MaterialTheme.colorScheme.onSurface,
                 )
             }
-            Spacer(modifier = Modifier.width(8.dp))
-            TextButton(
-                onClick = onClick,
-                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                colors = ButtonDefaults.textButtonColors(contentColor = Color(0xFFD97706)),
-            ) {
-                Text(actionLabel, fontWeight = FontWeight.SemiBold)
+            Spacer(modifier = Modifier.width(6.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (!secondaryActionLabel.isNullOrBlank() && onSecondaryClick != null) {
+                    TextButton(
+                        onClick = onSecondaryClick,
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                        colors = ButtonDefaults.textButtonColors(contentColor = Color(0xFFD97706)),
+                    ) {
+                        Text(secondaryActionLabel, fontWeight = FontWeight.Medium)
+                    }
+                }
+                TextButton(
+                    onClick = onClick,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                    colors = ButtonDefaults.textButtonColors(contentColor = Color(0xFFD97706)),
+                ) {
+                    Text(actionLabel, fontWeight = FontWeight.SemiBold)
+                }
             }
         }
     }

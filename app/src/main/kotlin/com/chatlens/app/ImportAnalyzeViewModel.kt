@@ -241,7 +241,7 @@ internal class ImportAnalyzeViewModel : ViewModel() {
                 onToast("已对当前保留的 ${cropped.size} 屏应用隐私裁剪")
             }
         } else if (!enabled && snapshot.hasManualDeletions) {
-            onToast("已手动删帧；如需还原未裁剪原图，请点「重选」重新导入")
+            onRollbackCrop(true, "已手动删帧；如需还原未裁剪原图，请点「重选」重新导入")
         }
     }
 

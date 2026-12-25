@@ -1,14 +1,17 @@
 package com.chatlens.app
 
 import android.content.Context
+import android.graphics.RectF
 import android.net.Uri
 import android.os.Build
 import android.os.SystemClock
 import android.provider.MediaStore
 import androidx.lifecycle.ViewModel
 import com.chatlens.app.capture.SharedImageImporter
+import com.chatlens.app.capture.applyNormalizedMasksToFrame
 import com.chatlens.app.capture.cropBase64JpegFrame
 import com.chatlens.app.capture.isCapturedFrameLikelyBlank
+import com.chatlens.app.capture.maskTopHeaderOnFrame
 import com.chatlens.app.storage.AnalysisArchiveStore
 import com.chatlens.app.storage.AppSettings
 import com.chatlens.app.storage.SettingsStore
@@ -17,6 +20,7 @@ import com.chatlens.core.ai.AnalysisSession
 import com.chatlens.core.ai.CapturedFrame
 import com.chatlens.core.ai.ChatAnalysisResult
 import com.chatlens.core.ai.ChatPresets
+import com.chatlens.core.ai.FollowUpContextMode
 import com.chatlens.core.ai.FollowUpRequest
 import com.chatlens.core.ai.OpenAiVisionClient
 import com.chatlens.core.ai.PromptBuilder
@@ -284,6 +288,66 @@ internal class ImportAnalyzeViewModel : ViewModel() {
         }
     }
 
+    fun applyMaskRectsToFrame(
+        uid: Long,
+        normalizedRects: List<RectF>,
+        jpegQuality: Int,
+        onDone: (String) -> Unit,
+    ) {
+        if (normalizedRects.isEmpty()) return
+        val current = _uiState.value.frames.firstOrNull { it.uid == uid } ?: return
+        vmScope.launch {
+            val (masked, isBlank) = withContext(Dispatchers.Default) {
+                val m = applyNormalizedMasksToFrame(current.frame, normalizedRects, jpegQuality)
+                m to isCapturedFrameLikelyBlank(m)
+            }
+            _uiState.update { state ->
+                val updatedFrames = state.frames.map { item ->
+                    if (item.uid == uid) item.copy(frame = masked) else item
+                }
+                val updatedBlank = if (isBlank) state.lowEntropyFrameUids + uid else state.lowEntropyFrameUids - uid
+                state.copy(
+                    frames = updatedFrames,
+                    lowEntropyFrameUids = updatedBlank,
+                    hasManualDeletions = true,
+                    framesChangedSinceSession = true,
+                    session = null,
+                    canReturnToResult = false,
+                )
+            }
+            onDone("已在本地打码 ${normalizedRects.size} 处敏感区域（不改相册原图）")
+        }
+    }
+
+    fun maskTopHeaderOnAllFrames(
+        alreadyCroppedBars: Boolean,
+        jpegQuality: Int,
+        onDone: (String) -> Unit,
+    ) {
+        val snapshot = _uiState.value.frames
+        if (snapshot.isEmpty()) return
+        vmScope.launch {
+            val (maskedList, blankUids) = withContext(Dispatchers.Default) {
+                val next = snapshot.map { item ->
+                    item.copy(frame = maskTopHeaderOnFrame(item.frame, alreadyCroppedBars, jpegQuality))
+                }
+                val blanks = next.filter { isCapturedFrameLikelyBlank(it.frame) }.map { it.uid }.toSet()
+                next to blanks
+            }
+            _uiState.update { state ->
+                state.copy(
+                    frames = maskedList,
+                    lowEntropyFrameUids = blankUids,
+                    hasManualDeletions = true,
+                    framesChangedSinceSession = true,
+                    session = null,
+                    canReturnToResult = false,
+                )
+            }
+            onDone("已遮挡全部 ${maskedList.size} 屏顶部联系人栏（不改相册原图）")
+        }
+    }
+
     fun updateExtraInstruction(value: String) {
         _uiState.update { it.copy(extraInstruction = value) }
     }
@@ -467,6 +531,7 @@ internal class ImportAnalyzeViewModel : ViewModel() {
                         else -> "正在延续对话重写回复…"
                     }
                     _uiState.update { it.copy(phase = ImportAnalyzePhase.Analyzing(statusText)) }
+                    val useTextOnly = !fromSettingsEdit && settings.textOnlyRefine && existingSession.latestResult.summary.isNotBlank()
                     val followUp = FollowUpRequest(
                         instruction = extraInstruction,
                         relationHint = ChatPresets.relationById(settings.relationId).promptDesc,
@@ -476,6 +541,11 @@ internal class ImportAnalyzeViewModel : ViewModel() {
                         personaHint = settings.personaHint,
                         fromSettingsEdit = fromSettingsEdit,
                         loadingLabel = loadingLabel,
+                        contextMode = if (useTextOnly) {
+                            FollowUpContextMode.TEXT_ONLY_REFINE
+                        } else {
+                            FollowUpContextMode.FULL_VISION_KV_CACHE
+                        },
                     )
                     val startedAtMs = SystemClock.elapsedRealtime()
                     val result = withContext(Dispatchers.IO) {

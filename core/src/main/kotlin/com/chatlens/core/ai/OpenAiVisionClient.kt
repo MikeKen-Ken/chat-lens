@@ -265,6 +265,9 @@ class OpenAiVisionClient internal constructor(
         validateImagePayloadSize(session.initialRequest.frames)?.let { return@withContext Result.failure(it) }
 
         try {
+            val useTextOnly = followUp.contextMode == FollowUpContextMode.TEXT_ONLY_REFINE &&
+                followUp.repliesOnly &&
+                session.latestResult.summary.isNotBlank()
             val alreadyHasHumorousPlaybook = session.initialRequest.usesHumorousStyle() ||
                 session.cachedMultiTurns.any { it.userText.contains("「机智幽默」专属临场接话心法") }
             val followUpUserPrompt = PromptBuilder.buildFollowUpUserPrompt(
@@ -272,13 +275,23 @@ class OpenAiVisionClient internal constructor(
                 alreadyHasHumorousPlaybook = alreadyHasHumorousPlaybook,
             )
             val bodyText = executeChatWithTempFallback(config) { includeTemperature ->
-                buildStreamingFollowUpRequestBody(
-                    model = config.model,
-                    session = session,
-                    followUp = followUp,
-                    followUpUserPrompt = followUpUserPrompt,
-                    includeTemperature = includeTemperature,
-                )
+                if (useTextOnly) {
+                    buildTextOnlyFollowUpBody(
+                        model = config.model,
+                        session = session,
+                        followUp = followUp,
+                        followUpUserPrompt = followUpUserPrompt,
+                        includeTemperature = includeTemperature,
+                    )
+                } else {
+                    buildStreamingFollowUpRequestBody(
+                        model = config.model,
+                        session = session,
+                        followUp = followUp,
+                        followUpUserPrompt = followUpUserPrompt,
+                        includeTemperature = includeTemperature,
+                    )
+                }
             }
             val rawContent = extractAssistantContent(bodyText)
             val merged = ResponseParser.parseFollowUp(
@@ -300,7 +313,7 @@ class OpenAiVisionClient internal constructor(
                     result = merged,
                     updatedSession = updatedSession,
                     sentPrompt = followUpUserPrompt,
-                    sentImagesCount = session.sentImagesCount(),
+                    sentImagesCount = if (useTextOnly) 0 else session.sentImagesCount(),
                 ),
             )
         } catch (ce: CancellationException) {
@@ -564,6 +577,62 @@ class OpenAiVisionClient internal constructor(
         followUpUserPrompt = followUpUserPrompt,
         stream = false,
     )
+
+    internal fun buildTextOnlyFollowUpBody(
+        model: String,
+        session: AnalysisSession,
+        followUp: FollowUpRequest,
+        followUpUserPrompt: String,
+        includeTemperature: Boolean = supportsCustomTemperature(model),
+    ): RequestBody {
+        val latest = session.latestResult
+        val contextSummary = buildString {
+            append("【对话脉络摘要（省流纯文本续写模式，本轮不重传截图）】\n")
+            append(latest.summary.trim())
+            if (latest.keyPoints.isNotEmpty()) {
+                append("\n\n【关键信息】\n")
+                latest.keyPoints.forEach { append("- ").append(it).append('\n') }
+            }
+            if (latest.openQuestions.isNotEmpty()) {
+                append("\n【待确认点】\n")
+                latest.openQuestions.forEach { append("- ").append(it).append('\n') }
+            }
+            if (latest.replies.isNotEmpty()) {
+                append("\n【上一轮候选回复（请避免雷同）】\n")
+                latest.replies.forEach { append("- [").append(it.style).append("] ").append(it.text).append('\n') }
+            }
+        }
+        val payload = buildJsonObject {
+            put("model", model.trim())
+            if (includeTemperature) {
+                put("temperature", resolveTemperature(followUp.usesHumorousStyle()))
+            }
+            put(
+                "messages",
+                buildJsonArray {
+                    add(
+                        buildJsonObject {
+                            put("role", "system")
+                            put("content", session.initialSystemPrompt)
+                        },
+                    )
+                    add(
+                        buildJsonObject {
+                            put("role", "user")
+                            put("content", contextSummary)
+                        },
+                    )
+                    add(
+                        buildJsonObject {
+                            put("role", "user")
+                            put("content", followUpUserPrompt)
+                        },
+                    )
+                },
+            )
+        }
+        return payload.toString().toRequestBody(jsonMediaType)
+    }
 
     private fun buildStreamingChatBody(
         model: String,

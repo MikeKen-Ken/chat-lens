@@ -614,6 +614,11 @@ data class ConversationTurn(
     val assistantRawText: String,
 )
 
+enum class FollowUpContextMode {
+    FULL_VISION_KV_CACHE,
+    TEXT_ONLY_REFINE,
+}
+
 data class FollowUpRequest(
     val instruction: String = "",
     val relationHint: String = "",
@@ -623,6 +628,7 @@ data class FollowUpRequest(
     val personaHint: String = "",
     val fromSettingsEdit: Boolean = false,
     val loadingLabel: String = "",
+    val contextMode: FollowUpContextMode = FollowUpContextMode.FULL_VISION_KV_CACHE,
 ) {
     val repliesOnly: Boolean
         get() = !fromSettingsEdit

@@ -1485,4 +1485,66 @@ class AiClientAndParserTest {
             server.shutdown()
         }
     }
+
+    @Test
+    fun textOnlyFollowUpOmitsImagesAndRequestCostEstimatorWarnsOn8kModel() = runTest {
+        val server = MockWebServer()
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "application/json")
+                .setBody("""{"choices":[{"message":{"content":"{\"replies\":[{\"style\":\"简短\",\"intent\":\"干脆\",\"text\":\"好，明早发你\"}]}"}}]}"""),
+        )
+        server.start()
+        try {
+            val client = OpenAiVisionClient()
+            val config = AiProviderConfig(
+                baseUrl = server.url("/v1").toString(),
+                apiKey = "sk-test-key",
+                model = "moonshot-v1-8k-vision-preview",
+                allowCleartextHttp = true,
+            )
+            val frames = List(6) { idx ->
+                CapturedFrame(idx + 1, idx * 100L, "A".repeat(4096), 1080, 2400)
+            }
+            val estimate = RequestCostEstimator.estimate(
+                frames = frames,
+                imageDetailMode = ImageDetailMode.HIGH,
+                modelId = config.model,
+            )
+            assertTrue(estimate.isOverBudgetWarning)
+            assertEquals(8000, estimate.modelContextLimitTokens)
+            assertTrue(estimate.warningMessage.orEmpty().contains("8k"))
+
+            val stdEstimate = RequestCostEstimator.estimate(
+                frames = frames.take(2),
+                imageDetailMode = ImageDetailMode.STANDARD,
+                modelId = "gpt-4.1-mini",
+            )
+            assertFalse(stdEstimate.isOverBudgetWarning)
+
+            val initReq = AnalysisRequest(frames = frames.take(1))
+            val initRes = ChatAnalysisResult(
+                summary = "对方确认方案提交时间",
+                replies = listOf(ReplySuggestion("稳妥", "确认", "明天上午发你")),
+                rawText = """{"summary":"对方确认方案提交时间"}""",
+            )
+            val session = AnalysisSession.createFromInitial(initReq, ImageDetailMode.STANDARD, initRes)
+            val outcome = client.analyzeFollowUp(
+                config = config,
+                session = session,
+                followUp = FollowUpRequest(
+                    instruction = "更简短",
+                    contextMode = FollowUpContextMode.TEXT_ONLY_REFINE,
+                ),
+            ).getOrThrow()
+            val recordedBody = server.takeRequest().body.readUtf8()
+            assertFalse(recordedBody.contains("data:image/jpeg;base64,"))
+            assertTrue(recordedBody.contains("对方确认方案提交时间"))
+            assertEquals(0, outcome.sentImagesCount)
+            assertEquals("好，明早发你", outcome.result.replies.first().text)
+        } finally {
+            server.shutdown()
+        }
+    }
 }

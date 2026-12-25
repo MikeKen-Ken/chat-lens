@@ -354,6 +354,7 @@ private fun ChatLensHomeScreen(
     var imageDetailMode by remember { mutableStateOf(initial.imageDetailMode) }
     var autoSaveArchive by remember { mutableStateOf(initial.autoSaveArchive) }
     var cropSensitiveBars by remember { mutableStateOf(initial.cropSensitiveBars) }
+    var textOnlyRefine by remember { mutableStateOf(initial.textOnlyRefine) }
     var captureMode by remember { mutableStateOf(initial.captureMode) }
     var autoScrollDirection by remember { mutableStateOf(initial.autoScrollDirection) }
     var autoStopBubbleOnScreenOff by remember { mutableStateOf(initial.autoStopBubbleOnScreenOff) }
@@ -581,6 +582,7 @@ private fun ChatLensHomeScreen(
         cropSensitiveBars = cropSensitiveBars,
         autoStopBubbleOnScreenOff = autoStopBubbleOnScreenOff,
         autoStopBubbleIdleMinutes = autoStopBubbleIdleMinutes,
+        textOnlyRefine = textOnlyRefine,
     )
 
     fun persistSettings(
@@ -740,6 +742,7 @@ private fun ChatLensHomeScreen(
                     repliesPerStyle = fresh.repliesPerStyle
                     captureMode = fresh.captureMode
                     cropSensitiveBars = fresh.cropSensitiveBars
+                    textOnlyRefine = fresh.textOnlyRefine
                     hasOverlayPermission = Settings.canDrawOverlays(context)
                     hasAccessibilityEnabled = ChatLensAccessibilityService.isEnabledInSettings(context)
                     verifiedVisionModels = store.loadVerifiedVisionModels(presetId)
@@ -1332,6 +1335,9 @@ private fun ChatLensHomeScreen(
                     modifier = Modifier.padding(innerPadding),
                     state = importState,
                     cropSensitiveBars = cropSensitiveBars,
+                    textOnlyRefine = textOnlyRefine,
+                    imageDetailMode = imageDetailMode,
+                    activeModelId = model,
                     relationId = relationId,
                     goalId = goalId,
                     selectedReplyStyleIds = selectedReplyStyleIds,
@@ -1344,6 +1350,21 @@ private fun ChatLensHomeScreen(
                     },
                     onPickImages = { launchScreenshotPicker() },
                     onRemoveFrame = { uid -> importViewModel.removeFrame(uid) },
+                    onApplyMaskRects = { uid, rects ->
+                        importViewModel.applyMaskRectsToFrame(
+                            uid = uid,
+                            normalizedRects = rects,
+                            jpegQuality = imageDetailMode.jpegQuality,
+                            onDone = { msg -> Toast.makeText(context, msg, Toast.LENGTH_SHORT).show() },
+                        )
+                    },
+                    onMaskTopHeaderAll = {
+                        importViewModel.maskTopHeaderOnAllFrames(
+                            alreadyCroppedBars = cropSensitiveBars,
+                            jpegQuality = imageDetailMode.jpegQuality,
+                            onDone = { msg -> Toast.makeText(context, msg, Toast.LENGTH_SHORT).show() },
+                        )
+                    },
                     onToggleCropSensitiveBars = { enabled ->
                         cropSensitiveBars = enabled
                         store.saveCropSensitiveBars(enabled)
@@ -1361,6 +1382,10 @@ private fun ChatLensHomeScreen(
                                 Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                             },
                         )
+                    },
+                    onToggleTextOnlyRefine = { enabled ->
+                        textOnlyRefine = enabled
+                        store.saveTextOnlyRefine(enabled)
                     },
                     onRelationChange = { chosen ->
                         relationId = chosen

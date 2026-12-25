@@ -77,4 +77,18 @@ class SensitiveBarCropperTest {
             }
         }
     }
+
+    @Test
+    fun computesTopHeaderMaskRectSafelyForPortraitAndCroppedFrames() {
+        val uncropped = SensitiveBarCropper.computeTopHeaderMaskRect(1080, 2400, alreadyCroppedBars = false)
+        assertTrue(uncropped.isValid)
+        assertTrue(uncropped.top in 90..120)
+        assertTrue(uncropped.bottom in 260..300)
+        assertEquals(1080, uncropped.right)
+
+        val cropped = SensitiveBarCropper.computeTopHeaderMaskRect(1080, 2000, alreadyCroppedBars = true)
+        assertTrue(cropped.isValid)
+        assertEquals(0, cropped.top)
+        assertTrue(cropped.bottom in 120..180)
+    }
 }

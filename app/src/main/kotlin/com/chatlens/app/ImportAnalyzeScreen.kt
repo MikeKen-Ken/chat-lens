@@ -2,13 +2,16 @@ package com.chatlens.app
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.RectF
 import android.util.Base64
 import android.util.LruCache
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -18,6 +21,7 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -31,6 +35,9 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Add
@@ -78,6 +85,8 @@ import androidx.compose.ui.window.SecureFlagPolicy
 import com.chatlens.core.ai.CapturedFrame
 import com.chatlens.core.ai.ChatAnalysisResult
 import com.chatlens.core.ai.ChatPresets
+import com.chatlens.core.ai.ImageDetailMode
+import com.chatlens.core.ai.RequestCostEstimator
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -123,6 +132,9 @@ private fun detectImportLocalRiskHints(result: ChatAnalysisResult): List<String>
 internal fun ImportAnalyzeScreenContent(
     state: ImportUiState,
     cropSensitiveBars: Boolean,
+    textOnlyRefine: Boolean,
+    imageDetailMode: ImageDetailMode,
+    activeModelId: String,
     relationId: String,
     goalId: String,
     selectedReplyStyleIds: List<String>,
@@ -131,7 +143,10 @@ internal fun ImportAnalyzeScreenContent(
     onBack: () -> Unit,
     onPickImages: () -> Unit,
     onRemoveFrame: (Long) -> Unit,
+    onApplyMaskRects: (Long, List<RectF>) -> Unit,
+    onMaskTopHeaderAll: () -> Unit,
     onToggleCropSensitiveBars: (Boolean) -> Unit,
+    onToggleTextOnlyRefine: (Boolean) -> Unit,
     onRelationChange: (String) -> Unit,
     onGoalChange: (String) -> Unit,
     onOpenReplyStyleSheet: () -> Unit,
@@ -161,7 +176,7 @@ internal fun ImportAnalyzeScreenContent(
 
     val phase = state.phase
     val frames = state.frames
-    val thumbCache = remember(state.generationId) { LruCache<Long, ImageBitmap>(24) }
+    val thumbCache = remember(state.generationId) { LruCache<String, ImageBitmap>(24) }
 
     var previewUid by remember(state.generationId) { mutableStateOf<Long?>(null) }
     var expandSettings by remember { mutableStateOf(false) }
@@ -536,35 +551,48 @@ internal fun ImportAnalyzeScreenContent(
                             }
                         }
 
-                        // Privacy crop switch
+                        // Privacy crop switch + one-tap top contact header mask
                         FlatCard(contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp)) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Column(
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .padding(end = 10.dp),
-                                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
                                 ) {
-                                    Text(
-                                        text = "隐私裁剪：遮蔽状态栏与底栏",
-                                        style = MaterialTheme.typography.labelLarge,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = colors.onSurface,
-                                    )
-                                    Text(
-                                        text = "长图按宽度比例仅裁顶底窄边；手动裁剪过的图可关闭",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = colors.onSurfaceVariant,
+                                    Column(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .padding(end = 10.dp),
+                                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                                    ) {
+                                        Text(
+                                            text = "隐私裁剪：遮蔽状态栏与底栏",
+                                            style = MaterialTheme.typography.labelLarge,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = colors.onSurface,
+                                        )
+                                        Text(
+                                            text = "长图按宽度比例仅裁顶底窄边；点大图可手动涂抹打码",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = colors.onSurfaceVariant,
+                                        )
+                                    }
+                                    Switch(
+                                        checked = cropSensitiveBars,
+                                        onCheckedChange = onToggleCropSensitiveBars,
                                     )
                                 }
-                                Switch(
-                                    checked = cropSensitiveBars,
-                                    onCheckedChange = onToggleCropSensitiveBars,
-                                )
+                                OutlinedButton(
+                                    onClick = onMaskTopHeaderAll,
+                                    shape = RoundedCornerShape(10.dp),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Text(
+                                        text = "一键遮挡顶部联系人栏（隐藏备注名/群名）",
+                                        style = MaterialTheme.typography.labelMedium,
+                                    )
+                                }
                             }
                         }
 
@@ -946,12 +974,23 @@ internal fun ImportAnalyzeScreenContent(
 
                     FlatCard(contentPadding = PaddingValues(12.dp)) {
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text(
-                                text = "换个语气或继续追问",
-                                style = MaterialTheme.typography.labelLarge,
-                                fontWeight = FontWeight.SemiBold,
-                                color = colors.onSurface,
-                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = "换个语气或继续追问",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = colors.onSurface,
+                                )
+                                QuickTogglePill(
+                                    label = if (textOnlyRefine) "省流微调 ✓" else "省流微调",
+                                    highlighted = textOnlyRefine,
+                                    onClick = { onToggleTextOnlyRefine(!textOnlyRefine) },
+                                )
+                            }
                             FlowRow(
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -1003,37 +1042,57 @@ internal fun ImportAnalyzeScreenContent(
             }
         }
 
-        // Fixed bottom bar in PreSend state
+        // Fixed bottom bar in PreSend state with token/payload budget estimator
         if (phase is ImportAnalyzePhase.PreSend && frames.isNotEmpty()) {
             val continueFromResult = state.canReturnToResult && state.session != null && !state.framesChangedSinceSession
-            Row(
+            val budget = remember(frames, imageDetailMode, activeModelId, state.extraInstruction) {
+                RequestCostEstimator.estimate(
+                    frames = frames.map { it.frame },
+                    imageDetailMode = imageDetailMode,
+                    modelId = activeModelId,
+                    extraTextChars = state.extraInstruction.length,
+                )
+            }
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(top = 2.dp),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
-                OutlinedButton(
-                    onClick = if (continueFromResult) onReturnToResult else onPickImages,
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier.height(46.dp),
+                Text(
+                    text = budget.warningMessage ?: "预计 ${RequestCostEstimator.formatTokens(budget.estimatedInputTokens)} tokens · ${RequestCostEstimator.formatPayloadSize(budget.estimatedPayloadBytes)}（${imageDetailMode.label}）",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (budget.isOverBudgetWarning) warnColor else colors.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    Text(if (continueFromResult) "返回结果" else "重选")
-                }
-                Button(
-                    onClick = onStartAnalyze,
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(46.dp),
-                ) {
-                    Text(
-                        text = if (continueFromResult) {
-                            "按新设定续写（${frames.size} 屏）"
-                        } else {
-                            "开始分析（${frames.size} 屏）"
-                        },
-                        fontWeight = FontWeight.SemiBold,
-                    )
+                    OutlinedButton(
+                        onClick = if (continueFromResult) onReturnToResult else onPickImages,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.height(46.dp),
+                    ) {
+                        Text(if (continueFromResult) "返回结果" else "重选")
+                    }
+                    Button(
+                        onClick = onStartAnalyze,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(46.dp),
+                    ) {
+                        Text(
+                            text = if (continueFromResult) {
+                                "按新设定续写（${frames.size} 屏）"
+                            } else {
+                                "开始分析（${frames.size} 屏）"
+                            },
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
                 }
             }
         }
@@ -1048,6 +1107,9 @@ internal fun ImportAnalyzeScreenContent(
                 if (nextIdx in frames.indices) {
                     previewUid = frames[nextIdx].uid
                 }
+            },
+            onApplyMaskRects = { targetUid, rects ->
+                onApplyMaskRects(targetUid, rects)
             },
             onDismiss = { previewUid = null },
             onDelete = {
@@ -1112,13 +1174,14 @@ private fun ImportFrameThumbnailCard(
     displayIndex: Int,
     item: ImportFrameItem,
     isLikelyBlank: Boolean,
-    cache: LruCache<Long, ImageBitmap>,
+    cache: LruCache<String, ImageBitmap>,
     onClick: () -> Unit,
     onRemove: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
-    val bitmap by produceState<ImageBitmap?>(initialValue = cache.get(item.uid), item.uid, item.frame.jpegBase64) {
-        val cached = cache.get(item.uid)
+    val cacheKey = "${item.uid}|${item.frame.jpegBase64.hashCode()}"
+    val bitmap by produceState<ImageBitmap?>(initialValue = cache.get(cacheKey), cacheKey) {
+        val cached = cache.get(cacheKey)
         if (cached != null) {
             value = cached
         } else {
@@ -1126,7 +1189,7 @@ private fun ImportFrameThumbnailCard(
                 decodeBase64Thumbnail(item.frame.jpegBase64, sampleSize = 4, useRgb565 = true)
             }
             if (decoded != null) {
-                cache.put(item.uid, decoded)
+                cache.put(cacheKey, decoded)
             }
             value = decoded
         }
@@ -1210,11 +1273,18 @@ private fun ImportFramePreviewDialog(
     frames: List<ImportFrameItem>,
     index: Int,
     onChangeIndex: (Int) -> Unit,
+    onApplyMaskRects: (Long, List<RectF>) -> Unit,
     onDismiss: () -> Unit,
     onDelete: () -> Unit,
 ) {
-    val frame = frames[index].frame
+    val item = frames[index]
+    val frame = item.frame
     val total = frames.size
+    var maskMode by remember(item.uid) { mutableStateOf(false) }
+    var draftRects by remember(item.uid) { mutableStateOf<List<RectF>>(emptyList()) }
+    var dragStart by remember(item.uid) { mutableStateOf<Offset?>(null) }
+    var dragEnd by remember(item.uid) { mutableStateOf<Offset?>(null) }
+
     val bitmap by produceState<ImageBitmap?>(initialValue = null, frame.jpegBase64) {
         value = withContext(Dispatchers.Default) {
             decodeBase64Thumbnail(frame.jpegBase64, sampleSize = 1, useRgb565 = true)
@@ -1245,12 +1315,49 @@ private fun ImportFramePreviewDialog(
                     color = Color.White,
                     fontWeight = FontWeight.SemiBold,
                 )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    TextButton(onClick = { maskMode = !maskMode }) {
+                        Text(
+                            if (maskMode) "退出打码" else "涂抹打码",
+                            color = if (maskMode) Color(0xFFFBBF24) else Color(0xFF93C5FD),
+                        )
+                    }
                     TextButton(onClick = onDelete) {
-                        Text("删除此屏", color = Color(0xFFF87171))
+                        Text("删除", color = Color(0xFFF87171))
                     }
                     TextButton(onClick = onDismiss) {
                         Text("关闭", color = Color.White)
+                    }
+                }
+            }
+            if (maskMode) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 6.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = if (draftRects.isEmpty()) "在图上拖动框选要遮挡的姓名/账号/敏感消息" else "已框选 ${draftRects.size} 处",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Color(0xFFFDE68A),
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (draftRects.isNotEmpty()) {
+                        TextButton(onClick = { draftRects = draftRects.dropLast(1) }) {
+                            Text("撤销", color = Color.White)
+                        }
+                        TextButton(
+                            onClick = {
+                                val toApply = draftRects
+                                draftRects = emptyList()
+                                maskMode = false
+                                onApplyMaskRects(item.uid, toApply)
+                            },
+                        ) {
+                            Text("应用打码", color = Color(0xFF34D399), fontWeight = FontWeight.Bold)
+                        }
                     }
                 }
             }
@@ -1258,17 +1365,80 @@ private fun ImportFramePreviewDialog(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
-                    .verticalScroll(rememberScrollState()),
+                    .let { base -> if (maskMode) base else base.verticalScroll(rememberScrollState()) },
                 contentAlignment = Alignment.Center,
             ) {
                 val img = bitmap
                 if (img != null) {
-                    Image(
-                        bitmap = img,
-                        contentDescription = "截图放大预览",
-                        contentScale = ContentScale.Fit,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
+                    val imgRatio = (img.width.toFloat() / img.height.coerceAtLeast(1).toFloat()).coerceIn(0.2f, 5f)
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .aspectRatio(imgRatio),
+                    ) {
+                        Image(
+                            bitmap = img,
+                            contentDescription = "截图放大预览",
+                            contentScale = ContentScale.FillBounds,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                        if (maskMode) {
+                            Canvas(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .pointerInput(item.uid, maskMode) {
+                                        detectDragGestures(
+                                            onDragStart = { offset ->
+                                                dragStart = offset
+                                                dragEnd = offset
+                                            },
+                                            onDrag = { change, _ ->
+                                                change.consume()
+                                                dragEnd = change.position
+                                            },
+                                            onDragEnd = {
+                                                val s = dragStart
+                                                val e = dragEnd
+                                                if (s != null && e != null && size.width > 0 && size.height > 0) {
+                                                    val left = (minOf(s.x, e.x) / size.width).coerceIn(0f, 1f)
+                                                    val top = (minOf(s.y, e.y) / size.height).coerceIn(0f, 1f)
+                                                    val right = (maxOf(s.x, e.x) / size.width).coerceIn(0f, 1f)
+                                                    val bottom = (maxOf(s.y, e.y) / size.height).coerceIn(0f, 1f)
+                                                    if (right - left >= 0.02f && bottom - top >= 0.01f) {
+                                                        draftRects = draftRects + RectF(left, top, right, bottom)
+                                                    }
+                                                }
+                                                dragStart = null
+                                                dragEnd = null
+                                            },
+                                            onDragCancel = {
+                                                dragStart = null
+                                                dragEnd = null
+                                            },
+                                        )
+                                    },
+                            ) {
+                                for (r in draftRects) {
+                                    drawRect(
+                                        color = Color(0xE6181C28),
+                                        topLeft = Offset(r.left * size.width, r.top * size.height),
+                                        size = Size((r.right - r.left) * size.width, (r.bottom - r.top) * size.height),
+                                    )
+                                }
+                                val s = dragStart
+                                val e = dragEnd
+                                if (s != null && e != null) {
+                                    val l = minOf(s.x, e.x)
+                                    val t = minOf(s.y, e.y)
+                                    drawRect(
+                                        color = Color(0xAA181C28),
+                                        topLeft = Offset(l, t),
+                                        size = Size(kotlin.math.abs(e.x - s.x), kotlin.math.abs(e.y - s.y)),
+                                    )
+                                }
+                            }
+                        }
+                    }
                 } else {
                     CircularProgressIndicator(color = Color.White)
                 }

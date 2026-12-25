@@ -2,7 +2,11 @@ package com.chatlens.app.capture
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
 import android.graphics.Rect
+import android.graphics.RectF
 import android.util.Base64
 import com.chatlens.core.ai.CapturedFrame
 import com.chatlens.core.capture.FrameFingerprint
@@ -222,4 +226,66 @@ fun isCapturedFrameLikelyBlank(frame: CapturedFrame): Boolean {
             bmp.recycle()
         }
     }
+}
+
+/**
+ * Draws solid opaque privacy-mask rectangles (normalized `[0..1]` coordinates) directly onto
+ * an in-memory copy of the screenshot frame and re-encodes as JPEG Base64. Never touches gallery originals.
+ */
+fun applyNormalizedMasksToFrame(
+    frame: CapturedFrame,
+    normalizedRects: List<RectF>,
+    jpegQuality: Int = 82,
+): CapturedFrame {
+    if (frame.jpegBase64.isBlank() || normalizedRects.isEmpty()) return frame
+    val bytes = runCatching { Base64.decode(frame.jpegBase64, Base64.DEFAULT) }.getOrNull() ?: return frame
+    val mutableOpts = BitmapFactory.Options().apply { inMutable = true }
+    val bmp = runCatching { BitmapFactory.decodeByteArray(bytes, 0, bytes.size, mutableOpts) }.getOrNull() ?: return frame
+    return try {
+        val canvas = Canvas(bmp)
+        val paint = Paint().apply {
+            color = Color.parseColor("#181C28")
+            style = Paint.Style.FILL
+            isAntiAlias = false
+        }
+        val w = bmp.width.toFloat()
+        val h = bmp.height.toFloat()
+        for (r in normalizedRects) {
+            val left = (minOf(r.left, r.right).coerceIn(0f, 1f)) * w
+            val top = (minOf(r.top, r.bottom).coerceIn(0f, 1f)) * h
+            val right = (maxOf(r.left, r.right).coerceIn(0f, 1f)) * w
+            val bottom = (maxOf(r.top, r.bottom).coerceIn(0f, 1f)) * h
+            if (right - left >= 2f && bottom - top >= 2f) {
+                canvas.drawRect(left, top, right, bottom, paint)
+            }
+        }
+        val out = ByteArrayOutputStream()
+        bmp.compress(Bitmap.CompressFormat.JPEG, jpegQuality.coerceIn(1, 100), out)
+        frame.copy(
+            jpegBase64 = Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP),
+            width = bmp.width,
+            height = bmp.height,
+        )
+    } finally {
+        if (!bmp.isRecycled) bmp.recycle()
+    }
+}
+
+/**
+ * Masks the top chat title bar (contact remark / group name) using [SensitiveBarCropper.computeTopHeaderMaskRect].
+ */
+fun maskTopHeaderOnFrame(
+    frame: CapturedFrame,
+    alreadyCroppedBars: Boolean,
+    jpegQuality: Int = 82,
+): CapturedFrame {
+    val rectPx = SensitiveBarCropper.computeTopHeaderMaskRect(frame.width, frame.height, alreadyCroppedBars)
+    if (!rectPx.isValid || frame.height <= 0 || frame.width <= 0) return frame
+    val norm = RectF(
+        rectPx.left.toFloat() / frame.width.toFloat(),
+        rectPx.top.toFloat() / frame.height.toFloat(),
+        rectPx.right.toFloat() / frame.width.toFloat(),
+        rectPx.bottom.toFloat() / frame.height.toFloat(),
+    )
+    return applyNormalizedMasksToFrame(frame, listOf(norm), jpegQuality)
 }

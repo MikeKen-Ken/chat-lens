@@ -61,6 +61,7 @@ data class AppSettings(
     val autoStopBubbleOnScreenOff: Boolean = true,
     val autoStopBubbleIdleMinutes: Int = 5,
     val autoCollapseAfterCopy: Boolean = false,
+    val textOnlyRefine: Boolean = false,
 ) {
     fun toAiProviderConfig(): AiProviderConfig = AiProviderConfig(
         baseUrl = baseUrl,
@@ -115,6 +116,7 @@ class SettingsStore(context: Context) {
                 prefs.getInt(KEY_AUTO_STOP_BUBBLE_IDLE_MINUTES, DEFAULT_IDLE_STOP_MINUTES),
             ),
             autoCollapseAfterCopy = prefs.getBoolean(KEY_AUTO_COLLAPSE_AFTER_COPY, false),
+            textOnlyRefine = prefs.getBoolean(KEY_TEXT_ONLY_REFINE, false),
         )
     }
 
@@ -478,6 +480,12 @@ class SettingsStore(context: Context) {
             .apply()
     }
 
+    fun saveTextOnlyRefine(enabled: Boolean) {
+        prefs.edit()
+            .putBoolean(KEY_TEXT_ONLY_REFINE, enabled)
+            .apply()
+    }
+
     fun saveAutoScrollDirection(direction: ScrollDirection) {
         prefs.edit()
             .putString(KEY_AUTO_SCROLL_DIRECTION, direction.id)
@@ -596,6 +604,7 @@ class SettingsStore(context: Context) {
         private const val KEY_AUTO_STOP_BUBBLE_SCREEN_OFF = "auto_stop_bubble_screen_off"
         private const val KEY_AUTO_STOP_BUBBLE_IDLE_MINUTES = "auto_stop_bubble_idle_minutes"
         private const val KEY_AUTO_COLLAPSE_AFTER_COPY = "auto_collapse_after_copy"
+        private const val KEY_TEXT_ONLY_REFINE = "text_only_refine"
         private const val DEFAULT_IDLE_STOP_MINUTES = 5
         val ALLOWED_IDLE_STOP_MINUTES = listOf(3, 5, 10, 0)
         private const val KEY_TIMEOUT_SECONDS = "timeout_seconds"

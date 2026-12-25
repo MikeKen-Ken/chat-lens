@@ -77,10 +77,12 @@ import com.chatlens.core.ai.AnalysisSession
 import com.chatlens.core.ai.CapturedFrame
 import com.chatlens.core.ai.ChatAnalysisResult
 import com.chatlens.core.ai.ChatPresets
+import com.chatlens.core.ai.FollowUpContextMode
 import com.chatlens.core.ai.FollowUpRequest
 import com.chatlens.core.ai.OpenAiVisionClient
 import com.chatlens.core.ai.PromptBuilder
 import com.chatlens.core.ai.ProviderPresets
+import com.chatlens.core.ai.RequestCostEstimator
 import com.chatlens.core.ai.StreamAnalysisEvent
 import com.chatlens.core.capture.AutoStep
 import com.chatlens.core.capture.CaptureMode
@@ -665,6 +667,7 @@ class FloatingAssistantService : Service() {
             }
             showLoadingPill(loadingText)
 
+            val useTextOnly = !fromSettingsEdit && settings.textOnlyRefine && existingSession.latestResult.summary.isNotBlank()
             val followUp = FollowUpRequest(
                 instruction = extraInstruction,
                 relationHint = ChatPresets.relationById(settings.relationId).promptDesc,
@@ -674,6 +677,11 @@ class FloatingAssistantService : Service() {
                 personaHint = settings.personaHint,
                 fromSettingsEdit = fromSettingsEdit,
                 loadingLabel = loadingLabel,
+                contextMode = if (useTextOnly) {
+                    FollowUpContextMode.TEXT_ONLY_REFINE
+                } else {
+                    FollowUpContextMode.FULL_VISION_KV_CACHE
+                },
             )
             val startedAtMs = SystemClock.elapsedRealtime()
             try {
@@ -1915,9 +1923,15 @@ class FloatingAssistantService : Service() {
             ellipsize = TextUtils.TruncateAt.END
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
+        val budget = RequestCostEstimator.estimate(
+            frames = lastFrames,
+            imageDetailMode = settings.imageDetailMode,
+            modelId = settings.model,
+            extraTextChars = draftExtraInstruction.length,
+        )
         val statusTv = TextView(this).apply {
-            text = settings.imageDetailMode.label
-            setTextColor(palette.textMuted)
+            text = "${settings.imageDetailMode.label} · ${RequestCostEstimator.formatTokens(budget.estimatedInputTokens)}"
+            setTextColor(if (budget.isOverBudgetWarning) palette.warnFg else palette.textMuted)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
         }
         header.addView(title)
@@ -2667,6 +2681,14 @@ class FloatingAssistantService : Service() {
 
         refreshAll = {
             title.text = "发送前确认 · ${lastFrames.size} 屏"
+            val liveBudget = RequestCostEstimator.estimate(
+                frames = lastFrames,
+                imageDetailMode = settings.imageDetailMode,
+                modelId = settings.model,
+                extraTextChars = draftExtraInstruction.length,
+            )
+            statusTv.text = "${settings.imageDetailMode.label} · ${RequestCostEstimator.formatTokens(liveBudget.estimatedInputTokens)}"
+            statusTv.setTextColor(if (liveBudget.isOverBudgetWarning) palette.warnFg else palette.textMuted)
             tailNotice?.visibility = if (lastCaptureIncludesTailFrame && !fromResult) View.VISIBLE else View.GONE
             sendBtn.text = "发送分析 (${lastFrames.size}图)"
             sendBtn.isEnabled = !cropInProgress
@@ -3138,6 +3160,7 @@ class FloatingAssistantService : Service() {
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
         var autoCollapseAfterCopy = runCatching { settingsStore.load().autoCollapseAfterCopy }.getOrDefault(false)
+        var textOnlyRefine = runCatching { settingsStore.load().textOnlyRefine }.getOrDefault(false)
         var exitArmed = false
         var exitResetJob: Job? = null
         val archiveId = lastArchiveRecordId
@@ -3208,6 +3231,23 @@ class FloatingAssistantService : Service() {
         header.addView(exitBubbleBtn)
         root.addView(header)
 
+        val textOnlyChip = makePillButton(
+            label = if (textOnlyRefine) "省流微调 ✓" else "省流微调",
+            bgColor = if (textOnlyRefine) palette.accentSoftBg else palette.chipUnselectedBg,
+            fgColor = if (textOnlyRefine) palette.accentSoftFg else palette.chipUnselectedFg,
+        ) {}
+        textOnlyChip.setOnClickListener {
+            textOnlyRefine = !textOnlyRefine
+            settingsStore.saveTextOnlyRefine(textOnlyRefine)
+            textOnlyChip.text = if (textOnlyRefine) "省流微调 ✓" else "省流微调"
+            textOnlyChip.background = roundedBg(
+                if (textOnlyRefine) palette.accentSoftBg else palette.chipUnselectedBg,
+                dp(14).toFloat(),
+            )
+            textOnlyChip.setTextColor(
+                if (textOnlyRefine) palette.accentSoftFg else palette.chipUnselectedFg,
+            )
+        }
         val optionsRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.END or Gravity.CENTER_VERTICAL
@@ -3216,6 +3256,8 @@ class FloatingAssistantService : Service() {
                 LinearLayout.LayoutParams.WRAP_CONTENT,
             ).apply { topMargin = dp(6) }
         }
+        optionsRow.addView(textOnlyChip)
+        optionsRow.addView(space(dp(6)))
         optionsRow.addView(autoCollapseChip)
         root.addView(optionsRow)
 
